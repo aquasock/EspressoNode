@@ -55,7 +55,11 @@ const APPS: &[&str] = &[
 // and asserted there, because a linker script that disagrees with the pool would
 // overflow into the neighbouring slot at run time and not at build time.
 const LINK_TEXT: u32 = 0x4280_0000; // == psram_exec::slot_text_exec(0)
-const LINK_DATA: u32 = 0x3c17_0000; // == psram_exec::slot_data(0)
+// Link-time origin only. Unlike LINK_TEXT this is NOT psram_exec::slot_data(0): the
+// pool's data half starts at the runtime PSRAM base plus TEXT_REGION_SIZE, and that
+// base depends on how many flash pages the image maps. The loader biases data by
+// slot_data(slot) - LINK_DATA, which is why a fixed origin is still correct here.
+const LINK_DATA: u32 = 0x3c17_0000;
 const SLOT_SIZE: u32 = 32 * 1024; // == psram_exec::SLOT_SIZE
 
 // ---------------------------------------------------------------------------

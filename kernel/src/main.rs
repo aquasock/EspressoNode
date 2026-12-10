@@ -61,7 +61,9 @@ fn main() -> ! {
 
     let (psram_base, psram_len) = esp_hal::psram::psram_raw_parts(&peripherals.PSRAM);
 
-    let user_psram_size = 1024 * 1024;
+    // 2 MB: 32 slots of 32 KB, text half on the instruction bus and data half
+    // direct. See mm::psram_exec for why this is the size and not 1 MB.
+    let user_psram_size = mm::psram_exec::USER_REGION_SIZE as usize;
     let heap_psram_base = unsafe { psram_base.add(user_psram_size) };
     let heap_psram_len = psram_len - user_psram_size;
 
@@ -70,8 +72,8 @@ fn main() -> ! {
 
     mm::psram_exec::set_data_base(psram_base as usize as u32);
     println!(
-        "[kernel] PSRAM added to heap: {} bytes @ {:p} (1MB reserved for Userland @ {:p})",
-        heap_psram_len, heap_psram_base, psram_base
+        "[kernel] PSRAM added to heap: {} bytes @ {:p} ({} KB reserved for Userland @ {:p})",
+        heap_psram_len, heap_psram_base, user_psram_size / 1024, psram_base
     );
 
     let user_pages = (user_psram_size / mm::psram_exec::MMU_PAGE_SIZE as usize) as u32;

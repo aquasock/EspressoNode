@@ -121,7 +121,7 @@ BRD-003: "The carrier microSD is SPI-only and shares SCLK GPIO48 and MOSI GPIO38
 BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG, not UART0: espflash cannot connect over it while esptool can, console input arrives on the JTAG serial endpoint, and asserting DTR on the port resets the chip while a raw termios open that leaves DTR alone does not"
 BRD-005: "I2C on GPIO 11/12 carries the fitted sensor stack at 0x10, 0x1c, 0x44 and 0x47, with LIS3MDL answering WHO_AM_I 0x3d and a BMP581 at chip id 0x50"
 SOC-001: "The board has 16 MB of flash and 8 MB of octal PSRAM, and the kernel runs from a 128 KB SRAM heap because PSRAM is reserved for userland"
-SOC-002: "Userland executes from a 1 MB PSRAM region at 0x3c220000 carved into 16 slots of 32 KB, and a slot is consumed per process, so enough concurrent processes exhaust it and further exec fails"
+SOC-002: "Userland executes from a 2 MB PSRAM region at the PSRAM base carved into 32 slots of 32 KB, with the text half mapped on the instruction bus at 0x42800000 and the data half directly above it, and a slot is consumed per process, so enough concurrent processes exhaust it and further exec fails"
 FLS-001: "The app image is written at 0x20000 into a 4 MB factory slot described by partitions.csv, which is what esptool write_flash must be pointed at"
 FLS-002: "Root is a read-only image in flash, littlefs is at /mnt/lfs, and /tmp is a ramfs that truncates a stream at 2097152 bytes rather than growing"
 DEV-001: "The SSD1351 has no MISO line, no readable ID and an unreadable GRAM, so it cannot be probed in software and a dark panel is indistinguishable from a miswired one without driving it"
@@ -240,16 +240,19 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - record_id: SOC-002
   kind: SOC
   topic_id: SOC
-  title: "Userland runs from 16 PSRAM slots of 32 KB and a slot is spent per process"
+  title: "Userland runs from 32 PSRAM slots of 32 KB and a slot is spent per process"
   status: VERIFIED
-  verified_date: 2026-12-09
-  statement: "Userland images execute from a 1 MB PSRAM region reserved at 0x3c220000, divided into 16 slots of 32768 bytes. The split is arithmetic rather than arbitrary: the region divides evenly into 32 slots of 16 KB, 16 of 32 KB or 8 of 64 KB, and 32 KB was chosen as the balance between per-process headroom and concurrency."
-  consequence: "A slot is allocated per process, not per binary, so concurrency is the constraint: twelve backgrounded `sh -c 'sleep N'` drove the free count to ten and further execs failed with 'Error executing: /bin/cat'. An agent or user seeing unexplained exec failures should read /proc/zoneinfo before suspecting the binary. The stride is visible as 0x8000 in /proc/<pid>/maps."
+  verified_date: 2026-12-10
+  statement: "Userland images execute from a 2 MB PSRAM region reserved at the PSRAM base, divided into a 1 MB text half mapped on the instruction bus at 0x42800000 and a 1 MB data half addressed directly, so the region is 32 slots of 32768 bytes. The split is arithmetic: both halves must be exactly half of USER_REGION_SIZE, which 32 x 32 KB satisfies at 2 MB. The runtime PSRAM base is not a constant -- it is EXTMEM_ORIGIN plus the flash pages the image maps, which was 0x3c230000 on the 2026-12-10 build -- so only the instruction-bus base is fixed and the data base must be read at boot."
+  consequence: "A slot is allocated per process, not per binary, so concurrency is the constraint and this is the number that governs it: 28 background `sleep` jobs plus init and a shell reached 31 of 32 slots with no exec failure, where 10 jobs already failed under the previous 16-slot pool. The stride is 0x8000 in /proc/<pid>/maps. SLOT_COUNT cannot exceed 32 without widening SLOTS_USED, a single AtomicU32, so the next increase is a code change and not just a larger region; the instruction-bus MMU is not the limit, since the window is 32 MB of 64 KB pages and this maps 32 of its 512 entries at 0x42800000."
   sources:
-    - "kernel/build.rs and kernel/src/mm/psram_exec.rs: SLOT_SIZE 32 KB and SLOT_COUNT 16"
+    - "kernel/src/mm/psram_exec.rs: USER_REGION_SIZE 0x20_0000, SLOT_SIZE 32 KB, SLOT_COUNT 32, the static asserts on the halves, and slot_text_exec / slot_data"
+    - "kernel/src/main.rs: user_psram_size taken from USER_REGION_SIZE, map_instruction and the heap carve-up above it"
     - "kernel/src/fs/procfs.rs: /proc/zoneinfo printing the slot constants rather than a literal"
-    - "Measurement on this board 2026-12-09: twelve concurrent `sh -c 'sleep 8'` reduced free slots to ten and the next exec failed"
-  verification: "Confirmed on hardware: /proc/zoneinfo reported SlotsTotal 16, /proc/<pid>/maps showed a 0x8000 stride, and the exec failure above was reproduced deliberately. The 24-slot variant considered during design was arithmetically impossible for a 1 MB region and was rejected on that basis."
+    - "esp-hal 0.23.1 src/soc/esp32s3/psram.rs: ICACHE_MMU_SIZE 0x800, MMU_PAGE_SIZE 0x10000 and the mapped-pages start computation"
+    - "kernel/build.rs: LINK_TEXT asserted equal to slot_text_exec(0), and LINK_DATA noted as a link-time origin the loader biases away from"
+    - "Measurement on this board 2026-12-10 (core-log entry 7)"
+  verification: "Confirmed on hardware: /proc/zoneinfo reported psram_exec_slots_total 32 with 3 in use at idle, /proc/self/maps showed a 0x8000 stride with slot 2 text at 0x42810000 and data at 0x3c340000, and the boot log reported 2048 KB reserved with 6291456 bytes of PSRAM added to the heap. The 16 KB slot size that the upstream documentation states was rejected by measurement, not by preference: in that geometry the linker reports 'region ITEXT overflowed by 55 bytes' for sh, which is the only binary that does not fit, and the whole tree otherwise links. Revised 2026-12-10 (core-log entry 7): the region was raised from 1 MB and the pool from 16 slots to 32 on the evidence that the previous figure of twelve concurrent sleeps leaving ten slots free could not hold against SlotsTotal 16, while ten jobs were in fact failing to exec."
 
 - record_id: FLS-001
   kind: FLASH

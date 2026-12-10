@@ -6,7 +6,7 @@ pub const MMU_PAGE_SIZE: u32 = 0x1_0000;
 
 pub const USER_IBUS_BASE: u32 = 0x4280_0000;
 
-pub const USER_REGION_SIZE: u32 = 0x10_0000;
+pub const USER_REGION_SIZE: u32 = 0x20_0000;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -87,11 +87,19 @@ pub fn ibus_addr(offset: u32) -> u32 {
 //
 // 32 KB per slot: the slot is split into a 32 KB text image and a 32 KB data
 // image, and the two halves must each be exactly half of USER_REGION_SIZE, so the
-// slot size has to divide 512 KB evenly on a 4096 boundary. That allows only three
-// layouts -- 32 x 16 KB, 16 x 32 KB, 8 x 64 KB -- and 16 x 32 KB is the one chosen:
-// the median binary needs 4.5 KB of text and the largest, sh, needed 16319 B of
-// the old 16 KB, which left it 65 bytes short of room to grow. Sixteen concurrent
-// userland processes is the operator's stated ceiling for this node.
+// slot size has to divide the text region evenly on a 4096 boundary. With a 2 MB
+// region that allows 32 x 32 KB, which is what is armed here.
+//
+// The region was raised from 1 MB to 2 MB on 2026-12-10 for concurrency, after
+// measuring the alternative. At 1 MB the pool was 16 slots of 32 KB, which is the
+// only size that fits every binary: under the 32 x 16 KB layout the linker
+// overflows ITEXT by 55 bytes on sh, and sh is the one binary that would have to
+// be trimmed to reach it. Concurrency, not binary size, was the binding limit --
+// ten background `sleep` jobs drove exec failures on a board whose PSRAM heap was
+// 95% idle -- so the megabytes went to slots instead of the heap. The MMU has room:
+// the instruction-bus window is 32 MB of 64 KB pages and this maps 32 of 512
+// entries at 0x42800000, and SLOT_COUNT is bounded at 32 by SLOTS_USED being one
+// u32, so a wider pool needs a wider bitmap before it needs more silicon.
 //
 // The largest p_align any binary declares is 4096, which 32768 is a multiple of.
 // The bias a slot implies is i * 32768, so it is always a multiple of 4 -- which
@@ -107,7 +115,7 @@ pub fn ibus_addr(offset: u32) -> u32 {
 
 pub const SLOT_SIZE: u32 = 32 * 1024;
 
-pub const SLOT_COUNT: u32 = 16;
+pub const SLOT_COUNT: u32 = 32;
 
 /// Half the reserved region; the other half is the data image.
 const TEXT_REGION_SIZE: u32 = SLOT_SIZE * SLOT_COUNT;

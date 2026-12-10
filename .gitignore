@@ -6,6 +6,9 @@
 
 # Artefactos de imagen/particiones generados
 *.bin
+# Full flash dumps: they carry NVS with Wi-Fi credentials and the ESHK host key
+# seed, which SECURITY.md forbids publishing. Keep them local, never tracked.
+backups/
 *.elf
 !bootloader/**/*.bin
 

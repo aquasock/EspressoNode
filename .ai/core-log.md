@@ -201,3 +201,37 @@ Ask the operator to decide the two open conformance items that were left alone o
 - User Test: N/A
 
 ---
+
+## 7 COMMIT Unreleased 2026-12-10T00:43:16-07:00
+
+#### Coming From:
+
+Unreleased 29450c1
+
+#### Purpose:
+
+Double the userland slot pool from 16 to 32 without shrinking a slot, after measuring that concurrency rather than binary size was the limit this node hit.
+
+#### Outcome:
+
+The userland execution region grew from 1 MB to 2 MB and `SLOT_COUNT` from 16 to 32, with `SLOT_SIZE` left at 32 KB, so a process gained no headroom and the node gained twice the concurrency out of a PSRAM heap that was 95 percent idle. Three values moved: `USER_REGION_SIZE` from `0x10_0000` to `0x20_0000` and `SLOT_COUNT` from 16 to 32 in `kernel/src/mm/psram_exec.rs`, and `user_psram_size` in `kernel/src/main.rs`, which now derives the reservation from `USER_REGION_SIZE` rather than repeating a literal and prints the reserve in kilobytes so the boot line cannot drift from the constant again. `kernel/build.rs` needed nothing, because `SLOT_SIZE` is unchanged, so every userland linker script stays byte-identical and the whole tree still links. The shape was measured rather than argued. The upstream documentation geometry of 32 slots of 16 KB was tried in a scratch build and the linker refused it with `region ITEXT overflowed by 55 bytes` for `sh`, the only one of 214 binaries that does not fit and only by 55 bytes once `.rodata` is counted against UDATA as this project's linker script places it, which also corrects an earlier estimate of 976 bytes that came from `xtensa-esp32s3-elf-size` folding `.rodata` into its text column. Splitting a binary across two slots was rejected because a slot is a text-and-data pair claimed by one bit in `SLOTS_USED`, so spanning would need a pair allocator, loader changes and per-binary linker scripts, and would halve concurrency to recover 55 bytes. The 1 MB region was the actual constraint: the idle baseline is 3 slots used, and ten background `sleep` jobs already produced `Error executing` under the old pool while 7 MB of PSRAM heap sat untouched. The instruction-bus MMU was never the limit, since its window is 32 MB of 64 KB pages and this maps 32 of 512 entries at `0x42800000`, and `SLOT_COUNT` is capped at 32 by `SLOTS_USED` being one `AtomicU32`, which SOC-002 now records as the thing to widen before any further growth. Build PASS, `cargo check --release --features "smp pms"` clean, and 263 of 263 host tests. The image is 2205616 bytes with sha256 `637b013961e142511c70dea5f4c2d021ec90daeccdd9c78ac0f575773058fd31`, written at 0x20000 with a verified hash and on the board, and a rebuild after a comment-only correction to `LINK_DATA` reproduced that digest exactly. On hardware the boot log reports `2048 KB reserved for Userland` with `6291456` bytes added to the heap and 32 instruction-bus pages mapped, `/proc/zoneinfo` reports `psram_exec_slots_total 32` with 3 in use at idle, and `/proc/self/maps` shows the `0x8000` stride with slot 2 text at `0x42810000` and its data at `0x3c340000`. Concurrency was exercised directly: 28 background `sleep 30` jobs plus init and the shell reached 31 of 32 slots with zero exec failures, against ten jobs failing under the previous pool; 30 jobs then exhausted the pool, failing exec even for the `grep` and `ps` used to observe it, and the free count returned to 29 once those jobs exited, so allocation and release both work and nothing leaked. The previous cycle's regressions hold on this image: two runs of 150 console `sdbench` passes each completed byte-exact with no panic, and `wdt hang` dropped the USB node at 9.96 s and the board returned at 10.32 s reporting `RTC Watchdog Reset`. The operator tested the board and reported PASS. README was updated to 2 MB, 32 slots of 32 KB and 1 MB halves, SOC-002 in `.ai/core-reference.md` was revised in place because it stated the old geometry and its twelve-sleeps measurement cannot hold against `SlotsTotal 16`, and `.gitignore` now excludes `backups/` outright because a full flash dump carries the NVS Wi-Fi credentials and the ESHK host key seed that `SECURITY.md` forbids publishing. A 16 MB dump of this board was taken to `backups/esp32s3-flash-2026-12-10.bin`, 16777216 bytes with sha256 `69bfd20d371efa53ea272ceb7fbe51955f71c0722af113b21e65a90fe582712c`, and validated as a real image rather than a silent read failure by its bootloader magic `e9` at 0, partition-table magic `aa50` at 0x8000, application magic `e9` at 0x20000, and 24453 non-zero bytes in NVS at 0x9000; it is deliberately untracked. Not verified: exactly 32 concurrent userland processes starting at once, since the shell cannot read its own slot count once the pool is full, so the ceiling is bracketed by 31 in use without failure and 33 attempted with failure; and the `tools/ssh_stall_test.py` regression, still blocked because the credential in `tools/test_ssh.py` is now environment-only and no password for the board's real account was available. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 6 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds seven entries, and confirmed the reference's index and records still list the same 28 ids in the same order with no duplicates.
+
+#### Next Steps:
+
+Widen `SLOTS_USED` from a single `AtomicU32` to an array before raising `SLOT_COUNT` past 32, because that is the only structural cap left now that the region and the MMU both have room. Then take the kernel panic `curl` triggers in smoltcp's socket set, since it still takes the board down from userland, and re-run `ping` and `curl` first in case either was failing for want of a slot rather than for its own reason. Two decisions are queued for the operator rather than an agent: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step that generates it from the `.example` file. An agent picking this up should know the board is on image `637b0139` with the watchdog armed at 10 s and 32 slots, that `tools/sd_console_soak.py` and `tools/ssh_stall_test.py` are the hardware regression harnesses with the second blocked on a password, and that `.ai` is never merged to upstream. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the SSH `exec` banner, prompt and echo and the missing exit-status, the single SSH socket that a port probe occupies, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/mm/psram_exec.rs
+- kernel/src/main.rs
+- kernel/build.rs
+- README.md
+- .gitignore
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---
