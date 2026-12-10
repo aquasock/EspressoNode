@@ -272,20 +272,46 @@ pub fn open(path: &str, flags: OpenFlags) -> KResult<Fd> {
 
 pub fn close(fd: Fd) -> KResult<()> {
     let pid = crate::scheduler::process::get_current_pid().unwrap_or(0);
-    let release_owner = {
+    let (release_owner, inode, last_ref) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let table = table_of(&mut tables, pid)?;
         let closed = table.remove(fd)?;
-        if !owner_still_open(&tables, closed.lock_owner) {
+        let owner = if !owner_still_open(&tables, closed.lock_owner) {
             Some(closed.lock_owner)
         } else {
             None
-        }
+        };
+        // Whether any surviving fd still refers to the same inode, by Arc
+        // identity: two fds on one file share the Arc, so this separates "the
+        // file is finished" from "one of its handles was closed".
+        let still = inode_open_elsewhere(&tables, &closed.inode);
+        (owner, closed.inode.clone(), !still)
     };
     if let Some(owner) = release_owner {
         release_flock_owner(owner);
     }
+    // Outside the fd-table lock: this may reach a driver and block on I/O.
+    if last_ref {
+        let _ = inode.on_close();
+    }
     Ok(())
+}
+
+/// True when some fd in any table still refers to `inode`.
+fn inode_open_elsewhere(
+    tables: &alloc::collections::BTreeMap<Pid, FdTable>,
+    inode: &Arc<dyn Inode>,
+) -> bool {
+    for t in tables.values() {
+        for slot in &t.entries {
+            if let Some(f) = slot {
+                if Arc::ptr_eq(&f.inode, inode) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Writes the post-I/O offset back into the fd table.

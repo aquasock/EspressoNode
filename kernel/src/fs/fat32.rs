@@ -59,6 +59,15 @@ const ATTR_LFN: u8 = 0x0F;
 const DIR_ENTRY_FREE: u8 = 0xE5;
 const DIR_ENTRY_END: u8 = 0x00;
 
+/// Volume-state flags live in the FAT entry belonging to cluster 1, which is
+/// otherwise reserved. Bit 31 is the clean-shutdown flag and bit 30 the
+/// hard-error flag. A cleared clean-shutdown bit tells a checker the volume was
+/// not left in a known-good state, which is what makes a PC verify a card the
+/// board wrote instead of trusting it.
+const VOLUME_FLAGS_CLUSTER_OFF: u64 = 4;
+const FLAG_CLEAN_SHUTDOWN: u32 = 0x8000_0000;
+const FLAG_HARD_ERROR: u32 = 0x4000_0000;
+
 /// First value that marks end-of-chain in a FAT32 table entry.
 const FAT_EOC_MIN: u32 = 0x0FFF_FFF8;
 
@@ -94,6 +103,10 @@ pub struct Fat32Inner {
     /// would read the whole 15.6 MB table to find one free entry; resuming near
     /// the last allocation keeps an upload bounded by its own size instead.
     alloc_hint: Mutex<u32>,
+    /// True while this kernel holds the volume in a state a checker should
+    /// distrust. Guarded so concurrent writers do not each pay for the flag
+    /// writes, and so the clean mark is only issued once nothing is outstanding.
+    dirty: Mutex<bool>,
 }
 
 /// A mounted FAT32 volume.
@@ -178,6 +191,22 @@ impl Fat32Inner {
         );
         let fs_type = core::str::from_utf8(&bpb[BPB_FS_TYPE..BPB_FS_TYPE + 8]).unwrap_or("?");
 
+        // A card that was not left clean is worth saying out loud: this kernel
+        // now maintains the flag, so a cleared one means a previous write was
+        // interrupted or a foreign unmount left it alone.
+        match read_volume_flags_at(fat_lba) {
+            Ok(raw) => {
+                let clean = raw & FLAG_CLEAN_SHUTDOWN != 0;
+                let hard_error = raw & FLAG_HARD_ERROR != 0;
+                esp_println::println!(
+                    "[fat32] volume state: {}{}",
+                    if clean { "clean" } else { "DIRTY (was not unmounted cleanly)" },
+                    if hard_error { ", hard-error flag set" } else { "" }
+                );
+            }
+            Err(e) => esp_println::println!("[fat32] volume state unreadable: {:?}", e),
+        }
+
         esp_println::println!(
             "[fat32] volume at LBA {}, {} B/sector x {} = {} B/cluster, {} clusters, label \"{}\", type {}",
             part_lba,
@@ -203,6 +232,7 @@ impl Fat32Inner {
             },
             lock: Mutex::new(()),
             alloc_hint: Mutex::new(2),
+            dirty: Mutex::new(false),
         }))
     }
 
@@ -212,6 +242,73 @@ impl Fat32Inner {
     /// interruption leaves the authoritative copy consistent with itself rather
     /// than half-updated. The top four bits of the existing entry are preserved:
     /// they are reserved, and some tools store flags there.
+    /// The raw 32-bit word holding the volume flags.
+    fn read_volume_flags(&self) -> KResult<u32> {
+        let sector_idx = (VOLUME_FLAGS_CLUSTER_OFF / SECTOR_SIZE as u64) as u32;
+        let within = (VOLUME_FLAGS_CLUSTER_OFF % SECTOR_SIZE as u64) as usize;
+        let mut buf = [0u8; SECTOR_SIZE];
+        sd::read_block(self.geom.fat_lba + sector_idx, &mut buf)?;
+        Ok(le32(&buf, within))
+    }
+
+    /// Writes the raw volume-flags word to every FAT copy.
+    ///
+    /// This is separate from `set_fat_entry` because that function preserves the
+    /// top four bits by design, which is right for a cluster entry and useless
+    /// for the two flags that live in them. Copies are written highest index
+    /// first, so the primary FAT is never the one caught mid-update.
+    fn write_volume_flags(&self, raw: u32) -> KResult<()> {
+        let sector_idx = (VOLUME_FLAGS_CLUSTER_OFF / SECTOR_SIZE as u64) as u32;
+        let within = (VOLUME_FLAGS_CLUSTER_OFF % SECTOR_SIZE as u64) as usize;
+        let mut buf = [0u8; SECTOR_SIZE];
+        sd::read_block(self.geom.fat_lba + sector_idx, &mut buf)?;
+        buf[within..within + 4].copy_from_slice(&raw.to_le_bytes());
+        let mut i = self.geom.num_fats;
+        while i > 0 {
+            i -= 1;
+            let lba = self.geom.fat_lba + i * self.geom.fat_size + sector_idx;
+            sd::write_block(lba, &buf)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the volume currently declares itself clean.
+    pub fn is_clean(&self) -> KResult<bool> {
+        Ok(self.read_volume_flags()? & FLAG_CLEAN_SHUTDOWN != 0)
+    }
+
+    /// Clears the clean-shutdown flag, keeping the hard-error bit as it was.
+    ///
+    /// Called before the first structural change of a write, never after, so the
+    /// window in which the volume is inconsistent is exactly the window in which
+    /// it is marked dirty. If power is lost inside that window a checker sees the
+    /// flag and verifies the volume, which is the whole point.
+    fn mark_dirty(&self) -> KResult<()> {
+        let mut dirty = self.dirty.lock();
+        if *dirty {
+            return Ok(());
+        }
+        let raw = self.read_volume_flags()?;
+        self.write_volume_flags(raw & !FLAG_CLEAN_SHUTDOWN)?;
+        *dirty = true;
+        Ok(())
+    }
+
+    /// Sets the clean-shutdown flag back, once everything is published.
+    ///
+    /// Only ever called after the directory entry that makes a file visible has
+    /// been written, so a successful return means the volume really is consistent.
+    fn mark_clean(&self) -> KResult<()> {
+        let mut dirty = self.dirty.lock();
+        if !*dirty {
+            return Ok(());
+        }
+        let raw = self.read_volume_flags()?;
+        self.write_volume_flags(raw | FLAG_CLEAN_SHUTDOWN | (raw & FLAG_HARD_ERROR))?;
+        *dirty = false;
+        Ok(())
+    }
+
     fn set_fat_entry(&self, cluster: u32, value: u32) -> KResult<()> {
         let entry_off = cluster as u64 * 4;
         let sector_idx = (entry_off / SECTOR_SIZE as u64) as u32;
@@ -555,6 +652,19 @@ fn wall_clock_secs() -> Option<u64> {
     Some(total / 1_000_000)
 }
 
+/// Reads the volume-flags word straight from the primary FAT.
+///
+/// Free of `self` so `probe` can report the mount-time state before an instance
+/// exists: whether a card was left dirty is the first thing worth knowing about
+/// it, and printing that at mount turns a silent inconsistency into a visible one.
+fn read_volume_flags_at(fat_lba: u32) -> KResult<u32> {
+    let sector_idx = (VOLUME_FLAGS_CLUSTER_OFF / SECTOR_SIZE as u64) as u32;
+    let within = (VOLUME_FLAGS_CLUSTER_OFF % SECTOR_SIZE as u64) as usize;
+    let mut buf = [0u8; SECTOR_SIZE];
+    sd::read_block(fat_lba + sector_idx, &mut buf)?;
+    Ok(le32(&buf, within))
+}
+
 fn le32(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
 }
@@ -771,6 +881,13 @@ impl Inode for FatInode {
         }
     }
 
+    fn on_close(&self) -> KResult<()> {
+        if !self.is_dir {
+            self.fs.mark_clean()?;
+        }
+        Ok(())
+    }
+
     fn read_at(&self, off: u64, buf: &mut [u8]) -> KResult<usize> {
         if self.is_dir {
             return Err(KError::IsADirectory);
@@ -802,6 +919,9 @@ impl Inode for FatInode {
         }
 
         let _g = self.fs.lock.lock();
+        // Marked before the chain is touched, so the flag can never land after
+        // the data it is meant to protect.
+        self.fs.mark_dirty()?;
         let mut st = self.wstate.lock();
         let clus_bytes = self.fs.cluster_bytes() as u64;
 
@@ -861,6 +981,12 @@ impl Inode for FatInode {
         let (first, size) = *st;
         drop(st);
         self.fs.lock_held_flush_entry(loc, first, size)?;
+        // Deliberately does NOT mark the volume clean: a write is one chunk of
+        // whatever the caller is doing, and a client uploading a large file makes
+        // many of them. Marking clean here would let an upload interrupted between
+        // chunks leave a truncated file on a volume that declares itself clean,
+        // which is exactly the silent loss the flag exists to prevent. The clean
+        // mark belongs to `on_close`, when the caller is finished with the file.
         Ok(written)
     }
 
@@ -893,6 +1019,9 @@ impl Inode for FatInode {
         let (date, time) = fat_names::fat_datetime(wall_clock_secs());
 
         let _g = self.fs.lock.lock();
+        // find_free_run can extend the directory chain, which is a structural
+        // change, so the dirty mark has to precede it rather than the first write.
+        self.fs.mark_dirty()?;
         let dir = self.live().0;
         let at = self.fs.find_free_run(dir, lfn.len() + 1)?;
 
@@ -915,6 +1044,8 @@ impl Inode for FatInode {
         e[24..26].copy_from_slice(&date.to_le_bytes());
         // First cluster 0 and size 0: an empty file owns no clusters yet.
         self.fs.write_dirent(dir, off, &e)?;
+        // Stays dirty on purpose: the file exists but is empty, and the caller is
+        // about to fill it. `on_close` is what marks the volume clean.
         Ok(FatInode::with_entry(
             self.fs.clone(),
             0,

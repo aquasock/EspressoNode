@@ -91,6 +91,15 @@ pub trait Inode: Send + Sync {
         Err(KError::NotSupported)
     }
 
+    /// Called when the last fd referring to this inode is closed.
+    ///
+    /// Exists so a filesystem can settle whatever it deferred while the file was
+    /// open: FAT32 uses it to declare the volume clean again, which it must not do
+    /// between chunks of the same upload.
+    fn on_close(&self) -> KResult<()> {
+        Ok(())
+    }
+
     fn set_mode(&self, _mode: u16) -> KResult<()> {
         Err(KError::NotSupported)
     }

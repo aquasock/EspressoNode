@@ -518,3 +518,34 @@ None.
 - User Test: PASS
 
 ---
+## 17 COMMIT Unreleased 2026-12-10T11:15:42-07:00
+
+#### Coming From:
+
+Unreleased 4592c8f
+
+#### Purpose:
+
+Close the gap `FS-005` records, so that a card this board wrote declares itself dirty while a write is in flight and a PC checks it instead of trusting it, and prove both directions on hardware.
+
+#### Outcome:
+
+The volume-state flag is now maintained and both transitions were measured on the board. `kernel/src/fs/fat32.rs` gained `read_volume_flags`, `write_volume_flags`, `is_clean`, `mark_dirty` and `mark_clean`, working on bit 31 of the FAT entry belonging to cluster 1 and leaving the hard-error bit untouched; the write is separate from `set_fat_entry` because that function deliberately preserves the top four bits of every entry, which is right for a cluster entry and useless for the two flags living in them, and it writes the FAT copies highest index first like the rest. The first attempt at this marked the volume clean at the end of each `write_at`, and testing showed why that is wrong: an SFTP upload is many writes, so an interruption between two of them left a 192 KB truncated file on a volume that declared itself clean, which is precisely the silent loss the flag exists to prevent. The bracket therefore moved to the file, not the chunk: `mark_dirty` runs before the first structural change and the flag stays cleared across every chunk, and `mark_clean` runs only when the file is finally closed. That needed a close hook, so `Inode` gained `on_close` with a default no-op and `vfs::close` calls it when no surviving fd refers to the same inode by Arc identity -- checked outside the fd-table lock because the call can reach a driver and block. The boot sequence also prints the state found at mount, so a card that arrives dirty says so instead of being silently trusted. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the changed code, and 309 of 309 host tests. The image is 2262800 bytes with sha256 `fcfbd0366d8aa8b110c0ba9618f23af5330ebd46a7ec42e8bc1f8f34e086d5c9`, written at 0x20000 with a verified hash, and a rebuild reproduced that digest exactly. On hardware, the first mount of this build found the card DIRTY, which is consistent with the earlier `fsck.fat -n` having been read-only and so never actually clearing the bit on disk; a completed 800-byte upload then left the volume clean at the next boot; and an upload of 6.4 MB cut off by a board reset partway through left the volume DIRTY at the next boot, with the partial file at its truncated length. Both directions therefore work: the mark precedes the write and only a successful close clears it. `blk64k.bin` still hashes to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2`, and the console soak passed 2 of 2 runs at 200 of 200 `sdbench` passes. Not verified: the interrupted case was simulated with a board reset rather than a real power cut, so the SPI write in flight is not necessarily torn the way a power loss would tear it, and fsck was not run on a card left dirty by an interruption, which is the check that would confirm a PC actually verifies it; `Fat32::sync` remains a no-op, so an application that writes and never closes gives the flag nothing to act on; and two concurrent writers to one inode could clear the flag early, since `on_close` fires when the last fd closes regardless of whether another writer is mid-sequence. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 16 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds seventeen entries, and confirmed `FS-005` was revised in place with a dated revision note while the record count and fast-lookup index stayed at 38 and in the same order.
+
+#### Next Steps:
+
+Run fsck against a card left dirty by an interrupted write, which is the one check that proves a PC acts on the flag rather than merely recording it: write a large file, reset the board mid-transfer, pull the card and run `fsck.fat -n` to see it complain, then a repairing pass to confirm the volume is recoverable. A real power cut would be better than a reset for the same reason. Then make `Fat32::sync` mark the volume clean so an application that writes without closing also settles, and consider whether two concurrent writers need the flag to be reference-counted rather than a single bit. After that come the operations entry 15 left out, each of which frees a chain that existing data depends on: DELETE, TRUNCATE and overwrite, MKDIR and RMDIR, and RENAME. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which the intermittent reachability seen repeatedly on 2026-12-10 may share a cause with. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/fs/fat32.rs
+- kernel/src/vfs/inode.rs
+- kernel/src/vfs/mod.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
