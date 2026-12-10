@@ -266,6 +266,11 @@ impl SessionChannel {
     pub fn has_output(&self) -> bool {
         !self.from_session.lock().is_empty()
     }
+
+    /// Bytes waiting in the session -> wire ring. Diagnostic only (netdiag).
+    pub fn pending_output(&self) -> usize {
+        self.from_session.lock().len()
+    }
 }
 
 /// Splits `buf` into (body, ends_with_newline) pairs for ONLCR.

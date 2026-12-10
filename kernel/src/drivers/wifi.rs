@@ -376,7 +376,7 @@ fn process_wifi_cmd(controller: &mut WifiController<'static>, wc: WifiCmd) -> bo
                 }
             };
             match scan {
-                Ok((aps, _n)) => {
+                Ok((aps, total)) => {
                     let ms = uptime_ms().saturating_sub(t0);
                     let mut out = Vec::new();
                     for ap in aps.iter() {
@@ -389,7 +389,11 @@ fn process_wifi_cmd(controller: &mut WifiController<'static>, wc: WifiCmd) -> bo
                     }
                     let found = out.len();
                     *SCAN_RESULTS.lock() = out;
-                    *SCAN_DIAG.lock() = alloc::format!("{} APs in {} ms", found, ms);
+                    // `total` is what the driver heard; `found` is what fit in the
+                    // fixed result buffer. When they differ the list is truncated
+                    // and an AP missing from it may simply not have fit.
+                    *SCAN_DIAG.lock() =
+                        alloc::format!("{} of {} APs in {} ms", found, total, ms);
                     SCAN_STATE.store(SCAN_DONE, Ordering::Release);
                 }
                 Err(e) => {
@@ -482,6 +486,9 @@ pub fn net_task(_arg: usize) {
             return;
         }
     };
+
+    // Before start(), so the first association is counted too.
+    crate::drivers::netdiag::install_wifi_event_handlers();
 
     // Preferir credenciales GUARDADAS en flash (de un `wifi connect` anterior);
     // si no hay ninguna, usar las de compilación (wifi_credentials.rs).
@@ -609,11 +616,13 @@ pub fn net_task(_arg: usize) {
     let mut associated = true;
     let mut dhcp_reset_pending = false;
     let mut next_link_check = uptime_ms().saturating_add(1_000);
+    let mut next_diag_sample = uptime_ms();
     let mut buf = [0u8; ECHO_CHUNK];
 
     *NET_SOCKETS.lock() = Some(sockets_set);
 
     loop {
+        crate::drivers::netdiag::net_loop_tick();
         {
             let t = now_smoltcp();
 
@@ -759,6 +768,7 @@ pub fn net_task(_arg: usize) {
                 if sock.is_active() && !ssh_active {
                     ssh_conn = Connection::new(HwRng::new(rng));
                     ssh_active = true;
+                    crate::drivers::netdiag::ssh_session_opened();
                 }
                 if ssh_active {
                     let mut transport = TcpTransport { sock };
@@ -772,6 +782,7 @@ pub fn net_task(_arg: usize) {
                         }
                         Err(e) => {
                             if e != KError::WouldBlock {
+                                crate::drivers::netdiag::ssh_pump_error();
                                 println!(
                                     "[ssh] pump ERROR in state {:?}: {:?}",
                                     ssh_conn.state(),
@@ -783,6 +794,18 @@ pub fn net_task(_arg: usize) {
                             }
                         }
                     }
+                }
+
+                let sock = sockets.get_mut::<tcp::Socket>(ssh_handle);
+                crate::drivers::netdiag::record_tcp(
+                    sock.state(),
+                    sock.send_queue(),
+                    sock.recv_queue(),
+                );
+                if ssh_active {
+                    ssh_conn.record_diag();
+                } else {
+                    crate::drivers::netdiag::ssh_no_connection();
                 }
             }
 
@@ -851,6 +874,15 @@ pub fn net_task(_arg: usize) {
                     let _ = controller.connect();
                 }
             }
+        }
+
+        // Link sample for netdiag, once a second and outside NET_SOCKETS: the
+        // RSSI query is a call into the blob and has no business running with
+        // interrupts off.
+        if uptime_ms() >= next_diag_sample {
+            next_diag_sample = uptime_ms().saturating_add(1_000);
+            let connected = matches!(controller.is_connected(), Ok(true));
+            crate::drivers::netdiag::sample_link(connected);
         }
 
         scheduler::yield_now();

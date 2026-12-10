@@ -653,6 +653,9 @@ impl Inode for ProcFsNetDir {
         if name == "route" {
             return Ok(Arc::new(ProcFsFile::NetRoute));
         }
+        if name == "diag" {
+            return Ok(Arc::new(ProcFsFile::NetDiag));
+        }
         Err(KError::NotFound)
     }
 
@@ -697,6 +700,13 @@ impl Inode for ProcFsNetDir {
                 name: "route".to_string(),
                 kind: InodeKind::File,
                 ino: 104,
+            }));
+        }
+        if index == 6 {
+            return Ok(Some(DirEntry {
+                name: "diag".to_string(),
+                kind: InodeKind::File,
+                ino: 105,
             }));
         }
         Ok(None)
@@ -835,6 +845,7 @@ enum ProcFsFile {
     NetArp,
     NetDev,
     NetRoute,
+    NetDiag,
     Dmesg,
     Version,
     CpuInfo,
@@ -1166,6 +1177,7 @@ type         : rng\n"
  wlan0: 1048576    4096    0    0    0     0          0         0  1048576    4096    0    0    0     0       0          0\n"
                 )
             }
+            ProcFsFile::NetDiag => crate::drivers::netdiag::render(),
             ProcFsFile::NetRoute => {
                 alloc::format!(
                     "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\

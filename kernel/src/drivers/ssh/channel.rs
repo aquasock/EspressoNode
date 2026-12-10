@@ -212,6 +212,14 @@ impl Channel {
         }
     }
 
+    /// Bytes the shell has written that are not yet framed. Diagnostic only.
+    pub fn pending_output(&self) -> usize {
+        match &self.shell {
+            Some(s) => s.chan.pending_output(),
+            None => 0,
+        }
+    }
+
     pub fn take_output(&self, max: usize) -> Vec<u8> {
         match &self.shell {
             Some(s) => s.chan.take_output(max),

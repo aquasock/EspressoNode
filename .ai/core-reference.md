@@ -103,6 +103,8 @@ rules:
 | Why is a newly written userland binary not present on the board | `TOL-003` |
 | Why does holding a lock disable interrupts | `API-001` |
 | Why does the scheduler see a frame on no task's stack | `API-002` |
+| Why does the whole board freeze during a bulk SSH transfer | `API-003`, `API-001` |
+| How is a frozen board inspected without a debug probe | `TOL-004` |
 
 ---
 
@@ -114,7 +116,7 @@ One line per live record, in the order of section 5. Retired ids are in section 
 BRD-001: "Nano ESP32 pins are numbered twice, Arduino-style D0..D13/A0..A7 and ESP32-style GPIO numbers; an esp-hal build must use GPIO numbers, and the I2C pair at GPIO 11/12 is A4/A5 only in the ESP32-style block"
 BRD-002: "The fitted panel is a 128x128 SSD1351 on SCL GPIO48, DIN GPIO38, CS GPIO18, DC GPIO17 and RST GPIO10, 4-wire SPI with no MISO, sharing clock and data with the microSD; its select and reset float unless driven, which let card traffic clock into it as pixel snow until 2026-12-09"
 BRD-003: "The carrier microSD is SPI-only and shares SCLK GPIO48 and MOSI GPIO38 with the panel, MISO is GPIO47 alone, and card select is not a fixed pin but one of three solder jumpers, with SJ1 at D4/GPIO7 bridged on this unit; DAT1, DAT2 and CD are unconnected"
-BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG, not UART0: espflash cannot connect over it while esptool can, and console input arrives on the JTAG serial endpoint"
+BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG, not UART0: espflash cannot connect over it while esptool can, console input arrives on the JTAG serial endpoint, and opening the port on Linux resets the chip"
 BRD-005: "I2C on GPIO 11/12 carries the fitted sensor stack at 0x10, 0x1c, 0x44 and 0x47, with LIS3MDL answering WHO_AM_I 0x3d and a BMP581 at chip id 0x50"
 SOC-001: "The board has 16 MB of flash and 8 MB of octal PSRAM, and the kernel runs from a 128 KB SRAM heap because PSRAM is reserved for userland"
 SOC-002: "Userland executes from a 1 MB PSRAM region at 0x3c220000 carved into 16 slots of 32 KB, and a slot is consumed per process, so enough concurrent processes exhaust it and further exec fails"
@@ -133,8 +135,10 @@ SSH-002: "ONLCR is a terminal output discipline, not part of the SSH channel pro
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
+TOL-004: "The ESP32-S3's built-in USB-JTAG lets openocd-esp32 and xtensa-esp32s3-elf-gdb halt a running or frozen board and backtrace it against the kernel ELF, with no external probe"
 API-001: "This kernel's Mutex disables interrupts for the whole lifetime of the guard, so any code path that blocks, sleeps or waits on another task while holding one deadlocks with interrupts off"
 API-002: "esp-wifi executes parts of itself on heap-allocated stacks that this scheduler does not own, so a timer tick landing there produces a hardware frame whose stack pointer belongs to no task"
+API-003: "esp-wifi waits for a contended blob mutex or semaphore by spinning on yield_task, which raises a level-3 software interrupt; with interrupts masked the owning Wi-Fi task can never run, so the caller spins forever and the whole board freezes"
 ```
 
 ---
@@ -190,16 +194,16 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - record_id: BRD-004
   kind: BOARD
   topic_id: BRD
-  title: "The console is native USB Serial/JTAG, which esptool can drive and espflash cannot"
+  title: "The console is native USB Serial/JTAG, which esptool can drive, espflash cannot, and Linux resets on open"
   status: VERIFIED
   verified_date: 2026-12-09
   statement: "The board exposes the ESP32-S3's native USB Serial/JTAG peripheral rather than a USB-UART bridge. Console input therefore arrives on that peripheral's endpoint, not on UART0's FIFO, and the host sees a CDC device that disappears and reappears when the chip resets."
-  consequence: "The kernel was patched to read the JTAG serial endpoint: kernel/src/drivers/uart.rs reads EP1 at 0x6003_8000 and enables it with bit 2 of EP1_CONF, because the stock upstream driver read only UART0 and the board appeared to ignore the keyboard. Flashing follows from the same fact: espflash cannot connect over this port at all, so the recipe is espflash save-image followed by esptool write_flash (TOL-001). Opening the serial port with DTR or RTS asserted resets or holds the chip, so probes must lower both."
+  consequence: "The kernel was patched to read the JTAG serial endpoint: kernel/src/drivers/uart.rs reads EP1 at 0x6003_8000 and enables it with bit 2 of EP1_CONF, because the stock upstream driver read only UART0 and the board appeared to ignore the keyboard. Flashing follows from the same fact: espflash cannot connect over this port at all, so the recipe is espflash save-image followed by esptool write_flash (TOL-001). Opening the serial port with DTR or RTS asserted resets or holds the chip. On this Linux bench opening the port resets the chip even when pyserial lowers both before open, so any tool that opens the console must expect a fresh boot and wait for it, and should open the port once and keep it open."
   sources:
     - "kernel/src/drivers/uart.rs: the EP1 read at 0x6003_8000 and the EP1_CONF bit 2 write"
     - "Espressif ESP32-S3 TRM: USB Serial/JTAG controller registers EP1 and EP1_CONF"
     - "espflash, measured on this bench 2026-12-09"
-  verification: "Confirmed on this bench: esptool at 460800 reads the MAC and writes the app image, espflash fails to connect over the same port, and the shell responds to typed commands only after the EP1 read was added. Opening the port with pyserial and asserting rts/dtr was observed to reset the board; lowering both before reading leaves it running, which is what uptime probes rely on."
+  verification: "Confirmed on this bench: esptool at 460800 reads the MAC and writes the app image, espflash fails to connect over the same port, and the shell responds to typed commands only after the EP1 read was added. Opening the port with pyserial and asserting rts/dtr was observed to reset the board; lowering both before reading leaves it running, which is what uptime probes rely on. Revised 2026-12-09 (core-log entry 2): that does not hold on this Linux bench with pyserial 3.5, where every open, with dtr and rts set False before open(), produced a fresh boot log and an uptime of a few seconds, so tools/ssh_stall_test.py treats an open as a reset."
 
 - record_id: BRD-005
   kind: BOARD
@@ -409,7 +413,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   status: VERIFIED
   verified_date: 2026-12-09
   statement: "The kernel and its embedded userland build with cargo against the esp Rust toolchain. The resulting ELF is converted to a full flash image by espflash save-image with the chip, flash size and partition table named, and written by esptool at 0x20000."
-  consequence: "espflash cannot connect to this board's native USB port (BRD-004), so it is used only as an image builder and never as the flasher. The recipe is: set PATH to the esp toolchain and RUSTC to ~/esp-rust/esp-os/bin/rustc, run cargo build --release at the repository root, run espflash save-image --chip esp32s3 --flash-size 16mb -T partitions.csv on target/xtensa-esp32s3-none-elf/release/kernel, then esptool --chip esp32s3 -p <port> -b 460800 --before default_reset --after hard_reset write_flash 0x20000 <image>. The serial port number changes across resets, so it must be globbed rather than assumed. A hung board is recovered with esptool read_mac, which resets it."
+  consequence: "espflash cannot connect to this board's native USB port (BRD-004), so it is used only as an image builder and never as the flasher. The recipe is: set PATH to the esp toolchain and RUSTC to ~/esp-rust/esp-os/bin/rustc, run cargo build --release at the repository root, run espflash save-image --chip esp32s3 --flash-size 16mb -T partitions.csv on target/xtensa-esp32s3-none-elf/release/kernel, then esptool --chip esp32s3 -p <port> -b 460800 --before default_reset --after hard_reset write_flash 0x20000 <image>. The serial port number changes across resets, so it must be globbed rather than assumed. A hung board is recovered with esptool read_mac, which resets it. On this Linux bench esptool is not on PATH: it is esptool 4.12.0 in the ESP-IDF Python environment, run as ~/.espressif/python_env/idf5.3_py3.14_env/bin/python -m esptool, and espflash is in ~/.cargo/bin."
   sources:
     - "espflash and esptool, as installed on this bench"
     - "Cargo.toml, rust-toolchain.toml, espflash.toml and partitions.csv in this repository"
@@ -440,6 +444,19 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/build.rs: the APPS list and the relocation patching that embeds each binary"
   verification: "Confirmed on this bench: sdread and sdbench were written, added to APPS, and became runnable; sdbench was silently absent until it was added, despite compiling cleanly on its own."
 
+- record_id: TOL-004
+  kind: TOOLCHAIN
+  topic_id: TOL
+  title: "openocd-esp32 and gdb halt the board over its built-in USB-JTAG"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The ESP32-S3's USB Serial/JTAG peripheral also exposes a JTAG interface, which openocd-esp32 drives with its board/esp32s3-builtin.cfg configuration and serves to gdb on port 3333. gdb can then halt the CPU, read pc, ps and the register windows, and unwind a backtrace against the kernel ELF."
+  consequence: "A board frozen with interrupts masked, which no console, sampler or watchdog in this kernel can report on, can still be inspected: start openocd from ~/.espressif/tools/openocd-esp32/v0.12.0-esp32-20240318/openocd-esp32 with -s share/openocd/scripts -f board/esp32s3-builtin.cfg, then run xtensa-esp32s3-elf-gdb from ~/.espressif/tools/xtensa-esp-elf-gdb against target/xtensa-esp32s3-none-elf/release/kernel with target extended-remote :3333, monitor halt, info registers pc ps a1 and bt. The serial console must be closed first, and openocd must be stopped by pid rather than with a pkill pattern that also matches the invoking shell."
+  sources:
+    - "openocd-esp32 v0.12.0-esp32-20240318 and its board/esp32s3-builtin.cfg, as installed on this bench"
+    - "xtensa-esp32s3-elf-gdb from ~/.espressif/tools/xtensa-esp-elf-gdb, as installed on this bench"
+  verification: "Exercised on this bench on 2026-12-09 (core-log entry 2): halting a board frozen during an SSH transfer returned a 24-frame backtrace from esp-wifi lock_mutex down to kernel::drivers::wifi::net_task, with symbols and line numbers from this project's ELF, and resume plus detach left the target as it was."
+
 - record_id: API-001
   kind: EXTERNAL
   topic_id: API
@@ -460,11 +477,27 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   status: VERIFIED
   verified_date: 2026-12-09
   statement: "esp-wifi executes parts of its own code on stacks it allocates, not on the stack of the task that called into it, so a timer tick arriving inside that code produces a hardware frame whose stack pointer lies outside every task stack this scheduler knows about."
-  consequence: "A scheduler that saves the frame of the current task without checking where that frame lives will store a foreign stack pointer into a process's saved context, after which the process resumes with its context on somebody else's buffer. kernel/src/scheduler/mod.rs therefore refuses to switch when the frame's stack pointer is not inside the running task's stack, and counts the refusals in /proc/stat. Two hypotheses about this were tested and disproved and must not be revived without new evidence: that the current-task variable goes stale, which the sched_repaired counter refutes at zero, and that a resumed task inherits an elevated PS.INTLEVEL, which measurement refutes because every switch enters at level 3."
+  consequence: "A scheduler that saves the frame of the current task without checking where that frame lives will store a foreign stack pointer into a process's saved context, after which the process resumes with its context on somebody else's buffer. kernel/src/scheduler/mod.rs therefore refuses to switch when the frame's stack pointer is not inside the running task's stack, and counts the refusals in /proc/stat. A resumed task inheriting an elevated PS.INTLEVEL was tested and disproved, because every switch enters at level 3, and must not be revived without new evidence. Foreign-stack frames occur during transfers that complete correctly, so a deferral is not by itself a failure; the whole-board freeze is a separate mechanism (API-003). The stale current-task hypothesis is no longer refuted outright, because sched_repaired has been seen at 1."
   sources:
     - "kernel/src/scheduler/mod.rs: the stack-ownership check in preempt_switch and the sched_deferred counter"
     - "Measurement on this bench 2026-12-09: '[sched] foreign stack: cur 14 (/bin/sdbench) user true SP 3fca0c80 PC 4037a307' with 0x4037a307 resolving through addr2line to esp_wifi::common_adapter::semphr_take"
-  verification: "Confirmed by addr2line against this project's own kernel ELF: the program counter of the offending frame resolves into esp_wifi, and its stack pointer lies in the DRAM heap rather than in any task stack printed at the same moment. The two disproved hypotheses are recorded because both were acted on before the counters refuted them."
+  verification: "Confirmed by addr2line against this project's own kernel ELF: the program counter of the offending frame resolves into esp_wifi, and its stack pointer lies in the DRAM heap rather than in any task stack printed at the same moment. The two disproved hypotheses are recorded because both were acted on before the counters refuted them. Revised 2026-12-09 (core-log entry 2): further frames resolved into the blob's ppCheckTxIdle and esp_wifi semphr_take, sched_deferred reached 42 in a run of twelve transfers that all completed, and one '[sched] current was 12 but the CPU is on 3's stack - correcting' was logged after a run, so sched_repaired read 1 there and the earlier claim that it stays at zero is withdrawn."
+
+- record_id: API-003
+  kind: EXTERNAL
+  topic_id: API
+  title: "esp-wifi waits for a contended lock by yielding through an interrupt, so masked interrupts deadlock it"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "esp-wifi 0.12.0 runs its own preemptive switcher on the same core, driven by a level-2 timer interrupt and the level-3 Software1 interrupt, and treats all code that is not one of its own tasks as a single main task. Its blob-facing lock_mutex and sem_take loop until the lock is free, calling yield_task between attempts, and yield_task only sets Software1 pending. If the caller has interrupts masked at level 3 or above, the pending yield can never be taken, the esp-wifi task that owns the lock never runs to release it, and the caller spins forever."
+  consequence: "No call that can reach the Wi-Fi blob may run under this kernel's Mutex, which masks interrupts for the guard's lifetime (API-001). smoltcp's iface.poll transmits through esp_wifi_internal_tx, so polling the interface while holding NET_SOCKETS deadlocks whenever the blob's transmit mutex is held by an esp-wifi task at that moment, which bulk TX makes likely and which freezes the whole board, console and sampler included. Because esp-wifi sees every EspressoOS task as one main task, its lock ownership cannot tell two of them apart, so only one EspressoOS task should call into the blob."
+  sources:
+    - "esp-wifi 0.12.0 src/compat/common.rs: lock_mutex and sem_take, both looping on yield_task"
+    - "esp-wifi 0.12.0 src/timer/xtensa.rs: the Priority2 timeslice handler, Software1 on interrupt 29, and yield_task setting it via intset"
+    - "kernel/src/arch/xtensa/interrupts.rs: disable() executing rsil 15, used by the Mutex in kernel/src/arch/xtensa/sync.rs"
+    - "kernel/src/drivers/wifi.rs: net_task taking NET_SOCKETS.lock() before iface.poll"
+    - "Measurement on this bench 2026-12-09 (core-log entry 2): JTAG halt of a frozen board, TOL-004"
+  verification: "Confirmed on this board by halting it while frozen during an SSH transfer: pc in critical_section acquire inside esp_wifi::compat::common::lock_mutex, called from the blob's ieee80211_output_do and esp_wifi_internal_tx, from smoltcp Interface::poll at kernel/src/drivers/wifi.rs:685 in net_task, with PS.INTLEVEL reading 5, which masks both the level-2 and level-3 interrupts the switcher needs. The freeze reproduced in 3 of 9 bulk sessions on the image recorded in core-log entry 2."
 ```
 
 ---

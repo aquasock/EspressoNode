@@ -198,6 +198,16 @@ impl Connection {
         self.state == State::Closed
     }
 
+    /// Publishes this connection's transport state to netdiag. Called by the net
+    /// task once per pump; costs a handful of atomic stores.
+    pub fn record_diag(&self) {
+        let (win, ring) = match self.channel.as_ref() {
+            Some(ch) => (ch.send_window, ch.pending_output()),
+            None => (0, 0),
+        };
+        crate::drivers::netdiag::record_ssh(self.state as u8, win, self.tx.len(), ring);
+    }
+
     /// Tears the session down for good, whatever killed it -- clean logout, a
     /// client CHANNEL_CLOSE, or the TCP socket dropping out from under us.
     ///
@@ -695,6 +705,7 @@ impl Connection {
                 let _ = r.get_u8()?;
                 let _recipient = r.get_u32()?;
                 let add = r.get_u32()?;
+                crate::drivers::netdiag::ssh_window_adjust(add);
                 if let Some(ch) = self.channel.as_mut() {
                     ch.add_send_window(add);
                 }
@@ -851,9 +862,13 @@ impl Connection {
         }
         loop {
             if window == 0 {
+                if self.shell_has_output() {
+                    crate::drivers::netdiag::ssh_window_stall();
+                }
                 break;
             }
             if self.tx.len() >= MAX_TX_BUFFER_SIZE {
+                crate::drivers::netdiag::ssh_tx_cap_stall();
                 break;
             }
 
@@ -875,6 +890,7 @@ impl Connection {
                 .put_string(&data);
             let p = w.into_bytes();
             self.send_packet(&p)?;
+            crate::drivers::netdiag::ssh_data_sent(data.len());
             window = window.saturating_sub(data.len() as u32);
         }
         if let Some(ch) = self.channel.as_mut() {

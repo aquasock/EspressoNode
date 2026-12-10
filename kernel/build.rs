@@ -11,7 +11,7 @@ const APPS: &[&str] = &[
     "uptime", "free", "ps", "smp", "pms", "i2c", "spi",
     "sha256", "power", "ble", "reboot", "tcping", "kill", "passwd",
     "cp", "head", "wc", "grep", "tail", "df",
-    "dmesg", "date", "sync", "sdread", "sdbench",
+    "dmesg", "date", "sync", "sdread", "sdbench", "netmon",
     "nslookup", "curl", "mv", "stat", "tee", "env",
     "clear", "pwd", "poweroff", "mount", "umount", "less", "find", "du",
     "service", "pkg", "which", "true", "false",

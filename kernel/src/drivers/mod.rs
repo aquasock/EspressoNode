@@ -6,6 +6,7 @@ pub mod fb;
 pub mod flash;
 pub mod gpio;
 pub mod i2c;
+pub mod netdiag;
 pub mod passwd;
 pub mod power;
 pub mod pwm;
