@@ -363,3 +363,32 @@ Next is the read-only SFTP version 3 subsystem, which is the remaining reason a 
 - User Test: NOT RUN
 
 ---
+## 12 COMMIT Unreleased 2026-12-10T07:44:52-07:00
+
+#### Coming From:
+
+Unreleased 0cb06a1
+
+#### Purpose:
+
+Record the operator's hardware test result for the AES-GCM cycle, whose entry could only report the agent-run evidence because the commit was made before the board was tried.
+
+#### Outcome:
+
+The operator tested the board against FileZilla and reported PASS, superseding the `NOT RUN` user-test value recorded in entry 11. The substantive new information is that FileZilla advanced past the cipher negotiation: the cycle's own validation used OpenSSH 10.2p1 as the client, so this is the first confirmation from a non-OpenSSH implementation that the advertised `aes128-gcm@openssh.com` and `aes256-gcm@openssh.com` are reached and negotiated rather than rejected, which is what the reported `No matching client-to-server encryption algorithm` had been. The outcome is consistent with the next known gap rather than a new fault: the server still has no SFTP subsystem, so the expected next refusal is a failed subsystem request on the channel, and closing that gap is the next cycle. No code changed in this cycle, so no build or deployment applies to it. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 11 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, and confirmed the log holds twelve entries and the reference is unchanged with 33 records.
+
+#### Next Steps:
+
+Plan and then implement a read-only SFTP version 3 subsystem, which is now the only thing between FileZilla and a browsable filesystem: INIT and VERSION, REALPATH, OPENDIR and READDIR, LSTAT and STAT, OPEN and READ, CLOSE and STATUS, served over the existing channel layer. The plan comes first because the channel window accounting is where a mistake would be hardest to see, and because the server must reject a write request with a STATUS the client understands rather than closing the channel. FAT32 writes follow as their own cycle so that uploads work. Two smaller defects remain worth a cycle each: the exec channel prepends 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes is refused until the socket frees, which a client that opens several connections will hit. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, the three records the reference fast-lookup index omits, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
