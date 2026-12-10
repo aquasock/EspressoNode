@@ -31,7 +31,17 @@ use zeroize::Zeroize;
 
 pub const SSH_PORT: u16 = 22;
 
-const MAX_RX_BUFFER_SIZE: usize = 8192;
+/// Largest inbound byte stream the reassembly buffer will hold.
+///
+/// This must exceed one complete packet, not merely be "large enough in
+/// practice": `read_all` stops reading once the buffer is full, and `next_packet`
+/// consumes nothing until a whole packet has arrived, so a limit smaller than a
+/// packet deadlocks the connection with the TCP receive buffer full and the state
+/// machine waiting forever. It was 8192, which quietly capped the server at 8 KiB
+/// inbound packets; an SFTP WRITE of 32 KiB then hung the session and left the
+/// listener socket occupied. Sized from MAX_PACKET plus its length field and AEAD
+/// tag, with headroom.
+const MAX_RX_BUFFER_SIZE: usize = proto::MAX_PACKET + 4 + 32 + 4096;
 
 /// Most output allowed to wait for the socket.
 ///

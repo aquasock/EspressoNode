@@ -92,7 +92,9 @@ const MAX_INPUT: usize = 64 * 1024;
 const MAX_HANDLES: usize = 8;
 
 enum Handle {
-    File(vfs::Fd),
+    /// `writable` is false for every existing file, which this server opens
+    /// read-only; only a file created by this session can be written.
+    File { fd: vfs::Fd, writable: bool },
     Dir {
         entries: Vec<DirEntry>,
         pos: usize,
@@ -109,6 +111,10 @@ pub struct Sftp {
     /// Set once the client's INIT has been answered, so a later INIT is rejected
     /// rather than silently re-handshaking mid-session.
     versioned: bool,
+    /// Whether this session may create and write files. Always true today: the
+    /// channel is already authenticated. It exists as a single place to disable
+    /// writes if a later cycle needs a read-only mode.
+    writes_allowed: bool,
 }
 
 /// POSIX `st_mode` for a VFS entry.
@@ -158,6 +164,7 @@ impl Sftp {
             output: Mutex::new(Vec::new()),
             handles: Vec::new(),
             versioned: false,
+            writes_allowed: true,
         }
     }
 
@@ -381,18 +388,63 @@ impl Sftp {
             SSH_FXP_OPEN => {
                 let path = r.get_string()?;
                 let pflags = r.get_u32()?;
-                let write_intent =
-                    pflags & (FXF_WRITE | FXF_APPEND | FXF_CREAT | FXF_TRUNC) != 0;
-                if write_intent {
-                    // Read-only by design: say so clearly instead of opening a
-                    // handle that could never write.
-                    self.status(req_id, SSH_FX_PERMISSION_DENIED, "read-only filesystem");
+                let wants_write = pflags & FXF_WRITE != 0;
+                let wants_append = pflags & FXF_APPEND != 0;
+                let p = Self::absolute(&String::from_utf8_lossy(path));
+
+                // Scope of this cycle: creating a NEW file and writing it. An
+                // existing file is never modified, so there is no path here that
+                // can damage data already on the card. Append needs a read of the
+                // current length and a truncate needs a chain free; both are
+                // refused rather than half-supported.
+                if wants_append {
+                    self.status(req_id, SSH_FX_OP_UNSUPPORTED, "append not supported");
                     return Ok(());
                 }
-                let p = Self::absolute(&String::from_utf8_lossy(path));
+                if wants_write {
+                    if !self.writes_allowed {
+                        self.status(req_id, SSH_FX_PERMISSION_DENIED, "write disabled");
+                        return Ok(());
+                    }
+                    // Exclusive create: fails if the name exists, which is what
+                    // keeps an existing file from being truncated by a client that
+                    // sent CREAT|TRUNC.
+                    // OpenFlags is a bitfield wrapper without BitOr, so the bits
+                    // are combined directly.
+                    let flags = vfs::OpenFlags(
+                        vfs::OpenFlags::WRONLY.0
+                            | vfs::OpenFlags::CREATE.0
+                            | vfs::OpenFlags::EXCL.0,
+                    );
+                    match vfs::open(&p, flags) {
+                        Ok(fd) => {
+                            let h = self.alloc_handle(Handle::File { fd, writable: true });
+                            if h.is_empty() {
+                                let _ = vfs::close(fd);
+                                self.status(req_id, SSH_FX_FAILURE, "too many open handles");
+                                return Ok(());
+                            }
+                            let mut w = crate::drivers::ssh::proto::Writer::new();
+                            w.put_u8(SSH_FXP_HANDLE).put_u32(req_id).put_string(&h);
+                            self.emit(w.as_slice());
+                        }
+                        Err(KError::AlreadyExists) => {
+                            self.status(
+                                req_id,
+                                SSH_FX_PERMISSION_DENIED,
+                                "overwriting an existing file is not supported",
+                            );
+                        }
+                        Err(e) => self.status_for(req_id, e),
+                    }
+                    return Ok(());
+                }
                 match vfs::open(&p, vfs::OpenFlags::RDONLY) {
                     Ok(fd) => {
-                        let h = self.alloc_handle(Handle::File(fd));
+                        let h = self.alloc_handle(Handle::File {
+                            fd,
+                            writable: false,
+                        });
                         if h.is_empty() {
                             let _ = vfs::close(fd);
                             self.status(req_id, SSH_FX_FAILURE, "too many open handles");
@@ -420,7 +472,7 @@ impl Sftp {
                     }
                 };
                 let fd = match self.handles.get(idx) {
-                    Some(Some(Handle::File(fd))) => *fd,
+                    Some(Some(Handle::File { fd, .. })) => *fd,
                     _ => {
                         self.status(req_id, SSH_FX_FAILURE, "bad handle");
                         return Ok(());
@@ -542,7 +594,7 @@ impl Sftp {
                 if let Some(idx) = Self::handle_index(h) {
                     if let Some(slot) = self.handles.get_mut(idx) {
                         if let Some(entry) = slot.take() {
-                            if let Handle::File(fd) = entry {
+                            if let Handle::File { fd, .. } = entry {
                                 let _ = vfs::close(fd);
                             }
                             self.status(req_id, SSH_FX_OK, "ok");
@@ -563,7 +615,7 @@ impl Sftp {
                     }
                 };
                 match self.handles.get(idx) {
-                    Some(Some(Handle::File(fd))) => match vfs::get_inode(*fd) {
+                    Some(Some(Handle::File { fd, .. })) => match vfs::get_inode(*fd) {
                         Ok(inode) => {
                             let size = inode.size();
                             let meta = vfs::StatMeta {
@@ -587,12 +639,51 @@ impl Sftp {
                 }
             }
 
-            // Mutating operations. Answered explicitly so a client shows a clear
-            // failure instead of a dropped channel.
-            SSH_FXP_WRITE | SSH_FXP_REMOVE | SSH_FXP_MKDIR | SSH_FXP_RMDIR
+            SSH_FXP_WRITE => {
+                let h = r.get_string()?;
+                let off_hi = r.get_u32()?;
+                let off_lo = r.get_u32()?;
+                let data = r.get_string()?;
+                let offset = ((off_hi as u64) << 32) | off_lo as u64;
+                let idx = match Self::handle_index(h) {
+                    Some(i) => i,
+                    None => {
+                        self.status(req_id, SSH_FX_FAILURE, "bad handle");
+                        return Ok(());
+                    }
+                };
+                let fd = match self.handles.get(idx) {
+                    Some(Some(Handle::File { fd, writable: true })) => *fd,
+                    Some(Some(Handle::File { .. })) => {
+                        self.status(req_id, SSH_FX_PERMISSION_DENIED, "handle is read-only");
+                        return Ok(());
+                    }
+                    _ => {
+                        self.status(req_id, SSH_FX_FAILURE, "bad handle");
+                        return Ok(());
+                    }
+                };
+                // SFTP WRITE carries an absolute offset, so position first.
+                match vfs::seek(fd, SeekFrom::Start(offset)) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.status_for(req_id, e);
+                        return Ok(());
+                    }
+                }
+                match vfs::write(fd, data) {
+                    Ok(n) if n == data.len() => self.status(req_id, SSH_FX_OK, "ok"),
+                    Ok(_) => self.status(req_id, SSH_FX_FAILURE, "short write"),
+                    Err(e) => self.status_for(req_id, e),
+                }
+            }
+
+            // Mutating operations still outside this cycle. Answered explicitly so
+            // a client shows a clear failure instead of a dropped channel.
+            SSH_FXP_REMOVE | SSH_FXP_MKDIR | SSH_FXP_RMDIR
             | SSH_FXP_RENAME | SSH_FXP_SETSTAT | SSH_FXP_FSETSTAT | SSH_FXP_SYMLINK => {
                 let _ = r.remaining();
-                self.status(req_id, SSH_FX_PERMISSION_DENIED, "read-only filesystem");
+                self.status(req_id, SSH_FX_OP_UNSUPPORTED, "not supported yet");
             }
 
             SSH_FXP_READLINK => {
@@ -622,7 +713,7 @@ impl Drop for Sftp {
     fn drop(&mut self) {
         // A channel that goes away must not leak descriptors.
         for slot in self.handles.iter_mut() {
-            if let Some(Handle::File(fd)) = slot.take() {
+            if let Some(Handle::File { fd, .. }) = slot.take() {
                 let _ = vfs::close(fd);
             }
         }

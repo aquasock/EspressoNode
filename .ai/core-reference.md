@@ -101,6 +101,8 @@ rules:
 | Why does a binary stream arrive with extra bytes | `SSH-002` |
 | How is aes128-gcm@openssh.com framed, and what advances its nonce | `SSH-003` |
 | How does an SFTP client decide a path is a directory | `SSH-004` |
+| Why did a large SSH packet hang the connection | `API-010` |
+| In what order may a FAT file be written safely | `FS-004` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -145,6 +147,8 @@ SSH-002: "ONLCR is a terminal output discipline, not part of the SSH channel pro
 SSH-003: "aes128-gcm@openssh.com and aes256-gcm@openssh.com (RFC 5647) send the 4-byte packet length in the clear as AAD, encrypt the rest with a 16-byte tag, and use a 12-byte nonce made of a 4-byte fixed field plus an 8-byte invocation counter that advances once per encrypted packet -- not the SSH sequence number, so the plaintext key-exchange packets do not count"
 SSH-004: "SFTP version 3 frames every packet as a uint32 length followed by a type byte and request id, and a client reads ATTR_PERMISSIONS as a whole POSIX st_mode -- S_IFDIR versus S_IFREG decides whether a path is a directory -- so permission bits alone make a directory look like a file; a client also ends a session by sending CHANNEL_EOF and waiting for the server to close"
 SSH-005: "RFC 4253 section 7.1 selects the first algorithm on the CLIENT's name-list that the server also supports, not the server's preference, and a strict client rejects a peer whose MAC name-list is empty -- AEAD ciphers never use a MAC, but the field must still be present and non-empty"
+API-010: "An SSH reassembly buffer must hold at least one whole packet, because a receiver cannot consume a partial packet and will stop reading once its buffer is full, so a limit smaller than the largest packet a peer may send deadlocks that connection with the TCP receive buffer full"
+FS-004: "FAT has no journal, so write order is the only crash safety: a chain and its data must be on the card before the directory entry that publishes the file, which makes an interruption cost orphaned clusters -- reclaimed by fsck -- instead of a directory entry pointing into free space, which a PC would cross-link with later allocations"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -479,6 +483,36 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "Measurement on this bench 2026-12-10 (core-log entry 14)"
   verification: "Confirmed on hardware by removal and restoration. With the empty MAC list, paramiko refused the connection before key exchange with 'Incompatible ssh server (no acceptable macs)' while OpenSSH connected normally, so the defect was real but masked by the client used for testing. With server-preference selection, paramiko constrained to a FileZilla-style list negotiated aes128-gcm@openssh.com, which is not the first name it offered; after the ordering fix the same constrained client negotiated aes256-gcm@openssh.com, its own first choice, and completed authentication, SFTP listing and a 65536-byte read hashing to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2. The operator then connected FileZilla itself, which had previously failed at 'Could not read from socket' after host-key verification, and reported it working, including browsing and downloading a file.
 
+- record_id: API-010
+  kind: EXTERNAL
+  topic_id: API
+  title: "A reassembly buffer must hold a whole packet, or the connection deadlocks"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "An SSH implementation cannot act on a partial packet: RFC 4253 section 6 frames each packet with a length followed by that many bytes, and the payload is only meaningful once all of it has arrived. A receiver that buffers inbound bytes therefore has to be able to hold its peer's largest legal packet, and MAX_PACKET bounds that at 35000 bytes of payload. If the buffer limit is smaller, the receiver stops reading once full while still waiting for the rest of a packet that can never arrive, and the TCP receive window then closes permanently."
+  consequence: "kernel/src/drivers/ssh/mod.rs had MAX_RX_BUFFER_SIZE at 8192, which silently capped the server at 8 KiB inbound packets. Every earlier feature fitted under that -- shell input, channel requests, key exchange -- so it never showed, but an SFTP WRITE carrying 32 KiB deadlocked the session: read_all refused to read more once the buffer was full, next_packet consumed nothing until the packet completed, and the TCP socket sat with a full receive queue while the listener stayed occupied, so every later connection was refused. The limit is now derived from MAX_PACKET plus its length field and tag with headroom rather than picked by feel, and this is the general rule for any buffered protocol reader in this kernel: the buffer bound must be computed from the maximum message, not from what current traffic happens to need."
+  sources:
+    - "RFC 4253 section 6: binary packet framing, the packet_length field and the MAX_PACKET bound"
+    - "kernel/src/drivers/ssh/mod.rs: MAX_RX_BUFFER_SIZE, read_all and next_packet"
+    - "kernel/src/drivers/ssh/sftp.rs: SSH_FXP_WRITE, whose data a client sends as one packet"
+    - "Measurement on this bench 2026-12-10 (core-log entry 15)"
+  verification: "Confirmed on hardware by cause and cure. With the 8192 limit, an SFTP upload of 32768 bytes hung: after the attempt /proc/net/diag reported tcp=4 with recvq=4096, the TCP receive buffer full and the state machine no longer draining it, and subsequent connections were refused until the board was reset. A 4096-byte upload in the same build succeeded, which is the boundary the limit predicts. After the limit was raised to roughly 39 KiB, uploads of 32768 and 200000 bytes both completed and reported their full size, and the 200000-byte file hashed on the board to ec0ebf98b6f2954bf0f7b839402b1ba245996c39d18e155414e91a2b4353c157, the hash of the bytes sent."
+
+- record_id: FS-004
+  kind: PROTOCOL
+  topic_id: FS
+  title: "FAT write order is its only crash safety: publish the directory entry last"
+  status: SOURCED
+  verified_date: 2026-12-10
+  statement: "FAT32 keeps no journal and no checksums, so a volume interrupted mid-write is inconsistent until something repairs it. The order in which the structures are touched decides what that inconsistency is. If a directory entry becomes visible before the clusters it names are marked allocated, the entry points into free space and a later allocation can hand the same cluster to another file, producing a cross-link. If the clusters and their data are written first and the directory entry last, an interruption leaves allocated clusters that no entry names, which fsck.fat reclaims as lost space."
+  consequence: "kernel/src/fs/fat32.rs writes in the second order. alloc_cluster marks the new cluster end-of-chain and then links it, all before its data is written; the data is written next; and the directory entry that makes the file exist is written last, after the long-name fragments but as the final reachable step. The secondary FAT copies are written before the primary so the authoritative copy is never the one caught mid-update. The consequence for a caller is that a failed upload may leave orphaned clusters, and that REMOVE, TRUNCATE and overwrite are separate risks because freeing a chain before the entry is updated would invert the safe order."
+  sources:
+    - "Microsoft FAT32 file system specification: the FAT, the directory entry's first-cluster and size fields, and the absence of journalling"
+    - "kernel/src/fs/fat32.rs: alloc_cluster, write_cluster, create and lock_held_flush_entry"
+    - "core-log entry 15"
+  verification: "SOURCED, not VERIFIED: the ordering is implemented as stated, but it has not been tested against a power interruption, so the claim that an interruption leaves orphans rather than a cross-link is an argument from the structure of FAT and not a measurement. The confirmation this record is waiting for is a deliberate power-cut test -- write a file, cut power mid-write, then run fsck.fat on the card and check that it reports lost clusters and no cross-links."
+
+
 
 
 - record_id: TOL-001
@@ -698,7 +732,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - Keep build results, failures, rationale, and chronology in `core-log.md`; cite a log entry number in `verification` instead of repeating it. An image's size and hash are log material, not reference material.
 - Do not add speculative records for topics that have not been looked up. An unanswered question stays out of this file until a source answers it.
 - Keep this file current rather than historical: when a record's source is replaced by a newer document or tool version, or its fact changes, revise the record in place and let git and `core-log.md` carry the history (section 1).
-- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-001 and FS-003 are the current two; SSH-001 moved to VERIFIED on 2026-12-10 (core-log entry 13).
+- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-001, FS-003 and FS-004 are the current three; SSH-001 moved to VERIFIED on 2026-12-10 (core-log entry 13).
 - A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
 
 ```yaml

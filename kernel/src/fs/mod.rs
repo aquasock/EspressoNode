@@ -3,6 +3,7 @@
 pub mod elf;
 pub mod espfs;
 pub mod fat32;
+pub mod fat_names;
 pub mod littlefs;
 pub mod procfs;
 pub mod ramfs;

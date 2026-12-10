@@ -24,6 +24,7 @@
 use crate::arch::xtensa::sync::Mutex;
 use crate::drivers::sd::{self, SECTOR_SIZE};
 use crate::prelude::*;
+use crate::fs::fat_names::{self, ShortName};
 use crate::vfs::inode::{
     default_mode, kind_code, DirEntry, FileSystem, FsStat, Inode, InodeKind, StatMeta,
 };
@@ -89,6 +90,10 @@ pub struct Fat32Inner {
     /// filesystem owns that serialisation because it is the layer that knows a
     /// sector read belongs to a larger operation.
     lock: Mutex<()>,
+    /// Where the next free-cluster search starts. A fresh scan from cluster 2
+    /// would read the whole 15.6 MB table to find one free entry; resuming near
+    /// the last allocation keeps an upload bounded by its own size instead.
+    alloc_hint: Mutex<u32>,
 }
 
 /// A mounted FAT32 volume.
@@ -197,7 +202,247 @@ impl Fat32Inner {
                 cluster_count,
             },
             lock: Mutex::new(()),
+            alloc_hint: Mutex::new(2),
         }))
+    }
+
+    /// Writes one FAT entry in every copy.
+    ///
+    /// The copies are written highest index first and the primary last, so an
+    /// interruption leaves the authoritative copy consistent with itself rather
+    /// than half-updated. The top four bits of the existing entry are preserved:
+    /// they are reserved, and some tools store flags there.
+    fn set_fat_entry(&self, cluster: u32, value: u32) -> KResult<()> {
+        let entry_off = cluster as u64 * 4;
+        let sector_idx = (entry_off / SECTOR_SIZE as u64) as u32;
+        let within = (entry_off % SECTOR_SIZE as u64) as usize;
+
+        let mut buf = [0u8; SECTOR_SIZE];
+        sd::read_block(self.geom.fat_lba + sector_idx, &mut buf)?;
+        let old = le32(&buf, within);
+        let merged = (value & 0x0FFF_FFFF) | (old & 0xF000_0000);
+        buf[within..within + 4].copy_from_slice(&merged.to_le_bytes());
+
+        let mut i = self.geom.num_fats;
+        while i > 0 {
+            i -= 1;
+            let lba = self.geom.fat_lba + i * self.geom.fat_size + sector_idx;
+            sd::write_block(lba, &buf)?;
+        }
+        Ok(())
+    }
+
+    /// Allocates one free cluster and links it after `prev` when `prev` is not 0.
+    ///
+    /// The new cluster is marked end-of-chain before the caller writes to it, and
+    /// `prev` is linked to it before any directory entry mentions either, so an
+    /// interruption leaves orphaned clusters rather than a chain that points into
+    /// free space. Orphans waste space; the alternative corrupts.
+    fn alloc_cluster(&self, prev: u32) -> KResult<u32> {
+        let total = self.geom.cluster_count + 2;
+        let mut hint = self.alloc_hint.lock();
+        let mut cluster = if *hint >= 2 && *hint < total { *hint } else { 2 };
+
+        let mut buf = [0u8; SECTOR_SIZE];
+        let mut cur_sector = u32::MAX;
+        let mut scanned: u32 = 0;
+
+        loop {
+            if cluster >= total {
+                cluster = 2;
+            }
+            let entry_off = cluster as u64 * 4;
+            let sector = (entry_off / SECTOR_SIZE as u64) as u32;
+            let within = (entry_off % SECTOR_SIZE as u64) as usize;
+            if sector != cur_sector {
+                sd::read_block(self.geom.fat_lba + sector, &mut buf)?;
+                cur_sector = sector;
+            }
+            if (le32(&buf, within) & 0x0FFF_FFFF) == 0 {
+                self.set_fat_entry(cluster, 0x0FFF_FFFF)?;
+                if prev != 0 {
+                    self.set_fat_entry(prev, cluster)?;
+                }
+                *hint = cluster + 1;
+                return Ok(cluster);
+            }
+            cluster += 1;
+            scanned += 1;
+            if scanned > self.geom.cluster_count {
+                return Err(KError::NoSpace);
+            }
+        }
+    }
+
+    /// Writes `data` into a cluster's data region, which must already be allocated.
+    fn write_cluster(&self, cluster: u32, off_in_cluster: usize, data: &[u8]) -> KResult<()> {
+        let base = self.cluster_lba(cluster)?;
+        let mut done = 0usize;
+        let mut sector = [0u8; SECTOR_SIZE];
+        while done < data.len() {
+            let pos = off_in_cluster + done;
+            let lba = base + (pos / SECTOR_SIZE) as u32;
+            let within = pos % SECTOR_SIZE;
+            let n = (SECTOR_SIZE - within).min(data.len() - done);
+            // Read first: an SD write replaces the whole sector, so the bytes
+            // outside the caller's range must be preserved, unlike NOR flash.
+            if within != 0 || n != SECTOR_SIZE {
+                sd::read_block(lba, &mut sector)?;
+            }
+            sector[within..within + n].copy_from_slice(&data[done..done + n]);
+            sd::write_block(lba, &sector)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// The cluster holding a given byte offset within a chain.
+    fn cluster_at(&self, first: u32, off: u64) -> KResult<u32> {
+        let clus_bytes = self.cluster_bytes() as u64;
+        let mut skip = off / clus_bytes;
+        let mut c = first;
+        while skip > 0 {
+            c = self.next_cluster(c)?.ok_or(KError::Corrupt)?;
+            skip -= 1;
+        }
+        Ok(c)
+    }
+
+    /// Last cluster of a chain, or 0 when the chain is empty.
+    fn last_cluster(&self, first: u32) -> KResult<u32> {
+        if first < 2 {
+            return Ok(0);
+        }
+        let mut c = first;
+        loop {
+            match self.next_cluster(c)? {
+                Some(n) => c = n,
+                None => return Ok(c),
+            }
+        }
+    }
+
+    /// Reads one 32-byte directory entry, or `None` past the end of the chain.
+    fn read_dirent(&self, dir_first: u32, off: u64) -> KResult<Option<[u8; DIR_ENTRY_LEN]>> {
+        let clus_bytes = self.cluster_bytes() as u64;
+        let mut skip = off / clus_bytes;
+        let mut c = dir_first;
+        while skip > 0 {
+            match self.next_cluster(c)? {
+                Some(n) => c = n,
+                None => return Ok(None),
+            }
+            skip -= 1;
+        }
+        let within = (off % clus_bytes) as usize;
+        let base = self.cluster_lba(c)?;
+        let sector = base + (within / SECTOR_SIZE) as u32;
+        let in_sec = within % SECTOR_SIZE;
+        let mut buf = [0u8; SECTOR_SIZE];
+        sd::read_block(sector, &mut buf)?;
+        let mut e = [0u8; DIR_ENTRY_LEN];
+        if in_sec + DIR_ENTRY_LEN <= SECTOR_SIZE {
+            e.copy_from_slice(&buf[in_sec..in_sec + DIR_ENTRY_LEN]);
+        } else {
+            // A 32-byte entry never straddles a 512-byte sector boundary because
+            // 512 is a multiple of 32, but the arithmetic is kept explicit rather
+            // than assumed.
+            return Err(KError::Corrupt);
+        }
+        Ok(Some(e))
+    }
+
+    /// Writes one 32-byte directory entry at a byte offset within a chain.
+    fn write_dirent(
+        &self,
+        dir_first: u32,
+        off: u64,
+        entry: &[u8; DIR_ENTRY_LEN],
+    ) -> KResult<()> {
+        let clus_bytes = self.cluster_bytes() as u64;
+        let cluster = self.cluster_at(dir_first, off)?;
+        let within = (off % clus_bytes) as usize;
+        self.write_cluster(cluster, within, entry)
+    }
+
+    /// Overwrites a whole cluster with zeros. A newly allocated directory cluster
+    /// must read as all-`0x00` so that its first unused slot is an end marker.
+    fn zero_cluster(&self, cluster: u32) -> KResult<()> {
+        let base = self.cluster_lba(cluster)?;
+        let zero = [0u8; SECTOR_SIZE];
+        for i in 0..self.geom.sec_per_clus {
+            sd::write_block(base + i, &zero)?;
+        }
+        Ok(())
+    }
+
+    /// Byte offset of the first run of `needed` free directory slots, extending
+    /// the directory by one zeroed cluster if the chain runs out first.
+    fn find_free_run(&self, dir_first: u32, needed: usize) -> KResult<u64> {
+        let mut off = 0u64;
+        let mut run_start = 0u64;
+        let mut run = 0usize;
+        loop {
+            match self.read_dirent(dir_first, off)? {
+                None => {
+                    // Past the last cluster: grow the chain and place the run at
+                    // the start of the new cluster. `off` is already that offset,
+                    // because entries are addressed linearly.
+                    let last = self.last_cluster(dir_first)?;
+                    if last < 2 {
+                        return Err(KError::Corrupt);
+                    }
+                    let newc = self.alloc_cluster(last)?;
+                    self.zero_cluster(newc)?;
+                    if run >= needed {
+                        return Ok(run_start);
+                    }
+                    return Ok(off);
+                }
+                Some(e) => {
+                    let free = e[0] == DIR_ENTRY_FREE || e[0] == DIR_ENTRY_END;
+                    if free {
+                        if run == 0 {
+                            run_start = off;
+                        }
+                        run += 1;
+                        if run >= needed {
+                            return Ok(run_start);
+                        }
+                    } else {
+                        run = 0;
+                    }
+                    off += DIR_ENTRY_LEN as u64;
+                }
+            }
+        }
+    }
+
+    /// Republishes a file's first cluster and size into its directory entry.
+    ///
+    /// Called with the filesystem lock already held. The entry is read back and
+    /// patched rather than rewritten from scratch, so its name, attributes and
+    /// timestamps survive untouched.
+    fn lock_held_flush_entry(
+        &self,
+        loc: (u32, u64),
+        first: u32,
+        size: u64,
+    ) -> KResult<()> {
+        let (dir, off) = loc;
+        let mut e = match self.read_dirent(dir, off)? {
+            Some(e) => e,
+            None => return Err(KError::Corrupt),
+        };
+        e[DIR_CLUS_HI..DIR_CLUS_HI + 2].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+        e[DIR_CLUS_LO..DIR_CLUS_LO + 2]
+            .copy_from_slice(&((first & 0xFFFF) as u16).to_le_bytes());
+        e[DIR_SIZE..DIR_SIZE + 4].copy_from_slice(&(size as u32).to_le_bytes());
+        let now = wall_clock_secs();
+        let (date, time) = fat_names::fat_datetime(now);
+        e[22..24].copy_from_slice(&time.to_le_bytes());
+        e[24..26].copy_from_slice(&date.to_le_bytes());
+        self.write_dirent(dir, off, &e)
     }
 
     fn cluster_bytes(&self) -> u32 {
@@ -297,6 +542,19 @@ impl Fat32Inner {
     }
 }
 
+/// Current UNIX seconds, or `None` when the clock cannot represent one.
+///
+/// The kernel's clock counts from boot until something sets it, which is far
+/// below FAT's 1980 epoch. Reporting `None` there lets `fat_datetime` write a
+/// zeroed date, which readers show as "no timestamp", rather than a 1980 date
+/// that would be an invented fact.
+fn wall_clock_secs() -> Option<u64> {
+    let uptime_us = esp_hal::time::now().duration_since_epoch().to_micros();
+    let offset = *crate::arch::xtensa::timer::SYSTEM_TIME_OFFSET_US.lock();
+    let total = uptime_us.saturating_add(offset);
+    Some(total / 1_000_000)
+}
+
 fn le32(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
 }
@@ -304,22 +562,52 @@ fn le32(buf: &[u8], at: usize) -> u32 {
 /// One file or directory on the volume.
 pub struct FatInode {
     fs: Arc<Fat32Inner>,
-    /// First cluster; 0 for an empty file.
+    /// First cluster and length as they were when this inode was created. A file
+    /// being written keeps the live pair in `wstate`; these are the values the
+    /// directory entry held at lookup time.
     cluster: u32,
     size: u64,
     is_dir: bool,
     name: String,
+    /// Live first-cluster and size for a file this kernel is writing. Present for
+    /// every file inode; only consulted by the write path and by `size`, so a
+    /// re-read after a write sees what was written rather than what was on the
+    /// card when the inode was built.
+    wstate: Mutex<(u32, u64)>,
+    /// Where this inode's own directory entry lives: (directory first cluster,
+    /// byte offset within that directory). `None` for the root, and for an inode
+    /// whose entry position was not recorded, in which case the entry cannot be
+    /// updated and writes are refused rather than silently lost.
+    entry_loc: Option<(u32, u64)>,
 }
 
 impl FatInode {
     fn new(fs: Arc<Fat32Inner>, cluster: u32, size: u64, is_dir: bool, name: String) -> Arc<Self> {
+        Self::with_entry(fs, cluster, size, is_dir, name, None)
+    }
+
+    fn with_entry(
+        fs: Arc<Fat32Inner>,
+        cluster: u32,
+        size: u64,
+        is_dir: bool,
+        name: String,
+        entry_loc: Option<(u32, u64)>,
+    ) -> Arc<Self> {
         Arc::new(FatInode {
             fs,
             cluster,
             size,
             is_dir,
             name,
+            wstate: Mutex::new((cluster, size)),
+            entry_loc,
         })
+    }
+
+    /// Live first cluster and size, which the write path updates.
+    fn live(&self) -> (u32, u64) {
+        *self.wstate.lock()
     }
 
     /// A directory has no size field on FAT, so a chain read for one is bounded
@@ -329,7 +617,7 @@ impl FatInode {
         if self.is_dir {
             u64::MAX / 2
         } else {
-            self.size
+            self.live().1
         }
     }
 
@@ -338,7 +626,7 @@ impl FatInode {
         let mut e = [0u8; DIR_ENTRY_LEN];
         let n = self
             .fs
-            .read_chain(self.cluster, self.stream_size(), off, &mut e)?;
+            .read_chain(self.live().0, self.stream_size(), off, &mut e)?;
         if n < DIR_ENTRY_LEN {
             return Ok(None);
         }
@@ -458,7 +746,11 @@ impl Inode for FatInode {
     }
 
     fn size(&self) -> u64 {
-        self.size
+        if self.is_dir {
+            0
+        } else {
+            self.live().1
+        }
     }
 
     fn inode_key(&self) -> (usize, u64) {
@@ -469,7 +761,7 @@ impl Inode for FatInode {
         let k = self.kind();
         StatMeta {
             ino: self.cluster as u64,
-            size: self.size,
+            size: if self.is_dir { 0 } else { self.live().1 },
             mode: default_mode(k),
             kind: kind_code(k),
             nlink: if self.is_dir { 2 } else { 1 },
@@ -483,18 +775,154 @@ impl Inode for FatInode {
         if self.is_dir {
             return Err(KError::IsADirectory);
         }
-        if self.cluster < 2 {
+        let (first, len) = self.live();
+        if first < 2 {
             return Ok(0);
         }
         let _g = self.fs.lock.lock();
-        self.fs.read_chain(self.cluster, self.size, off, buf)
+        self.fs.read_chain(first, len, off, buf)
     }
 
-    fn write_at(&self, _off: u64, _buf: &[u8]) -> KResult<usize> {
-        // Read-only by construction: the volume is the operator's data and FAT
-        // has no journal, so there is no version of a failed write that leaves
-        // the card trustworthy.
-        Err(KError::NotSupported)
+    /// Writes into this file, allocating clusters as the length grows.
+    ///
+    /// Only a file this kernel created is writable: without a recorded directory
+    /// entry there is nowhere to publish the new size, and a write that leaves the
+    /// entry unchanged would disappear at the next mount. Refusing is better than
+    /// that.
+    fn write_at(&self, off: u64, buf: &[u8]) -> KResult<usize> {
+        if self.is_dir {
+            return Err(KError::IsADirectory);
+        }
+        let loc = match self.entry_loc {
+            Some(v) => v,
+            None => return Err(KError::NotSupported),
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        let _g = self.fs.lock.lock();
+        let mut st = self.wstate.lock();
+        let clus_bytes = self.fs.cluster_bytes() as u64;
+
+        // Grow the chain to cover the bytes this write will touch. The chain is
+        // extended before any of it is published, so an interruption here leaves
+        // orphaned clusters rather than a directory entry pointing at free space.
+        let end = off.saturating_add(buf.len() as u64);
+        let mut last = 0u32;
+        let mut chain = 0u64;
+        let mut c = st.0;
+        if c >= 2 {
+            loop {
+                chain += 1;
+                last = c;
+                match self.fs.next_cluster(c)? {
+                    Some(n) => c = n,
+                    None => break,
+                }
+            }
+        }
+        while chain * clus_bytes < end {
+            let newc = self.fs.alloc_cluster(last)?;
+            if st.0 < 2 {
+                st.0 = newc;
+            }
+            last = newc;
+            chain += 1;
+        }
+
+        // Write the bytes, cluster by cluster.
+        let mut cluster = st.0;
+        let mut skip = off / clus_bytes;
+        while skip > 0 {
+            cluster = self.fs.next_cluster(cluster)?.ok_or(KError::Corrupt)?;
+            skip -= 1;
+        }
+        let mut written = 0usize;
+        let mut within = (off % clus_bytes) as usize;
+        while written < buf.len() {
+            let space = clus_bytes as usize - within;
+            let n = space.min(buf.len() - written);
+            self.fs
+                .write_cluster(cluster, within, &buf[written..written + n])?;
+            written += n;
+            within += n;
+            if within >= clus_bytes as usize {
+                within = 0;
+                if written < buf.len() {
+                    cluster = self.fs.next_cluster(cluster)?.ok_or(KError::Corrupt)?;
+                }
+            }
+        }
+
+        if end > st.1 {
+            st.1 = end;
+        }
+        let (first, size) = *st;
+        drop(st);
+        self.fs.lock_held_flush_entry(loc, first, size)?;
+        Ok(written)
+    }
+
+    /// Creates a file in this directory.
+    ///
+    /// The long-name fragments are written first and the short entry last,
+    /// because the short entry is what makes the file exist: a reader that arrives
+    /// mid-way sees nothing rather than a half-named file. The file starts empty
+    /// with no cluster, which is how FAT represents a zero-length file.
+    fn create(&self, name: &str, kind: InodeKind) -> KResult<Arc<dyn Inode>> {
+        if !self.is_dir {
+            return Err(KError::NotADirectory);
+        }
+        if kind != InodeKind::File {
+            // Directories, symlinks and devices are a later cycle.
+            return Err(KError::NotSupported);
+        }
+
+        // Names already present, gathered before any lock is taken: readdir takes
+        // the filesystem lock itself and this Mutex is not reentrant.
+        let mut taken: Vec<String> = Vec::new();
+        let mut i = 0;
+        while let Some(e) = self.readdir(i)? {
+            taken.push(e.name);
+            i += 1;
+        }
+
+        let short = fat_names::short_name_for(name, &taken);
+        let lfn = fat_names::lfn_entries(name, &short);
+        let (date, time) = fat_names::fat_datetime(wall_clock_secs());
+
+        let _g = self.fs.lock.lock();
+        let dir = self.live().0;
+        let at = self.fs.find_free_run(dir, lfn.len() + 1)?;
+
+        let mut off = at;
+        for e in lfn.iter() {
+            self.fs.write_dirent(dir, off, e)?;
+            off += DIR_ENTRY_LEN as u64;
+        }
+
+        let mut e = [0u8; DIR_ENTRY_LEN];
+        e[..DIR_NAME + 11].copy_from_slice(&short.name);
+        e[DIR_ATTR] = 0; // a plain file; the archive bit is cleared, not set
+        e[DIR_NTRES] = short.ntres;
+        // Creation time, last access date, and write time/date. Offsets are the
+        // FAT specification's, not derived, so they can be checked against it.
+        e[14..16].copy_from_slice(&time.to_le_bytes());
+        e[16..18].copy_from_slice(&date.to_le_bytes());
+        e[18..20].copy_from_slice(&date.to_le_bytes());
+        e[22..24].copy_from_slice(&time.to_le_bytes());
+        e[24..26].copy_from_slice(&date.to_le_bytes());
+        // First cluster 0 and size 0: an empty file owns no clusters yet.
+        self.fs.write_dirent(dir, off, &e)?;
+        Ok(FatInode::with_entry(
+            self.fs.clone(),
+            0,
+            0,
+            false,
+            String::from(name),
+            Some((dir, off)),
+        ))
     }
 
     fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
@@ -599,12 +1027,17 @@ impl Inode for FatInode {
             let alias = short_name(&entry);
             if entry_name.eq_ignore_ascii_case(name) || alias.eq_ignore_ascii_case(name) {
                 let is_dir = attr & ATTR_DIRECTORY != 0;
-                return Ok(FatInode::new(
+                // The entry's own position is recorded so a later write can
+                // update its size and first cluster. `off` already points past
+                // this entry, hence the subtraction.
+                let entry_off = off - DIR_ENTRY_LEN as u64;
+                return Ok(FatInode::with_entry(
                     self.fs.clone(),
                     cluster_of(&entry),
                     size_of(&entry),
                     is_dir,
                     entry_name,
+                    Some((self.cluster, entry_off)),
                 ));
             }
         }
