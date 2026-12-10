@@ -773,3 +773,32 @@ Run `sudo fsck.fat -n -v` on the card this cycle produced, which is the check th
 - User Test: NOT RUN
 
 ---
+## 25 COMMIT Unreleased 2026-12-10T14:03:11-07:00
+
+#### Coming From:
+
+Unreleased 8cee7a1
+
+#### Purpose:
+
+Record the filesystem check of the volume the RENAME cycle produced, which was the one verification that cycle could not make on its own.
+
+#### Outcome:
+
+The check came back completely silent, which is the first time in this sequence. `fsck.fat -n -v` on the card reports ten files and 109 clusters in use and says nothing else: no unused clusters, no duplicate directory entry, no cross-link, no free-cluster-summary error, and this time not even the boot-sector to backup difference at offset 65 that had appeared in almost every earlier run. The cluster count reconciles exactly against the size accounting, 106 clusters for the seven files including the 93 of `powercut.bin`, plus three for the root, `logs` and `telemetry` directories, and the file count of ten is those seven plus the three directories. That closes the last open question about rename, since a copy-then-delete that had left an orphaned chain or an orphaned long-name run would have shown up as either an unused cluster or a duplicate entry, and neither appears. `FS-011` was revised in place to record it. No code changed in this cycle, so the tree is identical to `8cee7a1` and nothing was built or deployed. What this does not establish: it is evidence about the volume as it now stands after ordinary use, not about an interrupted rename, so the cross-link window described in `FS-011` remains reasoned from the ordering rather than observed, and staging that interruption is still the way to close it. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 24 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, confirmed the log holds twenty-five entries, and confirmed the reference still holds 44 records with all 44 indexed and `FS-009` its only SOURCED one.
+
+#### Next Steps:
+
+`FS-009` is the last unverified record in the reference and needs an interrupted deletion, which is now the mirror of the power-cut test already done: begin removing a file with a long chain, cut power partway, and confirm fsck reports orphaned clusters rather than a cross-link, which would show the unpublish-then-free order holding in the direction it has not yet been tested. Then fold the directory-entry walk out of `unlink` and `rmdir` into the `find_entry` and `free_dirent_run` helpers that rename already uses, so one implementation serves all three instead of three that can drift apart; that refactor is small and the tests around deletion already exist to catch it going wrong. Two smaller defects have now been open for many cycles and are worth attention: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, which offsets any raw stream a client reads, and a session reopened immediately after one closes being refused until the socket frees, which interrupts scripted verification repeatedly. Also open: the compiled SSH credential is gone from the tree but present in history at `a5d0161`, so that pair must be treated as disclosed until the operator decides whether to rewrite history; a non-root identity for the privilege paths; the configured SSID missing from scans; surfacing the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: NOT RUN
+
+---
