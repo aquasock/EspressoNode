@@ -173,6 +173,16 @@ pub trait Inode: Send + Sync {
         Err(KError::NotADirectory)
     }
 
+    /// Removes a subdirectory from this directory, which must be empty.
+    ///
+    /// Separate from `unlink` because the emptiness rule belongs to the
+    /// filesystem: it is the only layer that can see whether a directory holds
+    /// anything, and a caller that removed a non-empty one would strand its
+    /// contents with no name to reach them by.
+    fn rmdir(&self, _name: &str) -> KResult<()> {
+        Err(KError::NotSupported)
+    }
+
     fn unlink(&self, _name: &str) -> KResult<()> {
         Err(KError::NotADirectory)
     }

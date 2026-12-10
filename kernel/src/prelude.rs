@@ -33,6 +33,10 @@ pub enum KError {
 
     NameTooLong,
 
+    /// A directory that still holds entries cannot be removed. Distinct from Busy
+    /// because the caller's remedy differs: empty it, rather than close something.
+    NotEmpty,
+
     NoSpace,
 
     Corrupt,
@@ -64,6 +68,7 @@ impl KError {
             KError::TableFull => -23,
             KError::NoSpace => -28,
             KError::NameTooLong => -36,
+            KError::NotEmpty => -39,
             KError::WouldBlock => -11,
             KError::Timeout => -110,
             KError::NotSupported => -95,

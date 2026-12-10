@@ -705,3 +705,38 @@ None.
 - User Test: NOT RUN
 
 ---
+## 23 COMMIT Unreleased 2026-12-10T13:49:07-07:00
+
+#### Coming From:
+
+Unreleased 543eba9
+
+#### Purpose:
+
+Add MKDIR and RMDIR, the first operations that create and destroy a directory, and correct `Fat32::sync`, whose comment had claimed since the read-only era that this filesystem never writes.
+
+#### Outcome:
+
+Directories can now be created and removed, and the cycle's most useful finding came from testing rather than from reading. `FatInode::create` gained a directory branch: it allocates a cluster, zeroes it, writes the dot and dot-dot entries into it, and only then publishes the parent's entry naming that cluster, which keeps the same publish-last order as a file. `FatInode::rmdir` checks emptiness before touching anything, since a directory removed while it still holds children strands them with no name to reach them by, and then unpublishes before freeing exactly as `unlink` does. `Inode::rmdir` is a separate trait method rather than an overload of `unlink` because emptiness is a fact only the filesystem can see, and `vfs::rmdir` applies the same dot and dot-dot guard that `vfs::unlink` uses, for the same reason. `KError::NotEmpty` was added rather than reusing Busy, because the caller's remedy differs: empty the directory rather than close something. SFTP gained `SSH_FXP_MKDIR` and `SSH_FXP_RMDIR`, ignoring the attributes a client sends for a new directory since FAT has no per-directory permission to honour, and naming "directory not empty" as itself so a client can show it. Two defects were found by running it. The first is the one worth recording: the published directory entry was written with its first-cluster field left at zero, because the attribute was set but the cluster was not, so at the root mkdir appeared to succeed while the new directory resolved as a file and any nested mkdir inside it failed with InvalidArgument. That is a defect a shallow test passes, and it was caught only because nesting was tested as well as creation. The second was mine in the reference rather than the code and is noted below. `Fat32::sync` now states the real reason it has nothing to flush, which is that there is no write-back cache, every sector going to the card inside the call that changed it, and that it deliberately does not mark the volume clean because the clean mark belongs to closing the last descriptor and syncing mid-file would declare a truncated file sound. fsck on the resulting volume reported the two leaked clusters that the cluster-0 build had left behind, and its free-cluster figure needed care to read correctly: the summary the kernel wrote was right and fsck's "really" figure was post-repair, which was checked by reconstructing the pre-repair count, 113 live clusters plus two reclaimed and one truncated from the power-cut file's chain making 116, exactly what the summary claimed. So there is no accounting defect; the two orphans are damage from the bug already fixed in this same cycle, since a directory whose entry names cluster 0 cannot have that cluster freed by a later rmdir. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the changed code, and 327 of 327 host tests, including new cases that pin the dot-dot rule as data: a child of the root stores zero, a child of a subdirectory stores the parent's cluster, dot and dot-dot are distinguishable by their second byte so a dotfile cannot be mistaken for one, and a directory is only empty when nothing but those two entries is present. The image is 2270352 bytes with sha256 `561fa639205be88b1fcaba7d684d286266cee3ee80413e171717938bfa63d3c4`, written at 0x20000 with a verified hash. On hardware, three levels of directory were created and each listed correctly from its parent, a file written inside the innermost directory read back intact, rmdir refused a directory holding a child and refused one holding a file, rmdir succeeded on the empty one, and `blk64k.bin` still hashes to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2`. The console soak passed 2 of 2 runs at 200 of 200 sdbench passes. Not verified: the operator did not report a hardware result, so User Test is NOT RUN; RENAME is not implemented; and the two orphaned clusters are still on the card until `fsck.fat -a` reclaims them, along with the extra chain cluster the power-cut file carries. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 22 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds twenty-three entries, and confirmed the reference gained one record, `FS-010`, taking it to 43 with all 43 indexed, and `FS-009` the only one still SOURCED.
+
+#### Next Steps:
+
+Run `sudo fsck.fat -a` on the unmounted card to reclaim the two orphaned clusters and truncate the power-cut file's chain, which should leave a volume that reports nothing at all. Then RENAME, the last of the four operations and the hardest, because FAT has no rename primitive: it is copy the directory entry then delete the old one, with a window in which both names exist or neither does, and a name that no longer fits its 8.3 alias needs its long-name run rewritten as well. The decision to make before writing it is whether cross-directory renames are refused, which shrinks that window to the single directory that holds both names. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which appeared twice in this cycle again. `FS-009` is the only unverified record left and needs an interrupted deletion, which is cheap now that the machinery exists. Also open: the compiled SSH credential is gone from the tree but present in history at `a5d0161`, so that pair must be treated as disclosed until the operator decides whether to rewrite history; a non-root identity for the privilege paths; the configured SSID missing from scans; surfacing the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/ssh/sftp.rs
+- kernel/src/fs/fat32.rs
+- kernel/src/prelude.rs
+- kernel/src/shell/commands/mod.rs
+- kernel/src/vfs/inode.rs
+- kernel/src/vfs/mod.rs
+- tools/tests/fat32_write_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

@@ -1339,6 +1339,7 @@ fn err_str(e: KError) -> &'static str {
         KError::AlreadyExists => "already exists",
         KError::NotADirectory => "not a directory",
         KError::IsADirectory => "is a directory",
+        KError::NotEmpty => "directory not empty",
         KError::InvalidArgument => "invalid argument",
         KError::PermissionDenied => "permission denied",
         KError::NotSupported => "not supported",

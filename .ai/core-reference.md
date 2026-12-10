@@ -110,6 +110,7 @@ rules:
 | Must the FSInfo free-cluster count be maintained | `FS-007` |
 | Is BPB_FSInfo relative to the volume or the FAT | `FS-008` |
 | In what order may a FAT file be deleted safely | `FS-009` |
+| What must a new FAT directory start with | `FS-010` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -161,6 +162,7 @@ FS-006: "Uniqueness in a FAT directory is a property of the 11-byte 8.3 name, no
 FS-007: "FSInfo records a free-cluster count at offset 488 of the sector named in BPB_FSInfo, behind the lead signature 0x41615252 and the structure signature 0x61417272 at offset 484; 0xFFFFFFFF means unknown, and a writer that allocates without decrementing it leaves a summary that every checker reports as wrong"
 FS-008: "BPB_FSInfo is a sector number relative to the START OF THE VOLUME, not to the first FAT, so it is added to the partition LBA; adding it to the FAT LBA instead reads a sector inside FAT1, whose contents will not carry the FSInfo signatures, and a signature-guarded update then silently does nothing"
 FS-009: "Deletion in FAT is the mirror of creation: the directory entry must be unpublished before its chain is freed, because the reverse order leaves an entry naming clusters the FAT calls free, which a later allocation hands to another file, whereas the safe order costs only orphaned clusters that a checker reclaims"
+FS-010: "A FAT directory owns a cluster like a file does, and its entry must name that cluster; it begins with two 11-byte entries, dot pointing at itself and dot-dot at its parent, where a child of the root stores zero rather than the root's cluster number because the root has no parent entry"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -568,6 +570,21 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/fs/fat32.rs: FatInode::unlink, free_chain and fsinfo_freed"
     - "Measurement on this bench 2026-12-10 (core-log entry 19)"
   verification: "Confirmed on hardware in both directions. Nine files were deleted over SFTP, including one long-named file whose fragments had to go with it and two that fsck had earlier reported as duplicate entries; fsck then reported nine files and sixteen clusters in use with no unused clusters and no duplicate entries. A three-cluster file created and then deleted moved the on-disk free count down by three and back up by three, and blk64k.bin still hashed to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2 afterwards, so unrelated data survived the deletions. Removing a directory was refused, and removing a file another descriptor held open was refused, which is a deliberate divergence from POSIX recorded in the same cycle. Revised 2026-12-10 (core-log entry 22): the freeing half is still unproven by interruption. The power-cut test exercised the write path, and its fsck showed no unused clusters, which is consistent with deletions crediting the count correctly, but no deletion was interrupted. What did get confirmed is that the free path and the summary agree under ordinary use: after ten files were deleted their clusters returned to the count exactly, and the accounting balanced against fsck's own figure of 109 clusters in use."
+- record_id: FS-010
+  kind: PROTOCOL
+  topic_id: FS
+  title: "A directory owns a cluster, and its dot-dot goes to zero when the parent is root"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "A FAT directory is not a special entry type with no storage: its directory entry carries a first-cluster field exactly as a file's does, and the cluster it names holds the directory's own entries. The first two of those entries are literal 11-byte names, dot and dot-dot, both with the directory attribute and a size of zero. Dot names the directory itself; dot-dot names the parent's first cluster, except when the parent is the root, where it must be 0. The root has no entry of its own to point at, and zero is the reserved value meaning exactly that."
+  consequence: "kernel/src/fs/fat32.rs create() allocates and zeroes a cluster for a directory, writes its dot entries there, and only then publishes the parent's entry naming it, which is the same publish-last order as a file. Two mistakes are easy here and both were made and caught. Omitting the first-cluster field in the published entry leaves a directory that claims cluster 0, which every lookup rejects, so it appears as a file and anything nested inside it fails; that fault is invisible at the root if only creation is tested, because the entry itself looks fine. And writing the parent's cluster number into a child of the root produces a tree that a checker reports as a cross-link rather than as a naming error, so a wrong dot-dot presents as corruption. `dotdot_target` therefore answers 0 for the root specifically."
+  sources:
+    - "Microsoft FAT32 file system specification: the directory entry's first-cluster field, and the dot and dot-dot entries with root's parent as zero"
+    - "fsck.fat 4.2 on this bench: its cross-link and unused-cluster checks, which are what a wrong dot-dot or an unpublished cluster produce"
+    - "kernel/src/fs/fat32.rs: create's directory branch, write_dir_dots and dotdot_target"
+    - "Measurement on this bench 2026-12-10 (core-log entry 23)"
+  verification: "Confirmed on hardware. Three levels of directory were created and each level listed correctly from its parent, a file written inside the innermost directory read back intact, rmdir refused a directory holding a child and refused one holding a file, and rmdir succeeded on an empty one. The cluster-0 defect was found by exactly that test rather than by reading: root-level mkdir appeared to succeed while nested mkdir failed, and fsck later attributed the two leaked clusters to directories created by that build whose entries named cluster 0, since a later rmdir read cluster 0 and the free path treats 0 as nothing to free. fsck on the resulting volume reported no cross-link and no duplicate entry across the three-level tree, and its free-cluster arithmetic reconciled exactly with the kernel's once its own pending repairs were accounted for."
+
 
 
 - record_id: FS-006

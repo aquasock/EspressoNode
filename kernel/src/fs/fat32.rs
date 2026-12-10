@@ -487,6 +487,40 @@ impl Fat32Inner {
         self.write_cluster(cluster, within, entry)
     }
 
+    /// Writes the dot and dot-dot entries into a freshly zeroed directory cluster.
+    ///
+    /// `self_cluster` is the new directory's own first cluster; `parent` is what
+    /// its dot-dot must name. Both entries carry the directory attribute, a size of
+    /// zero and no long name: the names are space-padded to eleven bytes with no
+    /// extension.
+    ///
+    /// The dot-dot rule is the trap. It names the parent's first cluster EXCEPT
+    /// where the parent is the root, where it must be 0. The root has no entry to
+    /// point at, and a reader that follows a non-zero value there can walk back into
+    /// the root and loop. That is why `dotdot_target` answers 0 for the root rather
+    /// than its cluster number.
+    fn write_dir_dots(&self, self_cluster: u32, parent: u32) -> KResult<()> {
+        fn entry(name: [u8; 11], cluster: u32) -> [u8; DIR_ENTRY_LEN] {
+            let mut e = [0u8; DIR_ENTRY_LEN];
+            e[..DIR_NAME + 11].copy_from_slice(&name);
+            e[DIR_ATTR] = ATTR_DIRECTORY;
+            e[DIR_CLUS_HI..DIR_CLUS_HI + 2]
+                .copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+            e[DIR_CLUS_LO..DIR_CLUS_LO + 2]
+                .copy_from_slice(&((cluster & 0xFFFF) as u16).to_le_bytes());
+            e
+        }
+        let mut dot = [b' '; 11];
+        dot[0] = b'.';
+        let mut dotdot = [b' '; 11];
+        dotdot[0] = b'.';
+        dotdot[1] = b'.';
+
+        self.write_dirent(self_cluster, 0, &entry(dot, self_cluster))?;
+        self.write_dirent(self_cluster, DIR_ENTRY_LEN as u64, &entry(dotdot, parent))?;
+        Ok(())
+    }
+
     /// Overwrites a whole cluster with zeros. A newly allocated directory cluster
     /// must read as all-`0x00` so that its first unused slot is an end marker.
     fn zero_cluster(&self, cluster: u32) -> KResult<()> {
@@ -856,6 +890,21 @@ impl FatInode {
         })
     }
 
+    /// What this directory's children should put in their dot-dot entry.
+    ///
+    /// Normally this directory's own first cluster. For the root it is 0, because
+    /// the root has no parent entry and the specification reserves zero for exactly
+    /// that meaning. Getting this wrong produces a directory tree that a checker
+    /// reports as a cross-link rather than as a naming error, and that a reader can
+    /// loop on.
+    fn dotdot_target(&self) -> u32 {
+        if self.live().0 == self.fs.geom.root_cluster {
+            0
+        } else {
+            self.live().0
+        }
+    }
+
     /// The 8.3 names present in this directory.
     ///
     /// Needed because an 8.3 name is what collides: two long names that differ
@@ -1186,10 +1235,11 @@ impl Inode for FatInode {
         if !self.is_dir {
             return Err(KError::NotADirectory);
         }
-        if kind != InodeKind::File {
-            // Directories, symlinks and devices are a later cycle.
+        if kind != InodeKind::File && kind != InodeKind::Dir {
+            // Symlinks and devices are not representable on FAT here.
             return Err(KError::NotSupported);
         }
+        let is_dir = kind == InodeKind::Dir;
 
         let (date, time) = fat_names::fat_datetime(wall_clock_secs());
 
@@ -1205,6 +1255,21 @@ impl Inode for FatInode {
         // change, so the dirty mark has to precede it rather than the first write.
         self.fs.mark_dirty()?;
         let dir = self.live().0;
+
+        // A new directory needs its own cluster before anything else, because its
+        // entry has to name it. Allocating first and publishing last keeps the
+        // same ordering as a file: an interruption before the parent entry is
+        // written leaves one unusable cluster, not a directory that cannot be
+        // opened.
+        let self_cluster = if is_dir {
+            let c = self.fs.alloc_cluster(0)?;
+            self.fs.zero_cluster(c)?;
+            self.fs.write_dir_dots(c, self.dotdot_target())?;
+            c
+        } else {
+            0
+        };
+
         let at = self.fs.find_free_run(dir, lfn.len() + 1)?;
 
         let mut off = at;
@@ -1215,7 +1280,9 @@ impl Inode for FatInode {
 
         let mut e = [0u8; DIR_ENTRY_LEN];
         e[..DIR_NAME + 11].copy_from_slice(&short.name);
-        e[DIR_ATTR] = 0; // a plain file; the archive bit is cleared, not set
+        // A directory sets the directory attribute; a file leaves it clear and
+        // does not set the archive bit either.
+        e[DIR_ATTR] = if is_dir { ATTR_DIRECTORY } else { 0 };
         e[DIR_NTRES] = short.ntres;
         // Creation time, last access date, and write time/date. Offsets are the
         // FAT specification's, not derived, so they can be checked against it.
@@ -1224,8 +1291,33 @@ impl Inode for FatInode {
         e[18..20].copy_from_slice(&date.to_le_bytes());
         e[22..24].copy_from_slice(&time.to_le_bytes());
         e[24..26].copy_from_slice(&date.to_le_bytes());
-        // First cluster 0 and size 0: an empty file owns no clusters yet.
+        // The first-cluster field. A file starts at cluster 0 with size 0, so the
+        // field is left as written above; a directory must name the cluster that
+        // already holds its dot entries. Omitting this for a directory publishes an
+        // entry claiming cluster 0, which no reader can follow: `cluster_lba`
+        // rejects cluster 0 outright, so the directory appears as a file and
+        // anything nested inside it fails with InvalidArgument.
+        if is_dir {
+            e[DIR_CLUS_HI..DIR_CLUS_HI + 2]
+                .copy_from_slice(&((self_cluster >> 16) as u16).to_le_bytes());
+            e[DIR_CLUS_LO..DIR_CLUS_LO + 2]
+                .copy_from_slice(&((self_cluster & 0xFFFF) as u16).to_le_bytes());
+        }
+        // A directory's size field is always 0; a file's starts at 0 and grows.
         self.fs.write_dirent(dir, off, &e)?;
+        if is_dir {
+            // A directory is complete the moment its entry is published, so this
+            // is where the volume becomes consistent again.
+            self.fs.mark_clean()?;
+            return Ok(FatInode::with_entry(
+                self.fs.clone(),
+                self_cluster,
+                0,
+                true,
+                String::from(name),
+                Some((dir, off)),
+            ));
+        }
         // Stays dirty on purpose: the file exists but is empty, and the caller is
         // about to fill it. `on_close` is what marks the volume clean.
         Ok(FatInode::with_entry(
@@ -1251,6 +1343,132 @@ impl Inode for FatInode {
     /// immediately BEFORE it, so a deletion that marked only the short entry would
     /// leave orphaned fragments that a reader would attach to whatever file came
     /// next in the directory, silently renaming it.
+    /// Removes an empty subdirectory.
+    ///
+    /// Emptiness is checked before anything is touched: a directory is empty when
+    /// every slot after its dot and dot-dot entries is free or past the end. Getting
+    /// this wrong in the permissive direction would unpublish a directory whose
+    /// children then have no name to be reached by, which is data loss that a
+    /// checker can only report as lost clusters.
+    ///
+    /// The order afterwards is the same as `unlink`: unpublish, then free.
+    fn rmdir(&self, name: &str) -> KResult<()> {
+        if !self.is_dir {
+            return Err(KError::NotADirectory);
+        }
+
+        let _g = self.fs.lock.lock();
+        let dir = self.live().0;
+
+        // Locate the entry without modifying anything yet.
+        let mut off = 0u64;
+        let mut run_start: Option<u64> = None;
+        let mut lfn = LfnBuf::new();
+        let mut found: Option<(u64, u64, [u8; DIR_ENTRY_LEN])> = None;
+        loop {
+            let entry = match self.fs.read_dirent(dir, off)? {
+                Some(e) => e,
+                None => break,
+            };
+            let here = off;
+            off += DIR_ENTRY_LEN as u64;
+            if entry[DIR_NAME] == DIR_ENTRY_END {
+                break;
+            }
+            if entry[DIR_NAME] == DIR_ENTRY_FREE {
+                run_start = None;
+                lfn.reset();
+                continue;
+            }
+            let attr = entry[DIR_ATTR];
+            if attr == ATTR_LFN {
+                if run_start.is_none() {
+                    run_start = Some(here);
+                }
+                lfn.push(&entry);
+                continue;
+            }
+            if attr & ATTR_VOLUME_ID != 0 {
+                run_start = None;
+                lfn.reset();
+                continue;
+            }
+            let long = lfn.name();
+            let alias = short_name(&entry);
+            let matches = long
+                .as_ref()
+                .map(|l| l.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+                || alias.eq_ignore_ascii_case(name);
+            if matches {
+                found = Some((run_start.unwrap_or(here), here, entry));
+                break;
+            }
+            run_start = None;
+            lfn.reset();
+        }
+
+        let (first_off, short_off, entry) = match found {
+            Some(v) => v,
+            None => return Err(KError::NotFound),
+        };
+        if entry[DIR_ATTR] & ATTR_DIRECTORY == 0 {
+            return Err(KError::NotADirectory);
+        }
+        if entry[DIR_NAME] == b'.' {
+            // Belt and braces: never remove dot or dot-dot even if a name lookup
+            // somehow reached them.
+            return Err(KError::InvalidArgument);
+        }
+
+        // Emptiness: anything other than dot and dot-dot counts as a child.
+        let target = cluster_of(&entry);
+        if target >= 2 {
+            let mut o = 0u64;
+            loop {
+                let e = match self.fs.read_dirent(target, o)? {
+                    Some(e) => e,
+                    None => break,
+                };
+                o += DIR_ENTRY_LEN as u64;
+                if e[DIR_NAME] == DIR_ENTRY_END {
+                    break;
+                }
+                if e[DIR_NAME] == DIR_ENTRY_FREE {
+                    continue;
+                }
+                let is_dot = e[DIR_NAME] == b'.' && e[DIR_NAME + 1] == b' ';
+                let is_dotdot = e[DIR_NAME] == b'.' && e[DIR_NAME + 1] == b'.';
+                if is_dot || is_dotdot {
+                    continue;
+                }
+                return Err(KError::NotEmpty);
+            }
+        }
+
+        self.fs.mark_dirty()?;
+
+        // Unpublish the long-name run and the short entry.
+        let mut o = first_off;
+        loop {
+            let mut e = match self.fs.read_dirent(dir, o)? {
+                Some(e) => e,
+                None => return Err(KError::Corrupt),
+            };
+            e[DIR_NAME] = DIR_ENTRY_FREE;
+            self.fs.write_dirent(dir, o, &e)?;
+            if o >= short_off {
+                break;
+            }
+            o += DIR_ENTRY_LEN as u64;
+        }
+
+        let freed = self.fs.free_chain(target)?;
+        self.fs.fsinfo_freed(freed);
+        self.fs.mark_clean()?;
+        Ok(())
+    }
+
     fn unlink(&self, name: &str) -> KResult<()> {
         if !self.is_dir {
             return Err(KError::NotADirectory);
@@ -1540,7 +1758,18 @@ impl FileSystem for Fat32 {
     }
 
     fn sync(&self) -> KResult<()> {
-        // Nothing to flush: this filesystem never writes.
+        // Nothing to flush, but not because this filesystem never writes -- that
+        // comment was true when the driver was read-only and has been wrong since
+        // write support landed. The reason is that there is no write-back cache:
+        // every FAT entry, directory entry and data sector goes to the card through
+        // sd::write_block inside the call that changed it, and that call waits for
+        // the card to report the write complete. So by the time any caller reaches
+        // here, everything already written is on the card.
+        //
+        // Deliberately does NOT mark the volume clean: the clean mark belongs to
+        // closing the last descriptor (`on_close`), and syncing mid-file would
+        // declare a truncated file sound. There is also no fsync or sync syscall,
+        // so nothing in userland can reach this today.
         Ok(())
     }
 

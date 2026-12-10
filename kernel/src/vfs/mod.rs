@@ -499,6 +499,23 @@ pub fn unlink(path: &str) -> KResult<()> {
     parent.unlink(name)
 }
 
+/// Removes an empty subdirectory.
+///
+/// The same guards as `unlink` apply to the last path component, and for the same
+/// reason: normalisation would otherwise turn `rmdir .` into a request to delete
+/// the caller's own directory. The emptiness check lives in the filesystem.
+pub fn rmdir(path: &str) -> KResult<()> {
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    if last == "." || last == ".." {
+        return Err(KError::InvalidArgument);
+    }
+    let norm = mount::normalize(path)?;
+    let (parent_path, name) = mount::split_parent(&norm)?;
+    let parent = mount::resolve(parent_path)?;
+    check_dir_write_perm(&parent)?;
+    parent.rmdir(name)
+}
+
 pub fn readdir(path: &str) -> KResult<Vec<DirEntry>> {
     let dir = mount::resolve(path)?;
     if dir.kind() != InodeKind::Dir {

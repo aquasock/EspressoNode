@@ -611,5 +611,67 @@ class FsinfoTests(unittest.TestCase):
         self.assertNotEqual(updated, self.SENTINEL)
 
 
+# --- Directories -------------------------------------------------------------
+#
+# The dot-dot rule is the classic mistake: a subdirectory of the root must store
+# 0, not the root's cluster, because the root has no parent entry and a reader
+# following a non-zero value can loop.
+
+ATTR_DIRECTORY = 0x10
+
+
+def dotdot_target(self_cluster, root_cluster):
+    """What a new child of this directory stores in its own dot-dot."""
+    return 0 if self_cluster == root_cluster else self_cluster
+
+
+def dot_entries(self_cluster, parent):
+    """The two entries every directory begins with, as (name, cluster, attr)."""
+    return [
+        (b"." + b" " * 10, self_cluster, ATTR_DIRECTORY),
+        (b".." + b" " * 9, parent, ATTR_DIRECTORY),
+    ]
+
+
+class DirectoryTests(unittest.TestCase):
+    ROOT = 2
+
+    def test_root_children_point_dotdot_at_zero(self):
+        self.assertEqual(dotdot_target(self.ROOT, self.ROOT), 0)
+
+    def test_subdirectory_children_point_at_parent(self):
+        self.assertEqual(dotdot_target(37, self.ROOT), 37)
+
+    def test_dot_points_at_self(self):
+        d = dot_entries(37, 0)
+        self.assertEqual(d[0][1], 37)
+        self.assertEqual(d[0][2], ATTR_DIRECTORY)
+
+    def test_dotdot_entry_name_is_eleven_bytes(self):
+        for name, _, _ in dot_entries(37, 0):
+            self.assertEqual(len(name), 11, "FAT names are always 11 bytes")
+
+    def test_dot_and_dotdot_are_distinguishable(self):
+        # The emptiness check keys on exactly this shape.
+        d = dot_entries(37, 0)
+        dot, dotdot = d[0][0], d[1][0]
+        self.assertTrue(dot[0] == ord(".") and dot[1] == ord(" "))
+        self.assertTrue(dotdot[0] == ord(".") and dotdot[1] == ord("."))
+
+    def test_a_name_is_only_empty_with_dot_entries(self):
+        def empty(entries):
+            for name in entries:
+                is_dot = name[0:1] == b"." and name[1:2] == b" "
+                is_dotdot = name[0:1] == b"." and name[1:2] == b"."
+                if not (is_dot or is_dotdot):
+                    return False
+            return True
+
+        self.assertTrue(empty([b".          ", b"..         "]))
+        self.assertFalse(empty([b".          ", b"..         ", b"CHILD   BIN"]))
+        # A file named like a dotfile must NOT count as dot-dot.
+        self.assertFalse(empty([b".          ", b"..         ", b".HIDDEN BIN"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
