@@ -802,3 +802,33 @@ None.
 - User Test: NOT RUN
 
 ---
+## 26 COMMIT Unreleased 2026-12-10T14:36:02-07:00
+
+#### Coming From:
+
+Unreleased a406d2c
+
+#### Purpose:
+
+Replace the four copies of the directory-entry walk in `fat32.rs` with the single implementation `rename` introduced, and fix a dirty-bit defect the refactor exposed in `unlink`.
+
+#### Outcome:
+
+The refactor removed 194 lines and added 51, taking the file from 1925 to 1782, with `find_entry` now serving five call sites and `free_dirent_run` serving three. Before it, naming logic existed in four places that had to agree: `rmdir` and `unlink` each carried a private copy of the walk, `lookup` carried a third, and `rename_child` used the shared one; the unpublish loop was duplicated twice more. Twenty lines of name matching repeated four times is not merely verbose -- each copy is a place where the rule can be corrected in one path and not another, which is exactly the shape of the `unlink` defect below. Two things changed beyond a move. First, `find_entry` now returns the display name alongside the offsets. `lookup` needs the long name to report, and only the walk has the fragments assembled; without this, unifying the lookup would have silently degraded it to reporting `TELEME~1` instead of `telemetry`, a regression no test in this repo would have caught. Second, `unlink` no longer clears the clean-shutdown bit before resolving the name. It had called `mark_dirty()` first and then returned NotFound without ever reaching `mark_clean()`, so asking to delete a file that does not exist left the volume dirty for the remainder of the session; `rmdir` had always looked first. Both now look up and validate before marking, so a refusal changes nothing, and the rule is recorded as `FS-012`. That defect is the argument for the refactor rather than a side benefit: two copies of one walk had already diverged in this way, and the divergence was invisible because each looked correct on its own. Verification was weak in one respect and strong in another. The 333 host tests all pass, but they are Python assertions over documented invariants rather than compiled Rust, so they cannot detect a regression in this change; they passed before and after and that means little here. The real gate was hardware, and it passed: a long-named file was created, stat-ed and deleted by its long name; a second was deleted through its 8.3 alias `ANOTHE~1.TXT`, which exercises the alias branch of the shared matcher; deleting a non-existent name was refused; a file created immediately after those deletions took its own name, which is the orphaned-fragment check; `rmdir` refused a non-empty directory and refused a regular file; rename worked from a short name to a long one; a nested lookup read `telemetry/sample.csv` at 120 bytes; `blk64k.bin` still hashed to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2`; and the console soak passed 2 of 2 runs at 200 of 200 sdbench passes. The dirty-bit fix was verified directly rather than inferred: two failed deletions were issued as the last write-path operations, the board was reset with no unmount, and the next mount printed `[fat32] volume state: clean`, which the previous ordering would have printed as DIRTY. The image is 2269168 bytes with sha256 `1042373b9c5eb8635497a2911d0058ec6759e12ff4712cfbed80cfca826ceea9`, re-derived from the tree after flashing to confirm the board runs the committed source. Filesystem checking on the card afterwards reported ten files and 109 clusters in use, no unused clusters, and reconciled exactly against the size arithmetic, so no chain leaked from the deletions. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 25 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds twenty-six entries, and confirmed the reference gained one record, `FS-012`, taking it to 45 with all 45 indexed and `FS-009` still its only SOURCED entry.
+
+#### Next Steps:
+
+`FS-009` remains the last unverified record and needs an interrupted deletion: begin removing a file with a long chain, cut power partway, and confirm fsck reports orphaned clusters rather than anything worse, which would show the unpublish-then-free order holding in the one direction not yet tested. Two status mappings are worth a small cycle because they mislead a client without lying: `rmdir` on a regular file and `unlink` on a directory both surface as generic `failure` over SFTP when the distinct codes exist, and these were visible in this cycle's own output as `failure`. The two long-standing SSH defects still cost time every session: the exec channel prepends 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes is refused until the socket frees. Also open: the compiled SSH credential is gone from the tree but present in history at `a5d0161`, so that pair must be treated as disclosed until the operator decides whether to rewrite history; a non-root identity for the privilege paths; the configured SSID missing from scans; surfacing the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+- kernel/src/fs/fat32.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

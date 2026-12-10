@@ -112,6 +112,7 @@ rules:
 | In what order may a FAT file be deleted safely | `FS-009` |
 | What must a new FAT directory start with | `FS-010` |
 | Why can a FAT rename not be atomic | `FS-011` |
+| When may a failed operation clear the clean-shutdown bit | `FS-012` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -165,6 +166,7 @@ FS-008: "BPB_FSInfo is a sector number relative to the START OF THE VOLUME, not 
 FS-009: "Deletion in FAT is the mirror of creation: the directory entry must be unpublished before its chain is freed, because the reverse order leaves an entry naming clusters the FAT calls free, which a later allocation hands to another file, whereas the safe order costs only orphaned clusters that a checker reclaims"
 FS-010: "A FAT directory owns a cluster like a file does, and its entry must name that cluster; it begins with two 11-byte entries, dot pointing at itself and dot-dot at its parent, where a child of the root stores zero rather than the root's cluster number because the root has no parent entry"
 FS-011: "FAT has no rename operation, so a rename writes a new directory entry describing the same clusters and then deletes the old one; the order is chosen so an interruption leaves two names sharing one chain, which a checker repairs, rather than an orphaned chain, which loses the file"
+FS-012: "The FAT clean-shutdown bit must be cleared only after an operation is certain to mutate the volume and set again only when it has finished, so a request that is refused for a reason it could have discovered first -- a name that does not exist, a directory that is not empty -- leaves the volume exactly as clean as it found it"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -600,6 +602,21 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/vfs/mod.rs: rename, which requires both paths to share a normalised parent"
     - "Measurement on this bench 2026-12-10 (core-log entry 24)"
   verification: "Confirmed on hardware. A 600-byte file with a long name was renamed to a different long name, the old name disappeared, and the content hash was unchanged. A file was renamed from a short name to a long one and a new file created immediately afterwards; the new file took its own name correctly, which is the test for orphaned long-name fragments, since a fragment left behind by the rename would have been adopted by the next entry. Renaming onto an existing name was refused and the target was untouched, renaming across directories was refused and the file stayed where it was, and a rename inside a subdirectory worked. Filesystem checking on the resulting volume reported no cross-link and no duplicate entry. Revised 2026-12-10 (core-log entry 25): fsck on the volume this cycle produced reported nothing at all, which is the check the entry above could not make. Ten files and 109 clusters in use, no unused clusters, no duplicate entry, no cross-link, no free-cluster-summary error and no boot-sector difference, and the cluster count reconciled exactly against the sum of the file sizes and three directory clusters. So the copy-then-delete rename leaves no orphaned chain and no orphaned long-name run behind it on this volume."
+
+- record_id: FS-012
+  kind: PROTOCOL
+  topic_id: FS
+  title: "A refused operation must not be allowed to dirty the volume"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "The FAT clean-shutdown bit is the volume's only record of whether its last writer stopped on purpose, and a checker reads it to decide whether to trust the allocation state. It is a single flag with no owner, so whatever was last written decides what a later reader believes. That means the order in which an operation clears and restores it is itself part of the protocol, not an incidental detail of where the calls happen to sit."
+  consequence: "kernel/src/fs/fat32.rs clears the flag at the start of a mutation and sets it again at the end, so a mutation that does not finish leaves the volume marked dirty, which is the intent. The trap is the operation that refuses: if the flag is cleared before the reason for refusal is known, a request that changes nothing still leaves the volume dirty, and no later call restores it, because the restore lives at the end of the path that was never reached. `unlink` had this defect -- it cleared the flag, then looked the name up, so asking to delete a file that did not exist left the volume dirty for the rest of the session, while `rmdir` had always looked first. The rule now applied to both is that lookup and the emptiness check come before anything is marked, so a refusal changes nothing. A second consequence follows from there being no unmount hook: the restore only ever happens at the end of a completed operation, so a session that ends by disconnecting rather than by any shutdown cannot launder a dirty volume clean, which is what makes the flag readable evidence after a power cut."
+  sources:
+    - "Microsoft FAT32 file system specification: the clean-shutdown and hard-error bits in the FAT32 extended boot sector flags field"
+    - "kernel/src/fs/fat32.rs: mark_dirty and mark_clean, and the order in FatInode::unlink and FatInode::rmdir"
+    - "kernel/src/fs/fat32.rs line 209: the mount path prints the flag rather than clearing it"
+    - "Measurement on this bench 2026-12-10 (core-log entry 26)"
+  verification: "Confirmed on hardware. Two deletions of names that do not exist were issued as the last write-path operations of a session, both refused, and the board was then reset with no unmount and no shutdown; the next mount printed `[fat32] volume state: clean`. Under the previous ordering the same sequence would have printed DIRTY, since the clearing call preceded the lookup and the restore call was never reached. That the flag can only be restored by a completed operation was confirmed by reading the source: mark_clean has five call sites and all of them are the tail of a successful mutation, with no shutdown or unmount path among them, so a disconnecting session leaves the flag wherever the last operation left it."
 
 
 

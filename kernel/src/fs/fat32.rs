@@ -490,14 +490,22 @@ impl Fat32Inner {
     /// Finds a directory entry by name, matching the long name or the 8.3 alias.
     ///
     /// Returns the offset of the long-name run that precedes it (equal to the short
-    /// offset when there is none), the short entry's offset, and the entry itself.
-    /// The run start is what a caller needs to delete: the fragments belong to this
-    /// entry and would otherwise be adopted by the next file in the directory.
+    /// offset when there is none), the short entry's offset, the entry itself, and
+    /// the name to call it by. The run start is what a caller needs to delete: the
+    /// fragments belong to this entry and would otherwise be adopted by the next
+    /// file in the directory. The display name is returned rather than recomputed
+    /// because only this walk has the long-name fragments assembled, and a caller
+    /// falling back to the 8.3 alias would report a different name than the one the
+    /// user sees.
+    ///
+    /// Both names are matched, not just the alias: a client deleting
+    /// "interrupted3.bin" never matches its 8.3 equivalent, so matching only the
+    /// alias would make every long name unreachable.
     fn find_entry(
         &self,
         dir: u32,
         name: &str,
-    ) -> KResult<Option<(u64, u64, [u8; DIR_ENTRY_LEN])>> {
+    ) -> KResult<Option<(u64, u64, [u8; DIR_ENTRY_LEN], String)>> {
         let mut off = 0u64;
         let mut run_start: Option<u64> = None;
         let mut lfn = LfnBuf::new();
@@ -537,7 +545,8 @@ impl Fat32Inner {
                 .unwrap_or(false)
                 || alias.eq_ignore_ascii_case(name);
             if matches {
-                return Ok(Some((run_start.unwrap_or(here), here, entry)));
+                let display = long.unwrap_or(alias);
+                return Ok(Some((run_start.unwrap_or(here), here, entry, display)));
             }
             run_start = None;
             lfn.reset();
@@ -1432,7 +1441,7 @@ impl Inode for FatInode {
         let _g = self.fs.lock.lock();
         let dir = self.live().0;
 
-        let (old_run, old_short, entry) = match self.fs.find_entry(dir, old_name)? {
+        let (old_run, old_short, entry, _) = match self.fs.find_entry(dir, old_name)? {
             Some(v) => v,
             None => return Err(KError::NotFound),
         };
@@ -1506,55 +1515,7 @@ impl Inode for FatInode {
         let _g = self.fs.lock.lock();
         let dir = self.live().0;
 
-        // Locate the entry without modifying anything yet.
-        let mut off = 0u64;
-        let mut run_start: Option<u64> = None;
-        let mut lfn = LfnBuf::new();
-        let mut found: Option<(u64, u64, [u8; DIR_ENTRY_LEN])> = None;
-        loop {
-            let entry = match self.fs.read_dirent(dir, off)? {
-                Some(e) => e,
-                None => break,
-            };
-            let here = off;
-            off += DIR_ENTRY_LEN as u64;
-            if entry[DIR_NAME] == DIR_ENTRY_END {
-                break;
-            }
-            if entry[DIR_NAME] == DIR_ENTRY_FREE {
-                run_start = None;
-                lfn.reset();
-                continue;
-            }
-            let attr = entry[DIR_ATTR];
-            if attr == ATTR_LFN {
-                if run_start.is_none() {
-                    run_start = Some(here);
-                }
-                lfn.push(&entry);
-                continue;
-            }
-            if attr & ATTR_VOLUME_ID != 0 {
-                run_start = None;
-                lfn.reset();
-                continue;
-            }
-            let long = lfn.name();
-            let alias = short_name(&entry);
-            let matches = long
-                .as_ref()
-                .map(|l| l.eq_ignore_ascii_case(name))
-                .unwrap_or(false)
-                || alias.eq_ignore_ascii_case(name);
-            if matches {
-                found = Some((run_start.unwrap_or(here), here, entry));
-                break;
-            }
-            run_start = None;
-            lfn.reset();
-        }
-
-        let (first_off, short_off, entry) = match found {
+        let (run_start, short_off, entry, _) = match self.fs.find_entry(dir, name)? {
             Some(v) => v,
             None => return Err(KError::NotFound),
         };
@@ -1567,7 +1528,8 @@ impl Inode for FatInode {
             return Err(KError::InvalidArgument);
         }
 
-        // Emptiness: anything other than dot and dot-dot counts as a child.
+        // Emptiness: anything other than dot and dot-dot counts as a child. Checked
+        // before anything is marked or freed, so a refusal changes nothing.
         let target = cluster_of(&entry);
         if target >= 2 {
             let mut o = 0u64;
@@ -1594,23 +1556,10 @@ impl Inode for FatInode {
 
         self.fs.mark_dirty()?;
 
-        // Unpublish the long-name run and the short entry.
-        let mut o = first_off;
-        loop {
-            let mut e = match self.fs.read_dirent(dir, o)? {
-                Some(e) => e,
-                None => return Err(KError::Corrupt),
-            };
-            e[DIR_NAME] = DIR_ENTRY_FREE;
-            self.fs.write_dirent(dir, o, &e)?;
-            if o >= short_off {
-                break;
-            }
-            o += DIR_ENTRY_LEN as u64;
-        }
-
+        self.fs.free_dirent_run(dir, run_start, short_off)?;
         let freed = self.fs.free_chain(target)?;
         self.fs.fsinfo_freed(freed);
+
         self.fs.mark_clean()?;
         Ok(())
     }
@@ -1622,62 +1571,11 @@ impl Inode for FatInode {
 
         let _g = self.fs.lock.lock();
         let dir = self.live().0;
-        self.fs.mark_dirty()?;
 
-        // Locate the short entry and the first offset of the long-name run that
-        // precedes it. The run is accumulated as the walk goes, because a client
-        // deleting by long name -- "interrupted3.bin" -- never matches the 8.3
-        // alias, so matching only the alias would make long names undeletable.
-        let mut off = 0u64;
-        let mut run_start: Option<u64> = None;
-        let mut lfn = LfnBuf::new();
-        let mut found: Option<(u64, u64, [u8; DIR_ENTRY_LEN])> = None;
-        loop {
-            let entry = match self.fs.read_dirent(dir, off)? {
-                Some(e) => e,
-                None => break,
-            };
-            let here = off;
-            off += DIR_ENTRY_LEN as u64;
-
-            if entry[DIR_NAME] == DIR_ENTRY_END {
-                break;
-            }
-            if entry[DIR_NAME] == DIR_ENTRY_FREE {
-                run_start = None;
-                lfn.reset();
-                continue;
-            }
-            let attr = entry[DIR_ATTR];
-            if attr == ATTR_LFN {
-                if run_start.is_none() {
-                    run_start = Some(here);
-                }
-                lfn.push(&entry);
-                continue;
-            }
-            if attr & ATTR_VOLUME_ID != 0 {
-                run_start = None;
-                lfn.reset();
-                continue;
-            }
-
-            let long = lfn.name();
-            let alias = short_name(&entry);
-            let matches = long
-                .as_ref()
-                .map(|l| l.eq_ignore_ascii_case(name))
-                .unwrap_or(false)
-                || alias.eq_ignore_ascii_case(name);
-            if matches {
-                found = Some((run_start.unwrap_or(here), here, entry));
-                break;
-            }
-            run_start = None;
-            lfn.reset();
-        }
-
-        let (first_off, short_off, entry) = match found {
+        // Locate before modifying. Marking the volume dirty first and then returning
+        // NotFound would leave it dirty, since only a completed operation reaches
+        // mark_clean.
+        let (run_start, short_off, entry, _) = match self.fs.find_entry(dir, name)? {
             Some(v) => v,
             None => return Err(KError::NotFound),
         };
@@ -1688,25 +1586,12 @@ impl Inode for FatInode {
             return Err(KError::IsADirectory);
         }
 
-        // Unpublish: the long-name run and the short entry, first byte to 0xE5.
-        // Readers test that byte before they look at the attribute, so a marked LFN
-        // entry is skipped rather than misread as part of the next name.
-        let mut o = first_off;
-        loop {
-            let mut e = match self.fs.read_dirent(dir, o)? {
-                Some(e) => e,
-                None => return Err(KError::Corrupt),
-            };
-            e[DIR_NAME] = DIR_ENTRY_FREE;
-            self.fs.write_dirent(dir, o, &e)?;
-            if o >= short_off {
-                break;
-            }
-            o += DIR_ENTRY_LEN as u64;
-        }
+        self.fs.mark_dirty()?;
 
-        // Now the data is unreachable, so the chain can be freed and the count
-        // returned to the free summary.
+        // Unpublish the name first, then free the chain. While the chain is still
+        // referenced by the entry an interruption leaves it allocated but
+        // unreferenced, which a checker reclaims -- the recoverable direction.
+        self.fs.free_dirent_run(dir, run_start, short_off)?;
         let freed = self.fs.free_chain(cluster_of(&entry))?;
         self.fs.fsinfo_freed(freed);
 
@@ -1778,59 +1663,31 @@ impl Inode for FatInode {
             return Err(KError::NotADirectory);
         }
         let _g = self.fs.lock.lock();
+        let dir = self.live().0;
 
-        let mut off = 0u64;
-        let mut lfn = LfnBuf::new();
-        loop {
-            let entry = match self.entry_at(off)? {
-                Some(e) => e,
-                None => return Err(KError::NotFound),
-            };
-            off += DIR_ENTRY_LEN as u64;
+        // FAT lookups are case-insensitive in practice: a PC writes PROBE.TXT, a
+        // user types probe.txt, and both must find it. That rule, and the 8.3-alias
+        // fallback, live in find_entry, so this resolves names the same way deletion
+        // and rename do instead of reading the directory a second, subtly different
+        // way.
+        let (_, entry_off, entry, display) = match self.fs.find_entry(dir, name)? {
+            Some(v) => v,
+            None => return Err(KError::NotFound),
+        };
 
-            let first = entry[DIR_NAME];
-            if first == DIR_ENTRY_END {
-                return Err(KError::NotFound);
-            }
-            if first == DIR_ENTRY_FREE {
-                lfn.reset();
-                continue;
-            }
-            let attr = entry[DIR_ATTR];
-            if attr == ATTR_LFN {
-                lfn.push(&entry);
-                continue;
-            }
-            if attr & ATTR_VOLUME_ID != 0 {
-                lfn.reset();
-                continue;
-            }
-
-            let long = lfn.name();
-            lfn.reset();
-            let entry_name = long.unwrap_or_else(|| short_name(&entry));
-            // FAT lookups are case-insensitive in practice: a PC writes
-            // PROBE.TXT, a user types probe.txt, and both must find it.
-            // Matched against the long name, and separately against the 8.3
-            // alias, so a caller that types TELEME~1 also gets there.
-            let alias = short_name(&entry);
-            if entry_name.eq_ignore_ascii_case(name) || alias.eq_ignore_ascii_case(name) {
-                let is_dir = attr & ATTR_DIRECTORY != 0;
-                // The entry's own position is recorded so a later write can
-                // update its size and first cluster. `off` already points past
-                // this entry, hence the subtraction.
-                let entry_off = off - DIR_ENTRY_LEN as u64;
-                return Ok(FatInode::with_entry(
-                    self.fs.clone(),
-                    cluster_of(&entry),
-                    size_of(&entry),
-                    is_dir,
-                    entry_name,
-                    Some((self.cluster, entry_off)),
-                ));
-            }
-        }
+        let is_dir = entry[DIR_ATTR] & ATTR_DIRECTORY != 0;
+        Ok(FatInode::with_entry(
+            self.fs.clone(),
+            cluster_of(&entry),
+            size_of(&entry),
+            is_dir,
+            display,
+            // The entry's own position is recorded so a later write can update its
+            // size and first cluster.
+            Some((dir, entry_off)),
+        ))
     }
+
 }
 
 fn cluster_of(entry: &[u8; DIR_ENTRY_LEN]) -> u32 {
