@@ -21,6 +21,8 @@ use crate::prelude::*;
 
 use channel::Channel;
 use crypt::Cipher;
+
+pub mod sftp;
 pub use crypto_rng::HwRng;
 use ed25519_dalek::SigningKey;
 use proto::{frame_packet, Reader, Writer};
@@ -151,6 +153,10 @@ pub struct Connection {
     /// NEWKEYS and count only packets that were actually encrypted.
     cipher_in_count: u32,
     cipher_out_count: u32,
+    /// Set when the client sent CHANNEL_EOF on an SFTP channel. The channel is
+    /// closed once the queued replies have drained, mirroring how a shell's exit
+    /// ends its channel.
+    sftp_eof: bool,
     awaiting_client_newkeys: bool,
 
     authed: bool,
@@ -190,6 +196,7 @@ impl Connection {
             cipher_out_name: crypt::CIPHER_NAME,
             cipher_in_count: 0,
             cipher_out_count: 0,
+            sftp_eof: false,
             awaiting_client_newkeys: false,
             authed: false,
             auth_user: String::new(),
@@ -292,6 +299,16 @@ impl Connection {
             // The shell exited on its own and we have flushed its last bytes (the
             // "logout"). No flag to clear: the shell's own death is the signal.
             if !self.closing && self.shell_exited() && !self.shell_has_output() {
+                self.close_channel_from_shell()?;
+                self.closing = true;
+                self.closing_deadline =
+                    crate::arch::xtensa::timer::uptime_ms().saturating_add(1500);
+            }
+
+            // An SFTP channel ends when the client says so and every queued
+            // reply has been sent. Without this branch nothing closes it, since
+            // there is no process whose exit could be observed.
+            if !self.closing && self.sftp_eof && !self.shell_has_output() {
                 self.close_channel_from_shell()?;
                 self.closing = true;
                 self.closing_deadline =
@@ -788,7 +805,16 @@ impl Connection {
                 }
                 Ok(())
             }
-            proto::SSH_MSG_CHANNEL_EOF => Ok(()),
+            proto::SSH_MSG_CHANNEL_EOF => {
+                // An SFTP client sends EOF when it is finished and then waits for
+                // the server to close the channel; ignoring it left `quit`
+                // hanging until the client timed out. The close itself happens
+                // after the queued responses drain, below.
+                if self.channel.as_ref().map(|c| c.sftp_active()).unwrap_or(false) {
+                    self.sftp_eof = true;
+                }
+                Ok(())
+            }
             proto::SSH_MSG_CHANNEL_CLOSE => {
                 if !self.closing {
                     if let Some(ch) = self.channel.as_ref() {
@@ -848,6 +874,7 @@ impl Connection {
         let want_reply = r.get_bool()?;
 
         let mut exec_cmd = None;
+        let mut subsystem = None;
         let (cols, rows) = if req_type == b"pty-req" {
             let _term = r.get_string()?;
             let cols = r.get_u32()?;
@@ -856,6 +883,13 @@ impl Connection {
         } else if req_type == b"exec" {
             if let Ok(cmd) = r.get_string() {
                 exec_cmd = Some(cmd.to_vec());
+            }
+            (0, 0)
+        } else if req_type == b"subsystem" {
+            // The subsystem name is a single string; "sftp" is the only one this
+            // server implements.
+            if let Ok(name) = r.get_string() {
+                subsystem = Some(name.to_vec());
             }
             (0, 0)
         } else {
@@ -869,7 +903,14 @@ impl Connection {
         let (remote_id, success) = match self.channel.as_mut() {
             Some(ch) => (
                 ch.remote_id,
-                ch.on_request(&req_type, cols, rows, &user, exec_cmd.as_deref()),
+                ch.on_request(
+                    &req_type,
+                    cols,
+                    rows,
+                    &user,
+                    exec_cmd.as_deref(),
+                    subsystem.as_deref(),
+                ),
             ),
             None => return Ok(()),
         };
@@ -930,7 +971,7 @@ impl Connection {
                 ch.remote_id,
                 ch.send_window,
                 ch.peer_max_packet,
-                ch.shell_started,
+                ch.ready_for_output(),
             ),
             None => return Ok(()),
         };

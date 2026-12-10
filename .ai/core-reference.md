@@ -100,6 +100,7 @@ rules:
 | Why does bulk output stall at a channel boundary | `SSH-001` |
 | Why does a binary stream arrive with extra bytes | `SSH-002` |
 | How is aes128-gcm@openssh.com framed, and what advances its nonce | `SSH-003` |
+| How does an SFTP client decide a path is a directory | `SSH-004` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
 | Why is a newly written userland binary not present on the board | `TOL-003` |
 | Why does holding a lock disable interrupts | `API-001` |
@@ -140,6 +141,7 @@ FS-003: "A FAT entry's next cluster is the low 28 bits of the 32-bit word, with 
 SSH-001: "SSH channels are window-controlled: the peer advertises a window and the sender must stop when it reaches zero until a WINDOW_ADJUST arrives, so a server that ignores the adjust while producing bulk output stalls permanently"
 SSH-002: "ONLCR is a terminal output discipline, not part of the SSH channel protocol, and applying it to channel data rewrites every 0x0a as CRLF and corrupts any binary stream"
 SSH-003: "aes128-gcm@openssh.com and aes256-gcm@openssh.com (RFC 5647) send the 4-byte packet length in the clear as AAD, encrypt the rest with a 16-byte tag, and use a 12-byte nonce made of a 4-byte fixed field plus an 8-byte invocation counter that advances once per encrypted packet -- not the SSH sequence number, so the plaintext key-exchange packets do not count"
+SSH-004: "SFTP version 3 frames every packet as a uint32 length followed by a type byte and request id, and a client reads ATTR_PERMISSIONS as a whole POSIX st_mode -- S_IFDIR versus S_IFREG decides whether a path is a directory -- so permission bits alone make a directory look like a file; a client also ends a session by sending CHANNEL_EOF and waiting for the server to close"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -400,14 +402,14 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   kind: PROTOCOL
   topic_id: SSH
   title: "SSH channels are window-controlled and a sender must stop at zero"
-  status: SOURCED
-  verified_date: 2026-12-09
+  status: VERIFIED
+  verified_date: 2026-12-10
   statement: "An SSH channel is opened with an initial window size in bytes. The sender may transmit up to that window and must stop when it reaches zero, resuming only when a CHANNEL_WINDOW_ADJUST message adds to it."
   consequence: "A server that produces bulk output has to account for the window and for window adjusts, or it will transmit past what the peer will accept and stall. kernel/src/drivers/ssh/mod.rs tracks send_window, subtracts what it sends and adds what a WINDOW_ADJUST grants, and caps a single packet at the peer's maximum packet size minus framing. This is a contract the peer enforces, so the failure mode of getting it wrong is a silent stall rather than an error."
   sources:
     - "RFC 4254, section 5.2: channel window adjustment and the initial window"
     - "kernel/src/drivers/ssh/mod.rs: pump_shell_output and the SSH_MSG_CHANNEL_WINDOW_ADJUST handler"
-  verification: "The implementation follows the RFC and transfers complete, but the specific failure of ignoring a window adjust has not been reproduced here, so the record stays SOURCED. An open stall that is under investigation affects bulk transfers and is recorded in the log; it is not yet attributed to this mechanism and this record must not be cited as its cause."
+  verification: "Confirmed on hardware on 2026-12-10. The initial window is 64 KiB, so a 4 MiB transfer necessarily exhausts it 64 times and can only complete if every CHANNEL_WINDOW_ADJUST is honoured: one such transfer completed byte-exact with `/proc/net/diag` reporting adj=60 and adj_bytes=6132021 across the session and win_stall=0, the counter that increments when the pump stops because the window reached zero. Three earlier 1 MiB transfers behaved the same way. Revised 2026-12-10 (core-log entry 13): the stall this record declined to blame was attributed separately to esp-wifi's lock (API-003) and then to the scheduler (API-005), and both were fixed; with the window now exercised deliberately, the mechanism this record describes is confirmed rather than merely implemented."
 
 - record_id: SSH-002
   kind: PROTOCOL
@@ -439,6 +441,24 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/ssh/mod.rs: cipher_in_name/cipher_out_name, cipher_in_count/cipher_out_count, and the KDF letters A and B for the IVs"
     - "Measurement on this bench 2026-12-10 (core-log entry 11)"
   verification: "Confirmed by interoperability on hardware against OpenSSH 10.2p1 as the client, which is the definition of correct here. Before the counter rule was fixed, both AES variants completed key exchange and then closed the connection when the first encrypted packet failed to authenticate; after it, `ssh -c aes128-gcm@openssh.com` and `ssh -c aes256-gcm@openssh.com` each returned CIPHER_OK, and chacha20-poly1305 still did, so the change did not regress the existing cipher. A 1 MiB transfer from the card over each AES variant hashed to cc2cffa7208256c3d2e7fc44bc928e2b18c4390920e90bf087c97fcc4bec1f23, the recorded 16-copy digest of the test block, which exercises many encrypted packets in both directions rather than a single packet. tools/tests/ssh_proto_tests.py pins the parts that are pure logic: the negotiation preference order and the counter rule, including carry within the 8-octet field."
+
+- record_id: SSH-004
+  kind: PROTOCOL
+  topic_id: SSH
+  title: "SFTP v3 framing, st_mode type bits, and the EOF-then-close handshake"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "SFTP version 3 (draft-ietf-secsh-filexfer-02) frames every packet as a uint32 length followed by that many bytes, whose first is the packet type and, for every type except INIT and VERSION, a uint32 request id that the response must echo. ATTR_PERMISSIONS carries a complete POSIX st_mode, in which the file-type bits S_IFDIR 0o040000, S_IFREG 0o100000, S_IFLNK 0o120000 and S_IFCHR 0o020000 sit above the permission bits; a client tests S_ISDIR to decide whether a path is a directory to be listed or a file to be fetched. READ carries an absolute 64-bit offset rather than a sequential position. In the SSH transport, a session that is not an interactive shell ends when the client sends CHANNEL_EOF; RFC 4254 section 5.3 has the receiving side send its own EOF once it has finished sending, and the client waits for the server to close the channel before it exits."
+  consequence: "kernel/src/drivers/ssh/sftp.rs serves the subsystem from the net task rather than from a spawned process, because the shell path needs a terminal and a slot while SFTP needs random-access reads. Two of these facts were bugs before they were records. Attrs built from this kernel's StatMeta carried permission bits only, because the VFS keeps the file type in a separate kind field, so every directory looked like a regular file and a client listed the path itself instead of its contents; posix_mode now composes st_mode from kind and mode. And the transport ignored CHANNEL_EOF, so an SFTP client hung at quit until it timed out; the channel is now closed once the client's EOF has been answered and the queued replies have drained. Any future stat-like output for an external client has to combine kind with mode, and any subsystem served on a channel needs an end-of-session path that does not depend on a process exiting."
+  sources:
+    - "draft-ietf-secsh-filexfer-02 (SFTP version 3): packet framing, the request id, ATTR_PERMISSIONS, and READ's offset"
+    - "RFC 4254 section 5.3: SSH_MSG_CHANNEL_EOF and the close handshake"
+    - "OpenSSH sftp client, version 10.2p1, as the interoperating implementation"
+    - "kernel/src/drivers/ssh/sftp.rs: posix_mode, handle_packet, on_data"
+    - "kernel/src/drivers/ssh/mod.rs: the SSH_MSG_CHANNEL_EOF branch and the sftp_eof close path"
+    - "Measurement on this bench 2026-12-10 (core-log entry 13)"
+  verification: "Confirmed by interoperability on hardware. With the bare-permission attrs, `ls -l /mnt/sd` printed `/mnt/sd` itself rather than its four entries, which is the client reporting the stat result for a path it did not recognise as a directory; after composing st_mode the same command listed TNPROBE.TXT at 28 bytes, blk64k.bin at 65536, and the logs and telemetry directories with a leading d. With CHANNEL_EOF ignored, `sftp` reached `quit` and then hung until the 30-second timeout killed it; after the close path was added the same session exits with status 0. Directory listing, a 65536-byte binary download hashing to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2, a 28-byte text download, and an upload refused with Permission denied were all exercised in that state."
+
 
 - record_id: TOL-001
   kind: TOOLCHAIN
@@ -657,7 +677,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - Keep build results, failures, rationale, and chronology in `core-log.md`; cite a log entry number in `verification` instead of repeating it. An image's size and hash are log material, not reference material.
 - Do not add speculative records for topics that have not been looked up. An unanswered question stays out of this file until a source answers it.
 - Keep this file current rather than historical: when a record's source is replaced by a newer document or tool version, or its fact changes, revise the record in place and let git and `core-log.md` carry the history (section 1).
-- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-001, FS-003 and SSH-001 are the current three.
+- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-001 and FS-003 are the current two; SSH-001 moved to VERIFIED on 2026-12-10 (core-log entry 13).
 - A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
 
 ```yaml

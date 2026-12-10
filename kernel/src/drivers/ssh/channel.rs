@@ -135,6 +135,11 @@ pub struct Channel {
     pub pty_rows: u32,
 
     shell: Option<SessionShell>,
+
+    /// Set when the client requests the "sftp" subsystem. Exactly one of
+    /// `shell` and `sftp` is populated in practice: the two are different ways of
+    /// serving the same channel and are never mixed.
+    sftp: Option<crate::drivers::ssh::sftp::Sftp>,
 }
 
 impl Channel {
@@ -149,6 +154,7 @@ impl Channel {
             pty_cols: 80,
             pty_rows: 24,
             shell: None,
+            sftp: None,
         }
     }
 
@@ -159,6 +165,7 @@ impl Channel {
         rows: u32,
         user: &str,
         cmd: Option<&[u8]>,
+        subsystem: Option<&[u8]>,
     ) -> bool {
         match req_type {
             b"pty-req" => {
@@ -186,8 +193,32 @@ impl Channel {
                 }
                 Err(_) => false,
             },
+            b"subsystem" => match subsystem {
+                Some(b"sftp") => {
+                    // Served in the net task rather than by a spawned process, so
+                    // the channel keeps its own request/response handler.
+                    self.sftp = Some(crate::drivers::ssh::sftp::Sftp::new());
+                    true
+                }
+                // A named subsystem this server does not implement is refused
+                // explicitly, which is what a client reports as unsupported.
+                _ => false,
+            },
             _ => false,
         }
+    }
+
+    /// True once something on this channel can produce output: a running shell,
+    /// or an SFTP handler answering requests.
+    pub fn ready_for_output(&self) -> bool {
+        self.shell_started || self.sftp.is_some()
+    }
+
+    /// True when this channel is served by the SFTP handler rather than a shell.
+    /// Such a channel has no process whose exit could signal the end of the
+    /// session, so the client's EOF is what ends it.
+    pub fn sftp_active(&self) -> bool {
+        self.sftp.is_some()
     }
 
     /// True once the shell has exited on its own -- the user typed `exit`, or it
@@ -206,6 +237,9 @@ impl Channel {
     }
 
     pub fn has_output(&self) -> bool {
+        if let Some(sf) = &self.sftp {
+            return sf.has_output();
+        }
         match &self.shell {
             Some(s) => s.chan.has_output(),
             None => false,
@@ -214,6 +248,9 @@ impl Channel {
 
     /// Bytes the shell has written that are not yet framed. Diagnostic only.
     pub fn pending_output(&self) -> usize {
+        if let Some(sf) = &self.sftp {
+            return sf.pending_output();
+        }
         match &self.shell {
             Some(s) => s.chan.pending_output(),
             None => 0,
@@ -221,6 +258,9 @@ impl Channel {
     }
 
     pub fn take_output(&self, max: usize) -> Vec<u8> {
+        if let Some(sf) = &self.sftp {
+            return sf.take_output(max);
+        }
         match &self.shell {
             Some(s) => s.chan.take_output(max),
             None => Vec::new(),
@@ -234,7 +274,9 @@ impl Channel {
     }
 
     pub fn on_data(&mut self, data: &[u8]) -> KResult<Option<u32>> {
-        if let Some(s) = &self.shell {
+        if let Some(sf) = &mut self.sftp {
+            sf.on_data(data);
+        } else if let Some(s) = &self.shell {
             let _ = s.chan.push_input(data);
         }
 

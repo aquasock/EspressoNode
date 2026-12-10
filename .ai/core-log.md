@@ -392,3 +392,34 @@ None.
 - User Test: PASS
 
 ---
+## 13 COMMIT Unreleased 2026-12-10T08:02:47-07:00
+
+#### Coming From:
+
+Unreleased 982de9c
+
+#### Purpose:
+
+Serve a read-only SFTP version 3 subsystem so that a desktop client such as FileZilla can browse and download from the board rather than being refused at the subsystem request, verifying the channel window that SFTP depends on before building on it.
+
+#### Outcome:
+
+The board now speaks SFTP version 3 on a session channel, so a client can list directories and download files. The channel window was verified first, as planned, and `SSH-001` moved from SOURCED to VERIFIED on that evidence: the initial window is 64 KiB, so a 4 MiB transfer exhausts it 64 times and cannot complete unless every CHANNEL_WINDOW_ADJUST is honoured, and one such transfer finished byte-exact with `/proc/net/diag` reporting adj=60, adj_bytes=6132021 and win_stall=0, that last counter being exactly the one that would increment if the pump stopped at a zero window. The subsystem itself is `kernel/src/drivers/ssh/sftp.rs`, served from the net task rather than by a spawned process, because the shell path needs a terminal and a userland slot while SFTP needs random-access reads; `Channel` gained a second mode that shares nothing with `SessionShell`, and version 3 of the protocol was chosen because it is the lowest common denominator every client implements. Read-only is deliberate: OPEN carrying WRITE, CREAT, TRUNC or APPEND is answered with SSH_FX_PERMISSION_DENIED and the mutating operations with an explicit status, because the card is mounted read-only by design and a client that believed uploads worked would fail later and less clearly. Two defects were found by measurement rather than by reading, and both are now recorded as `SSH-004`. The first: ATTR_PERMISSIONS was built from this kernel's `StatMeta.mode`, which holds permission bits only while the file type lives in a separate `kind` field, so clients saw every directory as a regular file and `ls -l /mnt/sd` printed the path itself instead of its four entries; `posix_mode` now composes a real `st_mode` from kind and mode. The second: the transport ignored `SSH_MSG_CHANNEL_EOF`, so an SFTP client reached `quit` and then hung until its timeout killed it, because RFC 4254 has the client wait for the server to close; the channel now closes once the client's EOF has been answered and the queued replies have drained, mirroring how a shell's exit ends its channel. A third, smaller correction: a malformed request used to be swallowed silently, which presents to a client as a stall, so it is now answered with SSH_FX_BAD_MESSAGE. Directory entries are stat-ed individually so the listing reports real sizes instead of zero, since a plausible-but-false size is the same class of defect as the fabricated `/proc` files removed in entry 9. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the new code, and 272 of 272 host tests. The image is 2248064 bytes with sha256 `ffff75322e8da59164a6580e4a24c44898bb994f768b3e14b769a3c6b1aa5f5f`, written at 0x20000 with a verified hash, and a rebuild reproduced that digest exactly, so the board runs the committed source. On hardware, in the committed state, `sftp` over `aes128-gcm@openssh.com` connects, `ls -l /mnt/sd` lists TNPROBE.TXT at 28 bytes, blk64k.bin at 65536, and the logs and telemetry directories marked `d`, `ls /` lists the twelve root directories, a download of blk64k.bin hashes to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2` at exactly 65536 bytes, a download of TNPROBE.TXT returns its 28 bytes of text, an upload is refused with Permission denied and creates nothing on the card, and `quit` exits with status 0. Regressions hold: an SSH shell session still runs commands, `ping 1.1.1.1` returns 4 of 4, `curl` completes an HTTP round trip against a host listener, and the console soak passed 2 of 2 runs at 200 of 200 `sdbench` passes. Not verified: FileZilla itself was not run from this bench, so its acceptance of this server is unconfirmed and the operator has not yet tested it; and the SFTP paths were exercised with OpenSSH's own client only, at one file size in each direction of read, so a client that pipelines requests differently or opens several handles at once is untested. Also unchanged and still open: the exec channel prepends 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes is refused until the socket frees, which a client opening several connections will hit. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 12 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds thirteen entries, and confirmed the reference gained one record, `SSH-004`, revised `SSH-001` in place to VERIFIED with a dated revision note, corrected the section 7 sentence that still listed SSH-001 among the SOURCED records, and left the pre-existing absence of FS-001, FS-002 and FS-003 from the fast-lookup index untouched except to keep the SOURCED set it names accurate.
+
+#### Next Steps:
+
+Ask the operator to open the board in FileZilla and try browsing and downloading, since that is the acceptance test this cycle cannot run from here. Then FAT32 writes, which is the last thing between this server and uploads: allocation, directory-entry creation and long-name generation on a journal-less card holding the operator's data, and worth its own cycle and plan given what a half-written FAT table costs. Before or alongside that, the two smaller defects deserve a cycle each because a graphical client will hit both: the exec channel prepending 102 bytes to stdout, and a session reopened immediately after one closes being refused until the socket frees. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, the three records the reference fast-lookup index omits, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/ssh/channel.rs
+- kernel/src/drivers/ssh/mod.rs
+- kernel/src/drivers/ssh/sftp.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
