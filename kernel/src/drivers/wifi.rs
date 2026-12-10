@@ -23,11 +23,13 @@ use esp_wifi::wifi::{
 use esp_wifi::EspWifiController;
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+use smoltcp::phy::Device as _;
 use smoltcp::socket::{dhcpv4, tcp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr};
 
 use crate::drivers::ssh::crypto_rng::HwRng;
+use crate::drivers::wifi_queue::QueuedDevice;
 use crate::drivers::ssh::{Connection, HostKey, Transport, SSH_PORT};
 
 pub const ECHO_PORT: u16 = 2323;
@@ -570,7 +572,11 @@ pub fn net_task(_arg: usize) {
     let mut if_cfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress::from_bytes(&mac)));
 
     if_cfg.random_seed = uptime_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mut iface = Interface::new(if_cfg, &mut device, now_smoltcp());
+    // smoltcp never sees the radio: it polls a queued device in memory, and the
+    // net task moves frames between that and `device` outside every kernel
+    // Mutex (wifi_queue.rs, core-reference API-003).
+    let mut qdev = QueuedDevice::new(device.capabilities());
+    let mut iface = Interface::new(if_cfg, &mut qdev, now_smoltcp());
 
     let mut sockets_set = SocketSet::new(Vec::new());
     let dhcp_handle = sockets_set.add(dhcpv4::Socket::new());
@@ -623,6 +629,15 @@ pub fn net_task(_arg: usize) {
 
     loop {
         crate::drivers::netdiag::net_loop_tick();
+
+        // Radio -> memory, with no Mutex held. Flush first: esp-wifi hands out a
+        // receive token only while it could also accept a transmit.
+        if associated {
+            let now = now_smoltcp();
+            qdev.flush(&mut device, now);
+            qdev.ingest(&mut device, now);
+        }
+
         {
             let t = now_smoltcp();
 
@@ -682,7 +697,7 @@ pub fn net_task(_arg: usize) {
             // Sólo interactuamos con el dispositivo esp-wifi (iface.poll) cuando hay
             // enlace: hacer poll/transmit sin asociación puede colgar el driver.
             if associated {
-                let _ = iface.poll(t, &mut device, sockets);
+                let _ = iface.poll(t, &mut qdev, sockets);
             }
 
             let event = sockets.get_mut::<dhcpv4::Socket>(dhcp_handle).poll();
@@ -849,30 +864,38 @@ pub fn net_task(_arg: usize) {
             // Segunda pasada de poll para transmitir inmediatamente cualquier eco o datos
             // generados por SSH/ECHO en esta iteración sin esperar al siguiente turno de net_task.
             if associated {
-                let _ = iface.poll(t, &mut device, sockets);
+                let _ = iface.poll(t, &mut qdev, sockets);
             }
+        }
 
-            if uptime_ms() >= next_link_check {
-                let connected = matches!(controller.is_connected(), Ok(true));
-                // Chequeo frecuente (1s) mientras no hay enlace, para (re)conectar
-                // rápido; espaciado (LINK_CHECK_MS) cuando ya está asociado.
-                next_link_check =
-                    uptime_ms().saturating_add(if connected { LINK_CHECK_MS } else { 1_000 });
-                if connected {
-                    if !associated {
-                        // El enlace acaba de subir: pedir un DHCP fresco.
-                        associated = true;
-                        dhcp_reset_pending = true;
-                    }
-                } else {
-                    if associated {
-                        associated = false;
-                        *CURRENT_IP.lock() = None;
-                        have_ip = false;
-                    }
-                    set_status(WifiStatus::Connecting);
-                    let _ = controller.connect();
+        // NET_SOCKETS is released above; everything below may call into the
+        // blob. Memory -> radio first, so this iteration's output goes out now.
+        if associated {
+            qdev.flush(&mut device, now_smoltcp());
+        } else {
+            qdev.clear();
+        }
+
+        if uptime_ms() >= next_link_check {
+            let connected = matches!(controller.is_connected(), Ok(true));
+            // Chequeo frecuente (1s) mientras no hay enlace, para (re)conectar
+            // rápido; espaciado (LINK_CHECK_MS) cuando ya está asociado.
+            next_link_check =
+                uptime_ms().saturating_add(if connected { LINK_CHECK_MS } else { 1_000 });
+            if connected {
+                if !associated {
+                    // El enlace acaba de subir: pedir un DHCP fresco.
+                    associated = true;
+                    dhcp_reset_pending = true;
                 }
+            } else {
+                if associated {
+                    associated = false;
+                    *CURRENT_IP.lock() = None;
+                    have_ip = false;
+                }
+                set_status(WifiStatus::Connecting);
+                let _ = controller.connect();
             }
         }
 

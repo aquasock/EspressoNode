@@ -67,3 +67,35 @@ Fix the deadlock under the plan the operator approved: give `NET_SOCKETS` a task
 - User Test: PASS
 
 ---
+
+## 3 COMMIT Unreleased 2026-12-09T22:39:22-07:00
+
+#### Coming From:
+
+Unreleased 5813fb1
+
+#### Purpose:
+
+Remove the SSH bulk-transfer freeze by keeping every call into the Wi-Fi blob out from under the interrupt-masking `NET_SOCKETS` guard.
+
+#### Outcome:
+
+The freeze recorded in entry 2 is fixed. The task-level lock approved first was abandoned before implementation because most `NET_SOCKETS` users run inside socket syscalls, where waiting by `yield_now` would nest a syscall, the hazard API-001 records, and because taking the socket set out of the lock during a poll would make those paths, which treat an absent set as a no-op or `IoError`, fail at random; the operator approved the replacement. `kernel/src/drivers/wifi_queue.rs` adds `QueuedDevice`, a smoltcp device of two in-memory frame queues sixteen deep, and `kernel/src/drivers/wifi.rs` now builds the interface on it and polls it under `NET_SOCKETS` while the net task alone moves frames to and from the real `WifiDevice` through `flush` and `ingest`, at the top of each iteration and again after the guard is released, with the link check's `controller` calls also moved outside the guard; receive had to move too, because esp-wifi's own source states that freeing a received buffer locks a blob mutex and fails in an interrupt-free context. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, and the image `espflash save-image` produced, 2191136 bytes with sha256 `61fe2ca7d0c759c5ba2feddc3404566b5c2081f2c2a640c5112da0e68b04ac93`, was written at 0x20000 with a verified hash and is on the board. Three repeats of twelve runs of `tools/ssh_stall_test.py` gave 36 of 36 byte-exact 1 MiB transfers with no freeze at 120 to 126 KiB/s, against 3 freezes in 9 sessions and 117 to 124 KiB/s in entry 2, with `sched_deferred` 39 to 41 per repeat, zero link drops and zero SSH window stalls. Rebuilding `5813fb1` reproduced entry 2's image byte for byte, and on it and on the fixed image alike `nslookup example.com` fails with failed to send query packet at its UDP `write`, `ping 1.1.1.1` loses every packet although the host reaches it, and `curl 93.184.215.14` fails to connect and then panics the kernel in smoltcp `socket_set.rs:116` with handle does not refer to a valid socket, so all three predate this cycle. A board `wifi scan` listed only `SETUP-5084` and `DEEZnuts` while associated to `yogurt` on channel 1 at −43 dBm, and the userland `wifi` command does not print the heard-against-listed count added in entry 2, so the missing SSID remains unexplained. `/dev/sd0` was confirmed to be the raw card, writable sector by sector beneath the read-only FAT32 mount at `/mnt/sd`, so writing to it can corrupt the volume. API-003 in `.ai/core-reference.md` now cites esp-wifi's receive-path comment and `wifi_queue.rs` and records the 36 of 36 result. The operator tested the board and reported PASS. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 and 2 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds three entries, and confirmed the reference's index and records still list the same 26 ids in the same order with no duplicates.
+
+#### Next Steps:
+
+Arm a real hardware watchdog in its own cycle, because `kernel/src/drivers/watchdog.rs` only counts feeds and nothing recovers a frozen board. Then the kernel panic `curl` triggers in smoltcp's socket set should come first among the network defects, because it takes the board down from userland, followed by the UDP `write` failure behind `nslookup` and the lost ICMP replies behind `ping`. Still open: the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the SSH `exec` banner, prompt and echo and the missing exit-status, the single SSH socket that a port probe occupies, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, the plaintext credential committed in `tools/test_ssh.py`, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/wifi.rs
+- kernel/src/drivers/wifi_queue.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---
