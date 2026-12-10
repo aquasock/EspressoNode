@@ -19,6 +19,19 @@ pub const CIPHER_AES256_GCM: &str = "aes256-gcm@openssh.com";
 /// client that supports several will pick; any of them interoperates.
 pub const CIPHER_LIST: [&str; 3] = [CIPHER_NAME, CIPHER_AES128_GCM, CIPHER_AES256_GCM];
 
+/// MAC algorithms advertised. No negotiated cipher uses one, because all three
+/// are AEAD and carry an implicit tag, but the field must not be empty: a peer
+/// that validates the name-list rejects an empty one. These are the names every
+/// SSH implementation offers, so any client finds an intersection.
+pub const MAC_LIST: [&str; 6] = [
+    "hmac-sha2-256-etm@openssh.com",
+    "hmac-sha2-512-etm@openssh.com",
+    "hmac-sha2-256",
+    "hmac-sha2-512",
+    "hmac-sha1",
+    "umac-64-etm@openssh.com",
+];
+
 /// Block size affects how a packet is padded, so it belongs to the cipher.
 pub fn block_size(name: &str) -> usize {
     if name == CIPHER_NAME {

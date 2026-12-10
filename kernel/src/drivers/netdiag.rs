@@ -208,6 +208,112 @@ pub fn ssh_pump_error() {
 
 /// One line of `key=value` pairs, stable field order, for `/proc/net/diag`.
 /// Counters are u32 and wrap; a reader takes differences between samples.
+// ---- last SSH failure -------------------------------------------------------
+//
+// Why this exists: an error inside the SSH packet loop propagates with `?` and
+// ends the session without sending a DISCONNECT, so the peer just sees the
+// socket close. Recording the cause here makes that visible after the fact,
+// from /proc/net/diag, instead of requiring a console capture at the moment it
+// happens.
+
+static SSH_LAST_FAILURE: crate::arch::xtensa::sync::Mutex<String> =
+    crate::arch::xtensa::sync::Mutex::new(String::new());
+
+/// Records why the SSH session ended, overwriting the previous reason.
+/// Diagnostic only: nothing reads this to make a decision.
+pub fn record_ssh_failure(what: &str, detail: alloc::string::String) {
+    let mut slot = SSH_LAST_FAILURE.lock();
+    *slot = alloc::format!("{}:{}", what, detail);
+}
+
+pub fn last_ssh_failure() -> String {
+    let slot = SSH_LAST_FAILURE.lock();
+    (*slot).clone()
+}
+
+/// Clears the record so a more specific reason recorded deeper in the stack is
+/// not overwritten by a shallower one on the way out.
+/// What the last connection did, in the order it did it. Written once per
+/// connection at the interesting transitions, so a client that fails early still
+/// leaves a trail even though nothing errored on this side.
+static LAST_CLIENT: crate::arch::xtensa::sync::Mutex<String> =
+    crate::arch::xtensa::sync::Mutex::new(String::new());
+
+/// Appends a stage to this connection's trail. Cleared per connection.
+pub fn record_stage(stage: &str) {
+    let mut slot = LAST_CLIENT.lock();
+    if !slot.is_empty() {
+        slot.push('>');
+    }
+    for c in stage.chars().take(48) {
+        slot.push(match c {
+            ' ' | '\n' | '\r' | '\t' => '_',
+            c => c,
+        });
+    }
+}
+
+pub fn last_client() -> String {
+    let slot = LAST_CLIENT.lock();
+    (*slot).clone()
+}
+
+pub fn clear_stages() {
+    let mut slot = LAST_CLIENT.lock();
+    slot.clear();
+}
+
+/// Cipher names the last key exchange settled on, so a failure can be read
+/// against what was actually negotiated. Stored as an index into the offered
+/// list to keep it a plain atomic, 0xFF meaning "not yet negotiated".
+static NEGOTIATED_IN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+static NEGOTIATED_OUT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+
+pub fn record_negotiated(in_idx: u8, out_idx: u8) {
+    NEGOTIATED_IN.store(in_idx, Relaxed);
+    NEGOTIATED_OUT.store(out_idx, Relaxed);
+}
+
+fn negotiated_name(idx: u8) -> &'static str {
+    match idx {
+        0 => "chacha20-poly1305",
+        1 => "aes128-gcm",
+        2 => "aes256-gcm",
+        _ => "none",
+    }
+}
+
+pub fn clear_ssh_failure() {
+    let mut slot = SSH_LAST_FAILURE.lock();
+    slot.clear();
+}
+
+/// Records `what` only if nothing more specific has been recorded since the last
+/// clear. This keeps the innermost reason, which is the useful one.
+pub fn record_ssh_failure_if_empty(what: &str, detail: alloc::string::String) {
+    let mut slot = SSH_LAST_FAILURE.lock();
+    if slot.is_empty() {
+        *slot = alloc::format!("{}:{}", what, detail);
+    }
+}
+
+/// The recorded failure with whitespace folded to underscores, so it stays one
+/// field on one line, and capped so a long description cannot bloat the file.
+fn ssh_err_sanitised() -> String {
+    let raw = last_ssh_failure();
+    if raw.is_empty() {
+        return String::from("none");
+    }
+    let mut out = String::new();
+    for c in raw.chars().take(96) {
+        out.push(match c {
+            ' ' | '\n' | '\r' | '\t' => '_',
+            c => c,
+        });
+    }
+    out
+}
+
 pub fn render() -> String {
     let rssi = RSSI.load(Relaxed);
     let rssi_s = if rssi == RSSI_NONE {
@@ -217,7 +323,7 @@ pub fn render() -> String {
     };
     let hi = AP_BSSID_HI.load(Relaxed).to_be_bytes();
     let lo = AP_BSSID_LO.load(Relaxed).to_be_bytes();
-    alloc::format!(
+    let mut out = alloc::format!(
         "t={} loops={} last_loop={} sched_deferred={} sched_repaired={} \
          assoc={} rssi={} rssi_err={} drops={} conn={} disc={} disc_reason={} disc_rssi={} disc_t={} bcn_to={} \
          bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} \
@@ -255,5 +361,20 @@ pub fn render() -> String {
         SSH_WINDOW_STALLS.load(Relaxed),
         SSH_TX_CAP_STALLS.load(Relaxed),
         SSH_PUMP_ERRORS.load(Relaxed),
-    )
+    );
+    out.push_str("ssh_err=");
+    out.push_str(&ssh_err_sanitised());
+    out.push_str(" stages=");
+    let st = last_client();
+    if st.is_empty() {
+        out.push_str("none");
+    } else {
+        out.push_str(&st);
+    }
+    out.push_str(" cipher_in=");
+    out.push_str(negotiated_name(NEGOTIATED_IN.load(Relaxed)));
+    out.push_str(" cipher_out=");
+    out.push_str(negotiated_name(NEGOTIATED_OUT.load(Relaxed)));
+    out.push('\n');
+    out
 }

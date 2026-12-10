@@ -153,6 +153,11 @@ pub struct Connection {
     /// NEWKEYS and count only packets that were actually encrypted.
     cipher_in_count: u32,
     cipher_out_count: u32,
+    /// True once this connection has seen its first inbound byte. The diagnostic
+    /// trail is reset at that moment rather than at construction, because the
+    /// server builds a fresh Connection as soon as one closes and clearing there
+    /// would erase the evidence of the session that just ended.
+    saw_data: bool,
     /// Set when the client sent CHANNEL_EOF on an SFTP channel. The channel is
     /// closed once the queued replies have drained, mirroring how a shell's exit
     /// ends its channel.
@@ -197,6 +202,7 @@ impl Connection {
             cipher_in_count: 0,
             cipher_out_count: 0,
             sftp_eof: false,
+            saw_data: false,
             awaiting_client_newkeys: false,
             authed: false,
             auth_user: String::new(),
@@ -286,11 +292,34 @@ impl Connection {
         }
 
         while self.state != State::Closed {
-            let payload = match self.next_packet()? {
-                Some(p) => p,
-                None => break,
+            // A failure here used to propagate with `?`, which ended the session
+            // with no DISCONNECT message: the peer sees only a closed socket. The
+            // cause is now recorded so /proc/net/diag can explain it after the
+            // fact.
+            let payload = match self.next_packet() {
+                Ok(Some(p)) => p,
+                Ok(None) => break,
+                Err(e) => {
+                    crate::drivers::netdiag::record_ssh_failure_if_empty(
+                        "read",
+                        alloc::format!("state={} err={:?}", self.state as u8, e),
+                    );
+                    return Err(e);
+                }
             };
-            self.handle_packet(&payload, host)?;
+            // Record every message type this connection received, so a client
+            // that stops early leaves a visible trail of where it stopped.
+            if let Some(msg) = payload.first().copied() {
+                crate::drivers::netdiag::record_stage(&alloc::format!("m{}", msg));
+            }
+            if let Err(e) = self.handle_packet(&payload, host) {
+                let msg = payload.first().copied().unwrap_or(0);
+                crate::drivers::netdiag::record_ssh_failure_if_empty(
+                    "handle",
+                    alloc::format!("state={} msg={} err={:?}", self.state as u8, msg, e),
+                );
+                return Err(e);
+            }
         }
 
         if self.state == State::Session {
@@ -334,6 +363,14 @@ impl Connection {
             match t.read(&mut tmp[..max_to_read]) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if !self.saw_data {
+                        // First byte of a new session: reset the trail so what is
+                        // reported afterwards describes this client, not the one
+                        // before it.
+                        self.saw_data = true;
+                        crate::drivers::netdiag::clear_ssh_failure();
+                        crate::drivers::netdiag::clear_stages();
+                    }
                     self.rx.extend_from_slice(&tmp[..n]);
                     self.last_activity_ms = crate::arch::xtensa::timer::uptime_ms();
                     if n < max_to_read {
@@ -413,8 +450,33 @@ impl Connection {
             } else {
                 self.cipher_in_count
             };
-            let len = aead.open_length(&enc_len, cipher_seq)? as usize;
+            let len = match aead.open_length(&enc_len, cipher_seq) {
+                Ok(l) => l as usize,
+                Err(e) => {
+                    // The length could not be recovered, so nothing downstream can
+                    // proceed. Name the cipher, the counter and the raw bytes: with
+                    // an AEAD length in the clear this should never fail, so if it
+                    // does the framing assumption is wrong.
+                    crate::drivers::netdiag::record_ssh_failure(
+                        "len",
+                        alloc::format!(
+                            "cipher={} seq={} raw={:02x}{:02x}{:02x}{:02x} err={:?}",
+                            self.cipher_in_name, cipher_seq,
+                            enc_len[0], enc_len[1], enc_len[2], enc_len[3], e
+                        ),
+                    );
+                    return Err(e);
+                }
+            };
             if len < 1 + proto::MIN_PADDING || len > proto::MAX_PACKET {
+                crate::drivers::netdiag::record_ssh_failure(
+                    "badlen",
+                    alloc::format!(
+                        "cipher={} seq={} len={} raw={:02x}{:02x}{:02x}{:02x} rx={}",
+                        self.cipher_in_name, cipher_seq, len,
+                        enc_len[0], enc_len[1], enc_len[2], enc_len[3], self.rx.len()
+                    ),
+                );
                 return Err(KError::InvalidArgument);
             }
             let total = 4 + len + crypt::TAG_LEN;
@@ -422,7 +484,23 @@ impl Connection {
                 return Ok(None);
             }
             let record = self.rx[..total].to_vec();
-            let payload = aead.open(&record, cipher_seq)?;
+            let payload = match aead.open(&record, cipher_seq) {
+                Ok(p) => p,
+                Err(e) => {
+                    // Authentication failed: the key, the nonce or the counter is
+                    // wrong for this direction. Recorded with the cipher and the
+                    // counter so the next attempt is diagnosable rather than a
+                    // bare closed socket on the client.
+                    crate::drivers::netdiag::record_ssh_failure(
+                        "open",
+                        alloc::format!(
+                            "cipher={} seq={} len={} msg={:?}",
+                            self.cipher_in_name, cipher_seq, len, e
+                        ),
+                    );
+                    return Err(e);
+                }
+            };
             self.rx.drain(0..total);
             self.recv_seq = self.recv_seq.wrapping_add(1);
             self.cipher_in_count = self.cipher_in_count.wrapping_add(1);
@@ -468,6 +546,12 @@ impl Connection {
                 return Err(KError::InvalidArgument);
             }
             if line.starts_with(b"SSH-") {
+                // The identification string names the implementation, which is
+                // the first thing worth knowing about a client that is not
+                // OpenSSH.
+                crate::drivers::netdiag::record_stage(
+                    core::str::from_utf8(&line).unwrap_or("ident?"),
+                );
                 return Ok(Some(line));
             }
         }
@@ -486,8 +570,14 @@ impl Connection {
             .put_name_list(&[kex::HOSTKEY_NAME])
             .put_name_list(&crypt::CIPHER_LIST)
             .put_name_list(&crypt::CIPHER_LIST)
-            .put_name_list(&[])
-            .put_name_list(&[])
+            // Every cipher offered above is AEAD, so the MAC algorithm is never
+            // used: the tag is implicit and the list is ignored at the framing
+            // level. It still has to be present and non-empty, because some
+            // implementations (paramiko among them) refuse a peer that offers no
+            // MAC at all, and OpenSSH tolerates the empty list, which is why that
+            // went unnoticed. See core-reference API-010.
+            .put_name_list(&crypt::MAC_LIST)
+            .put_name_list(&crypt::MAC_LIST)
             .put_name_list(&["none"])
             .put_name_list(&["none"])
             .put_name_list(&[])
@@ -517,14 +607,17 @@ impl Connection {
             return Err(KError::NotSupported);
         }
 
-        // Pick the client's first choice that this server also offers, per
-        // direction. A client that supports only AES-GCM (which is what a
-        // desktop SFTP client does) now finds a match instead of being told the
-        // algorithms do not overlap.
+        // RFC 4253 section 7.1: the algorithm used is the first one on the
+        // CLIENT's list that the server also supports. Getting this backwards is
+        // not cosmetic -- a client that states a preference and sees the server
+        // pick a different one of its own algorithms may refuse the connection,
+        // which is exactly what a PuTTY-derived client does.
         let pick = |client: &[alloc::string::String]| -> Option<&'static str> {
-            for name in crypt::CIPHER_LIST.iter() {
-                if client.iter().any(|a| a == name) {
-                    return Some(name);
+            for offered in client.iter() {
+                for name in crypt::CIPHER_LIST.iter() {
+                    if offered == name {
+                        return Some(name);
+                    }
                 }
             }
             None
@@ -533,6 +626,16 @@ impl Connection {
         let s2c = pick(&enc_s2c).ok_or(KError::NotSupported)?;
         self.cipher_in_name = c2s;
         self.cipher_out_name = s2c;
+        // Record the choice by index so /proc/net/diag can report what was
+        // negotiated when a later packet fails.
+        let idx = |n: &str| -> u8 {
+            match n {
+                crypt::CIPHER_AES128_GCM => 1,
+                crypt::CIPHER_AES256_GCM => 2,
+                _ => 0,
+            }
+        };
+        crate::drivers::netdiag::record_negotiated(idx(c2s), idx(s2c));
         Ok(())
     }
 
@@ -771,6 +874,7 @@ impl Connection {
         let p = w.into_bytes();
         self.send_packet(&p)?;
         self.state = State::Session;
+        crate::drivers::netdiag::record_stage("authed");
         Ok(())
     }
 
@@ -1034,6 +1138,10 @@ impl Connection {
 
     fn disconnect(&mut self, reason: u32, desc: &str) -> KResult<()> {
         println!("[ssh] DISCONNECT (reason={}): {}", reason, desc);
+        crate::drivers::netdiag::record_ssh_failure(
+            "disconnect",
+            alloc::format!("reason={} {}", reason, desc),
+        );
         let mut w = Writer::new();
         w.put_u8(proto::SSH_MSG_DISCONNECT)
             .put_u32(reason)

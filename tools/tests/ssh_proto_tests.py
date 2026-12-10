@@ -207,10 +207,16 @@ CIPHER_LIST = [
 
 
 def pick_cipher(client_offer):
-    """Primer cifrado del servidor que el cliente también ofrece, o None."""
-    for name in CIPHER_LIST:
-        if name in client_offer:
-            return name
+    """Primer cifrado en la lista DEL CLIENTE que el servidor también soporta.
+
+    RFC 4253 §7.1: manda la preferencia del cliente. Elegir por la preferencia
+    del servidor es un error de protocolo que algunos clientes rechazan, y fue
+    la causa de que un cliente derivado de PuTTY cerrara la conexión mientras
+    OpenSSH y paramiko funcionaban.
+    """
+    for offered in client_offer:
+        if offered in CIPHER_LIST:
+            return offered
     return None
 
 
@@ -238,11 +244,29 @@ class CipherSelectionTests(unittest.TestCase):
             "chacha20-poly1305@openssh.com",
         )
 
-    def test_preferencia_del_servidor_manda(self):
-        # El cliente ofrece AES primero, pero el servidor prefiere chacha y
-        # ambos soportan los dos.
+    def test_preferencia_del_cliente_manda(self):
+        # RFC 4253 §7.1: el cliente ofrece AES256-GCM primero y el servidor
+        # también lo soporta, así que gana el del cliente aunque el servidor
+        # liste chacha antes.
         offered = ["aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com"]
-        self.assertEqual(pick_cipher(offered), "chacha20-poly1305@openssh.com")
+        self.assertEqual(pick_cipher(offered), "aes256-gcm@openssh.com")
+
+    def test_lista_estilo_filezilla_elige_aes256(self):
+        # Orden real de un cliente de escritorio: AES256-GCM primero.
+        offered = [
+            "aes256-gcm@openssh.com", "aes256-ctr", "aes192-ctr",
+            "aes128-gcm@openssh.com", "aes128-ctr", "aes256-cbc",
+            "aes192-cbc", "aes128-cbc",
+        ]
+        self.assertEqual(pick_cipher(offered), "aes256-gcm@openssh.com")
+
+    def test_lista_estilo_paramiko_elige_aes128(self):
+        offered = [
+            "aes128-ctr", "aes192-ctr", "aes256-ctr", "aes128-cbc",
+            "aes192-cbc", "aes256-cbc", "3des-cbc",
+            "aes128-gcm@openssh.com", "aes256-gcm@openssh.com",
+        ]
+        self.assertEqual(pick_cipher(offered), "aes128-gcm@openssh.com")
 
     def test_sin_interseccion_es_none(self):
         self.assertIsNone(pick_cipher(["aes256-ctr", "aes192-ctr"]))

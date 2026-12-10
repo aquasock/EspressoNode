@@ -101,6 +101,8 @@ rules:
 | Why does a binary stream arrive with extra bytes | `SSH-002` |
 | How is aes128-gcm@openssh.com framed, and what advances its nonce | `SSH-003` |
 | How does an SFTP client decide a path is a directory | `SSH-004` |
+| Which cipher is chosen when both sides offer several | `SSH-005` |
+| Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
 | Why is a newly written userland binary not present on the board | `TOL-003` |
 | Why does holding a lock disable interrupts | `API-001` |
@@ -142,6 +144,7 @@ SSH-001: "SSH channels are window-controlled: the peer advertises a window and t
 SSH-002: "ONLCR is a terminal output discipline, not part of the SSH channel protocol, and applying it to channel data rewrites every 0x0a as CRLF and corrupts any binary stream"
 SSH-003: "aes128-gcm@openssh.com and aes256-gcm@openssh.com (RFC 5647) send the 4-byte packet length in the clear as AAD, encrypt the rest with a 16-byte tag, and use a 12-byte nonce made of a 4-byte fixed field plus an 8-byte invocation counter that advances once per encrypted packet -- not the SSH sequence number, so the plaintext key-exchange packets do not count"
 SSH-004: "SFTP version 3 frames every packet as a uint32 length followed by a type byte and request id, and a client reads ATTR_PERMISSIONS as a whole POSIX st_mode -- S_IFDIR versus S_IFREG decides whether a path is a directory -- so permission bits alone make a directory look like a file; a client also ends a session by sending CHANNEL_EOF and waiting for the server to close"
+SSH-005: "RFC 4253 section 7.1 selects the first algorithm on the CLIENT's name-list that the server also supports, not the server's preference, and a strict client rejects a peer whose MAC name-list is empty -- AEAD ciphers never use a MAC, but the field must still be present and non-empty"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -458,6 +461,24 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/ssh/mod.rs: the SSH_MSG_CHANNEL_EOF branch and the sftp_eof close path"
     - "Measurement on this bench 2026-12-10 (core-log entry 13)"
   verification: "Confirmed by interoperability on hardware. With the bare-permission attrs, `ls -l /mnt/sd` printed `/mnt/sd` itself rather than its four entries, which is the client reporting the stat result for a path it did not recognise as a directory; after composing st_mode the same command listed TNPROBE.TXT at 28 bytes, blk64k.bin at 65536, and the logs and telemetry directories with a leading d. With CHANNEL_EOF ignored, `sftp` reached `quit` and then hung until the 30-second timeout killed it; after the close path was added the same session exits with status 0. Directory listing, a 65536-byte binary download hashing to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2, a 28-byte text download, and an upload refused with Permission denied were all exercised in that state."
+
+- record_id: SSH-005
+  kind: PROTOCOL
+  topic_id: SSH
+  title: "Algorithm negotiation follows the client's preference, and MAC lists must not be empty"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "RFC 4253 section 7.1 states that the algorithm to use is the first algorithm on the CLIENT's name-list that is also on the server's. The server's own ordering therefore decides nothing when the client offers several that overlap. Separately, a name-list field may be empty only where the specification says so: for ciphers that are AEAD the MAC algorithm is unused, but implementations are entitled to validate the field, and some reject a peer that sends an empty MAC name-list with an error such as 'no acceptable macs'."
+  consequence: "kernel/src/drivers/ssh/mod.rs had both mistakes, and each was invisible against OpenSSH and paramiko, which is why the server appeared to interop. Selection scanned the server's list and asked whether the client had each name, so a client whose first choice was aes256-gcm@openssh.com was answered with aes128-gcm@openssh.com; a PuTTY-derived client, which is what FileZilla uses for SSH, treats that as a protocol violation and closes the connection. The fix iterates the client's list outer and the server's inner. The MAC field was advertised empty, which paramiko rejected outright before any key exchange. Any future negotiation code here must take the ordering rule from the client's message, and any name-list field must carry at least one name even when the negotiated mode cannot use it. tools/tests/ssh_proto_tests.py pins the selection order against both a FileZilla-style and a paramiko-style client list."
+  sources:
+    - "RFC 4253 section 7.1: the algorithm is the first on the client's list that the server also supports"
+    - "RFC 4253 section 7: name-list fields, and which may be empty"
+    - "paramiko 5.0.0: IncompatiblePeer 'no acceptable macs' against an empty MAC list"
+    - "kernel/src/drivers/ssh/mod.rs: negotiate() and the KEXINIT it sends"
+    - "kernel/src/drivers/ssh/crypt.rs: CIPHER_LIST and MAC_LIST"
+    - "Measurement on this bench 2026-12-10 (core-log entry 14)"
+  verification: "Confirmed on hardware by removal and restoration. With the empty MAC list, paramiko refused the connection before key exchange with 'Incompatible ssh server (no acceptable macs)' while OpenSSH connected normally, so the defect was real but masked by the client used for testing. With server-preference selection, paramiko constrained to a FileZilla-style list negotiated aes128-gcm@openssh.com, which is not the first name it offered; after the ordering fix the same constrained client negotiated aes256-gcm@openssh.com, its own first choice, and completed authentication, SFTP listing and a 65536-byte read hashing to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2. The operator then connected FileZilla itself, which had previously failed at 'Could not read from socket' after host-key verification, and reported it working, including browsing and downloading a file.
+
 
 
 - record_id: TOL-001

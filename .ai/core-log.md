@@ -423,3 +423,35 @@ Ask the operator to open the board in FileZilla and try browsing and downloading
 - User Test: NOT RUN
 
 ---
+## 14 COMMIT Unreleased 2026-12-10T08:34:19-07:00
+
+#### Coming From:
+
+Unreleased 47518c0
+
+#### Purpose:
+
+Fix the two protocol errors that stopped FileZilla from completing a connection while OpenSSH and paramiko connected normally, and make a failed session leave a readable trail instead of a bare closed socket.
+
+#### Outcome:
+
+FileZilla now connects to the board, browses the card and downloads from it, which the operator confirmed after the fixes below; the upload it offers is refused with Permission denied, as intended while the card is read-only. Two of the defects were in algorithm negotiation and are recorded as `SSH-005`. First, the server advertised an EMPTY MAC name-list. Every cipher offered is AEAD and carries an implicit tag, so the field is genuinely unused, but it is not permitted to be empty and paramiko refused the connection outright with `Incompatible ssh server (no acceptable macs)` before any key exchange; the server now advertises a standard list that no negotiated cipher consults. Second and decisive, `negotiate()` picked the cipher by scanning the SERVER's list and asking whether the client had each name, whereas RFC 4253 section 7.1 selects the first algorithm on the CLIENT's list that the server also supports. A client whose first choice was `aes256-gcm@openssh.com` was answered with `aes128-gcm@openssh.com`, contradicting its stated preference, and the PuTTY-derived SSH inside FileZilla treats that as a protocol violation and closes the connection; selection now iterates the client's list outermost. Neither defect was visible against OpenSSH or paramiko, because both happen to agree with the old ordering and OpenSSH tolerates an empty MAC list, which is why every earlier test passed while FileZilla failed at the same point every time. The third change is diagnostic rather than behavioural: an error in the SSH packet loop used to propagate with `?` and end the session without sending a DISCONNECT, so the peer saw only a closed socket, exactly the `Could not read from socket` FileZilla reported. `/proc/net/diag` now records the innermost failure and, because the server builds a fresh Connection as soon as one closes, the record is cleared on the first inbound byte of a new session rather than at construction, so the previous session's evidence survives long enough to read; it also reports `cipher_in`, `cipher_out` and a `stages` trail that names the client's identification string and every message type it sent. That trail is what identified the failure as `read:state=3_err=InvalidArgument`, a first encrypted packet that would not decrypt. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the changed code, and 274 of 274 host tests, including new cases that pin the selection order against a FileZilla-style and a paramiko-style client list. The image is 2251408 bytes with sha256 `c6b533d6bb6f92a221fe0859997dc703cbf1277555c2913d0bc91196a5078d74`, written at 0x20000 with a verified hash. On hardware, paramiko constrained to a FileZilla-style cipher order negotiated `aes128-gcm@openssh.com` before the ordering fix and `aes256-gcm@openssh.com`, its own first choice, after it, completing authentication, an SFTP listing and a 65536-byte read hashing to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2`; OpenSSH `sftp` with its default preferences still connects, lists, downloads and quits with status 0; the console soak passed 2 of 2 runs at 200 of 200 `sdbench` passes; and the operator connected FileZilla, browsed the card and copied a file to the PC, reporting PASS. Not verified: FileZilla itself cannot be driven from this bench, because it is installed as a flatpak whose `fzsftp` helper is linked into the `filezilla` binary rather than shipped as a separate executable, so every FileZilla claim here rests on the operator's report and on paramiko reproducing its cipher preference; and only one file was transferred through FileZilla, so its behaviour with several concurrent connections, which the single-socket limitation makes fragile, is untested. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 13 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds fourteen entries, and confirmed the reference gained one record, `SSH-005`, with its fast-lookup line and two routing rows, no retired id reused, and no existing record altered.
+
+#### Next Steps:
+
+FAT32 writes are the last thing between this server and uploads, and they are a substantial cycle of their own: allocation against the FAT, directory-entry creation, long-name generation, and a decision about what to do when a write is interrupted on a journal-less filesystem holding the operator's data. Then the two smaller defects a graphical client will keep hitting: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, the second of which matters more now that a client opens several connections at once. The diagnostic trail added here is worth keeping rather than reverting, since it is what turned an unhelpful closed socket into a named packet; a future cycle could surface it through `dmesg` or a small userland tool instead of only `/proc/net/diag`. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, the three records the reference fast-lookup index omits, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/netdiag.rs
+- kernel/src/drivers/ssh/crypt.rs
+- kernel/src/drivers/ssh/mod.rs
+- tools/tests/ssh_proto_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---
