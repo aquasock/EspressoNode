@@ -103,6 +103,7 @@ rules:
 | How does an SFTP client decide a path is a directory | `SSH-004` |
 | Why did a large SSH packet hang the connection | `API-010` |
 | In what order may a FAT file be written safely | `FS-004` |
+| What does the FAT32 dirty bit mean, and who maintains it | `FS-005` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -149,6 +150,7 @@ SSH-004: "SFTP version 3 frames every packet as a uint32 length followed by a ty
 SSH-005: "RFC 4253 section 7.1 selects the first algorithm on the CLIENT's name-list that the server also supports, not the server's preference, and a strict client rejects a peer whose MAC name-list is empty -- AEAD ciphers never use a MAC, but the field must still be present and non-empty"
 API-010: "An SSH reassembly buffer must hold at least one whole packet, because a receiver cannot consume a partial packet and will stop reading once its buffer is full, so a limit smaller than the largest packet a peer may send deadlocks that connection with the TCP receive buffer full"
 FS-004: "FAT has no journal, so write order is the only crash safety: a chain and its data must be on the card before the directory entry that publishes the file, which makes an interruption cost orphaned clusters -- reclaimed by fsck -- instead of a directory entry pointing into free space, which a PC would cross-link with later allocations"
+FS-005: "In FAT32 the clean-shutdown flag is bit 31 of the FAT entry for cluster 1, alongside a hard-error bit at bit 30: cleared means the volume was not unmounted cleanly and a checker should verify it, and Linux's vfat driver clears it on an rw mount and restores it on unmount, so a mounted card reads as dirty"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -510,7 +512,24 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "Microsoft FAT32 file system specification: the FAT, the directory entry's first-cluster and size fields, and the absence of journalling"
     - "kernel/src/fs/fat32.rs: alloc_cluster, write_cluster, create and lock_held_flush_entry"
     - "core-log entry 15"
-  verification: "SOURCED, not VERIFIED: the ordering is implemented as stated, but it has not been tested against a power interruption, so the claim that an interruption leaves orphans rather than a cross-link is an argument from the structure of FAT and not a measurement. The confirmation this record is waiting for is a deliberate power-cut test -- write a file, cut power mid-write, then run fsck.fat on the card and check that it reports lost clusters and no cross-links."
+  verification: "SOURCED, not VERIFIED: the ordering is implemented as stated, but it has not been tested against a power interruption, so the claim that an interruption leaves orphans rather than a cross-link is an argument from the structure of FAT and not a measurement. The confirmation this record is waiting for is a deliberate power-cut test -- write a file, cut power mid-write, then run fsck.fat on the card and check that it reports lost clusters and no cross-links. Revised 2026-12-10 (core-log entry 16): a stronger check than expected was made available and passed. After the operator mounted the card on a PC, `fsck.fat -n -v` on the volume reported 12 files and 17 clusters in use, with no cross-links, no invalid chains and no unused clusters, and the cluster count matched the size accounting exactly: 14 clusters for the nine files, including the 200000-byte upload spanning seven, plus 3 for the root, telemetry and logs directories. That confirms the structures this record describes are consistent after ordinary writes, which is a necessary condition, but it is not the interruption test, so the ordering claim itself remains unverified."
+
+- record_id: FS-005
+  kind: PROTOCOL
+  topic_id: FS
+  title: "The FAT32 clean-shutdown flag is bit 31 of the cluster-1 FAT entry"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "FAT32 keeps two volume-state flags in the FAT entry for cluster 1, which is otherwise reserved: bit 31 is the clean-shutdown flag and bit 30 the hard-error flag. A set clean-shutdown bit means the volume was unmounted or otherwise left in a known-good state; a cleared one means a checker should verify the structures before trusting them. Linux's vfat driver clears the bit when it mounts a volume read-write and restores it on unmount, so a volume that is mounted at the moment of inspection necessarily reads as dirty."
+  consequence: "This kernel writes to the card without touching either flag: set_fat_entry preserves the top four bits of the entry it updates, so it never clears them, but nothing marks the volume dirty before a write or clean afterwards. A card written by the board and then removed therefore still declares itself clean, and a PC will skip the check that would catch a write interrupted by power loss -- which is the exposure the write ordering in FS-004 exists to avoid. Closing it needs a mark-dirty on the first write and a mark-clean when idle, and the same care about ordering: mark dirty before the first structural change, never after. The practical corollary when reading a mounted card is that a dirty bit on its own proves nothing, so fsck must be pointed at an unmounted volume before its verdict means anything."
+  sources:
+    - "Microsoft FAT32 file system specification: FAT entry 1 as reserved, and the clean-shutdown and hard-error flags in it"
+    - "fsck.fat 4.2 as installed on this bench: its report of a dirty bit and its automatic removal of it"
+    - "Linux fs/fat/misc.c: fat_set_state, called from fat_fill_super on an rw mount and from fat_put_super on unmount"
+    - "kernel/src/fs/fat32.rs: set_fat_entry preserving the top four bits of every entry it writes"
+    - "Measurement on this bench 2026-12-10 (core-log entry 16)"
+  verification: "Confirmed on hardware and then attributed with care. After the operator mounted the card read-write and ran `fsck.fat -n -v` on it, fsck reported 'Dirty bit is set. Fs was not properly unmounted' and removed the bit in its working copy only, since -n makes no changes. Because the volume was mounted at the time, the flag is explained by Linux's own rw mount rather than by the board, and this bench cannot tell the two apart while it is mounted: the disambiguating step is to unmount and repeat the check, which was not done. What is independently established from the code is that this kernel never writes the flag, so the gap described in consequence exists regardless of what set the bit in this particular observation."
+
 
 
 

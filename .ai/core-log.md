@@ -489,3 +489,32 @@ Ask the operator to mount the card on a PC and confirm a foreign FAT implementat
 - User Test: NOT RUN
 
 ---
+## 16 COMMIT Unreleased 2026-12-10T10:58:14-07:00
+
+#### Coming From:
+
+Unreleased d159f67
+
+#### Purpose:
+
+Take the one verification entry 15 explicitly could not make, by mounting the written card on a PC and checking that a foreign FAT implementation accepts the volume and the files, and record what that check does and does not establish.
+
+#### Outcome:
+
+The card is valid to an independent FAT implementation, which was the gap entry 15 left open, and fsck also corrected an error in my own reporting. The operator mounted the card at `/run/media/vash/TINYNODE` and ran `fsck.fat -n -v` on it: fsck reported 12 files and 17 clusters in use with no cross-links, no invalid chains and no unused clusters, which is a clean result after a dozen writes from this kernel. Linux mounted the volume as vfat and read every entry, including the long name `upload_test.txt`, which is eleven characters in the base and so could only resolve if the long-name writer produced correct fragments in the right order; hashing the files from the PC side gave `ec0ebf98b6f2954bf0f7b839402b1ba245996c39d18e155414e91a2b4353c157` for the 200000-byte upload, matching the bytes sent exactly, and `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2` for the pre-existing `blk64k.bin`, unchanged; `upload_test.txt` compared equal to the 1500 bytes written and `telemetry/sample.csv` still holds its original 120 bytes with its December 9 timestamp. The correction: in the previous turn I reported one cluster allocated but unaccounted for, and that was my arithmetic and not the filesystem, because I listed only the root directory and omitted the file inside `telemetry`. A full walk accounting every file and every directory chain gives 14 clusters for the nine files and 3 for the root, `telemetry` and `logs` directories, 17 in total, exactly what fsck counted, so there is no orphan. Two fsck remarks are recorded rather than dismissed. The boot sector and its backup differ at offset 65, which the kernel cannot have caused because it never writes sector 0, and fsck calls it mostly harmless. The dirty bit needed more care than I first gave it: fsck reported the volume as not properly unmounted, and I should not have implied a cause, because the card was mounted read-write at the time and Linux's vfat driver clears the clean-shutdown flag on an rw mount and restores it on unmount, so the observation is explained without any kernel fault. That said, reading the code established a real gap: `set_fat_entry` preserves the top four bits of each entry, so the flag is never corrupted, but nothing in this kernel marks the volume dirty before a write or clean afterwards, so a card written by the board and then removed still declares itself clean and a PC would skip the check that catches an interrupted write, which is the exposure the write ordering in FS-004 exists to prevent. That is recorded as `FS-005`, with the ambiguity about this particular observation stated in its verification rather than smoothed over. `FS-004` was revised in place to add the fsck evidence as a necessary condition while remaining SOURCED, because a consistent volume after ordinary writes is not the interruption test that record is waiting for. No code changed in this cycle, so no build or deployment applies. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 15 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, confirmed the log holds sixteen entries, and confirmed the reference now holds 38 records with 38 fast-lookup lines in the same order, one new record `FS-005` with its routing row, no retired id reused, and exactly `FS-001`, `FS-003` and `FS-004` still marked SOURCED as section 7 states.
+
+#### Next Steps:
+
+Close the gap `FS-005` records: mark the volume dirty before the first structural change of a write and clean once the kernel has nothing outstanding, so a PC checks a card the board wrote, and order those two so a dirty mark can never land after the data it is meant to protect. Then the two things this cycle still did not establish: an upload from FileZilla rather than from a scripted client, and a deliberate power-cut test, which is the only way to turn the FS-004 ordering argument into evidence and would follow naturally from having the dirty bit maintained. After that come the operations entry 15 left out, each of which frees a chain that existing data depends on: DELETE, TRUNCATE and overwrite, MKDIR and RMDIR, and RENAME. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which the intermittent reachability seen on 2026-12-10 may share a cause with. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
