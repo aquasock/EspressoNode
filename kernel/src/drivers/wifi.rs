@@ -643,6 +643,8 @@ pub fn net_task(_arg: usize) {
 
     let mut ssh_conn = Connection::new(hw_rng);
     let mut ssh_active = false;
+    // Deadline for a graceful close that is not completing. See the teardown below.
+    let mut ssh_close_deadline = 0u64;
 
     let mut have_ip = false;
     // Estado de asociación rastreado entre iteraciones: entramos aquí ya asociados
@@ -810,6 +812,7 @@ pub fn net_task(_arg: usize) {
 
                 if !sock.is_open() {
                     let _ = sock.listen(SSH_PORT);
+                    ssh_close_deadline = 0;
                     if ssh_active {
                         // The socket went away without a clean SSH close. Tear the
                         // session down anyway, or its shell task would sit on a
@@ -825,6 +828,22 @@ pub fn net_task(_arg: usize) {
                     sock.close();
                     ssh_conn.shutdown();
                     ssh_active = false;
+                    // A graceful close is attempted first, because it is what lets
+                    // the client finish: our FIN is what moves it out of FIN-WAIT-2
+                    // and lets it release the connection. But the close does not
+                    // always complete. The socket then sits in LastAck waiting for
+                    // an ACK from a peer that has already gone, and `is_open()` is
+                    // true in that state, so the `!sock.is_open()` re-listen above
+                    // never fires and port 22 stops accepting. Measured on this
+                    // bench: 841ms in LastAck, one retransmission timeout. The
+                    // deadline bounds that wait, because a socket whose peer will
+                    // never answer cannot be released any other way.
+                    //
+                    // This is a real stall removed, not the whole defect: with the
+                    // socket listening again after 30ms, a client reconnecting still
+                    // measured about 0.4-0.8s of refusals, so something outside this
+                    // socket sets that floor and is still unidentified.
+                    ssh_close_deadline = uptime_ms().saturating_add(30);
                 }
                 if sock.is_active() && !ssh_active {
                     ssh_conn = Connection::new(HwRng::new(rng));
@@ -839,6 +858,7 @@ pub fn net_task(_arg: usize) {
                                 ssh_conn.shutdown();
                                 transport.close();
                                 ssh_active = false;
+                                ssh_close_deadline = uptime_ms().saturating_add(30);
                             }
                         }
                         Err(e) => {
@@ -852,12 +872,19 @@ pub fn net_task(_arg: usize) {
                                 ssh_conn.shutdown();
                                 transport.close();
                                 ssh_active = false;
+                                ssh_close_deadline = uptime_ms().saturating_add(30);
                             }
                         }
                     }
                 }
 
                 let sock = sockets.get_mut::<tcp::Socket>(ssh_handle);
+
+                if ssh_close_deadline != 0 && uptime_ms() >= ssh_close_deadline {
+                    sock.abort();
+                    ssh_close_deadline = 0;
+                }
+
                 crate::drivers::netdiag::record_tcp(
                     sock.state(),
                     sock.send_queue(),

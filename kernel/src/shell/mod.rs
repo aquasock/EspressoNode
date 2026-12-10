@@ -37,6 +37,30 @@ pub fn run_userland_at(program: &str, user: Option<&str>, home: Option<&str>) ->
     }
 }
 
+/// Runs one command non-interactively, which is what an SSH `exec` request asks for.
+///
+/// The difference from an interactive session is `-c`, and it is not cosmetic. An
+/// interactive `sh` prints a banner, prompts, echoes the command it reads, and
+/// announces its exit; all of that goes to the caller's stdout, so a client asking
+/// for `echo hi` received four lines of session transcript and the answer buried in
+/// the middle. A program reading the output of a remote command -- a script, a
+/// test, another host's tooling -- cannot parse that. `-c` runs the line, emits only
+/// what the command emitted, and returns its status.
+pub fn run_userland_exec(cmd: &str, user: Option<&str>, home: Option<&str>) -> i32 {
+    let mut args: Vec<&str> = Vec::new();
+    if let Some(u) = user {
+        args.push("--user");
+        args.push(u);
+    }
+    if let Some(h) = home {
+        args.push("--home");
+        args.push(h);
+    }
+    args.push("-c");
+    args.push(cmd);
+    commands::run_program("sh", &args)
+}
+
 /// Runs one interactive session on the caller's own fds, and returns when stdin
 pub fn run_session(user: Option<&str>) {
     run_session_at(user, None)

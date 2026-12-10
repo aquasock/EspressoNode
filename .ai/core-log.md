@@ -832,3 +832,36 @@ The refactor removed 194 lines and added 51, taking the file from 1925 to 1782, 
 - User Test: NOT RUN
 
 ---
+## 27 COMMIT Unreleased 2026-12-10T15:38:10-07:00
+
+#### Coming From:
+
+Unreleased e4c1beb
+
+#### Purpose:
+
+Fix the SSH `exec` preamble, bound a stall that stopped the SSH socket listening after each session, and record the interrupted deletion that `FS-009` had been waiting for.
+
+#### Outcome:
+
+`exec` was starting a full interactive shell, so every command's stdout carried a session transcript: `echo HELLO` returned 130 bytes of banner, echoed command, prompt and exit notice instead of the six bytes asked for. It now runs `sh -c`, which the shell already implemented and which is exactly the non-interactive mode the request described, and the command is carried to the task through the session rather than typed into a terminal that then had to be told to exit. Measured after the change: `echo HELLO` returns `HELLO\r\n`, `echo a && echo b` returns both lines and nothing else, `cat /proc/net/arp` returns only the table, `uname -a` returns one line, and a missing command returns a single error line. The interactive `shell` request is unchanged and still shows banner, prompt and echo. The second defect was addressed only in part, and the part matters less than expected. After each session the SSH socket sat in LastAck for 841 ms waiting for an ACK from a peer that had already gone; `is_open()` is true in that state, so the re-listen never fired and port 22 genuinely was not accepting. A 30 ms deadline now releases it, confirmed by instrumenting the socket and watching the 841 ms disappear. But the client-visible symptom barely moved: first successful reconnect measured 0.80/0.82/0.82/0.79 s before and 0.78/0.68/0.78/0.77 s after, and a fixed-delay probe showed no connection at 50, 150 or 250 ms and full success by 500 ms. Instrumentation proved the socket is in Listen with `listening=true` throughout that window, that ping succeeds throughout, and that only one of twelve SYNs ever reached the socket, so the floor is set by something outside this socket and is still unidentified. Three hypotheses were tested and disproved rather than assumed: client TIME_WAIT, client source-port reuse, and ICMP-versus-RST refusal. One regression was introduced and caught: aborting without sending FIN left dozens of client sockets stranded in FIN-WAIT-2, visible in `ss`; the bounded close keeps the FIN and the leak is gone. The fix is kept because a socket that cannot listen for 841 ms is wrong regardless, and the comment in the code states plainly that it is not the whole defect rather than implying the symptom is closed. Testing then produced something unplanned and more valuable than the plan: deleting a 256 MiB file over SFTP reset the node partway through the free. That is the interruption `FS-009` needed, so the record moved from SOURCED to VERIFIED on measurement rather than argument. On the card afterwards the entry was gone, so the unpublish had completed; fsck.fat -n -v reported `Reclaimed 6714 unused clusters (220004352 bytes)` with no cross-link, no duplicate entry and no chain naming free space. So 1478 of the 8192 clusters had been freed before the reset and the other 6714 were left allocated but unreferenced, which is the recoverable direction. Every figure closes rather than approximately fits: 6714 x 32768 is 220004352 exactly, the volume ended at 8301 clusters in use which is the 109 baseline plus powdel-b.bin's 8192, and the FSInfo summary read 3890237 against fsck's 3896951 with the difference being exactly the 6714 that `fsinfo_freed` never reached, which locates the reset inside `free_chain` ahead of the count being credited. The volume also came back marked DIRTY, which is `FS-012` holding in the crash direction. The same event exposed a new and serious defect, recorded below and not fixed: a large delete kills the node. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 26 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds twenty-seven entries, and confirmed the reference still holds 45 records with all 45 indexed and now none of them SOURCED.
+
+#### Next Steps:
+
+The large-delete reset is the first item, because it turns deleting a big file from the SD card into a power-cycle: `unlink` walks the whole chain in `free_chain`, three block operations per cluster, so 256 MiB is roughly 24576 block operations inside the net task while the FAT lock is held, and the client saw its connection drop before the node reset. The architectural reading is that SFTP is served synchronously in the net task, which is also the esp-wifi task, so a long SD operation starves the radio; that is a reading from the code paths and from the fact that ping continued while the socket was alive, not a diagnosis of the panic, whose message was lost because the console capture was not running when it happened. The way to confirm it is to repeat the delete with capture active and read the panic, then choose between freeing the chain in bounded batches across iterations and moving SD work off the net task. Until that is fixed FS-009's guarantee holds but is expensive: the interruption is survivable, yet the operation that produces it is not. The reconnect floor is second and is now well instrumented: the socket is listening, the stack answers ping, and SYNs do not arrive at the socket, so the next step is to look outside it. Two possibilities not yet ruled out are that smoltcp's own listening path drops SYNs during the abort-to-listen transition, and that a second listener socket on port 22 would make the handover instant, which is bounded and testable. `FS-009` having moved to VERIFIED leaves no unverified record in the reference for the first time. Also open: the compiled SSH credential is gone from the tree but present in history at `a5d0161`, so that pair must be treated as disclosed until the operator decides whether to rewrite history; a non-root identity for the privilege paths; the configured SSID missing from scans; surfacing the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+- kernel/src/drivers/ssh/channel.rs
+- kernel/src/drivers/wifi.rs
+- kernel/src/session.rs
+- kernel/src/shell/mod.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

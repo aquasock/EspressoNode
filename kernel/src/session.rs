@@ -53,9 +53,30 @@ pub struct SessionChannel {
     raw: AtomicBool,
 
     open: AtomicBool,
+
+    /// The command an `exec` request asked to run, or None for an interactive
+    /// session.
+    ///
+    /// Held here rather than passed to the task entry because an entry point takes
+    /// a `usize`, and it is the same route `user` travels: the task gets its session
+    /// id and looks itself up. SFTP's `exec` is not the same request shape as a
+    /// shell -- the client asked for one command, not a terminal -- so the difference
+    /// has to survive the trip into the task, and this is where it survives.
+    exec: Mutex<Option<String>>,
 }
 
 impl SessionChannel {
+    /// Records what an `exec` request wants run. Set before the shell task is
+    /// unblocked, so the task cannot miss it.
+    pub fn set_exec(&self, cmd: String) {
+        *self.exec.lock() = Some(cmd);
+    }
+
+    /// The command to run, if this session was opened by `exec`.
+    pub fn exec_command(&self) -> Option<String> {
+        self.exec.lock().clone()
+    }
+
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
     }
@@ -322,6 +343,7 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         fg_pgid: AtomicU32::new(0),
         raw: AtomicBool::new(false),
         open: AtomicBool::new(true),
+        exec: Mutex::new(None),
     });
     SESSIONS.lock().insert(id, chan.clone());
     chan

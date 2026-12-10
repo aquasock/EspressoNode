@@ -35,10 +35,33 @@ impl SessionShell {
     /// /dev/console. That function is gone and the race now yields BadFd, so the order
     /// is still required but no longer has a silently wrong answer.
     pub fn start(channel_id: u32, user: &str) -> KResult<SessionShell> {
+        Self::spawn(channel_id, user, None)
+    }
+
+    /// Starts a session that runs one command instead of a terminal.
+    ///
+    /// An `exec` request is not a shell request: the client asked for a command's
+    /// output, not for a terminal. Sharing `spawn` keeps every guarantee the
+    /// interactive path has -- the account's identity, the home directory, the
+    /// seeded fd table -- and changes only which program mode runs.
+    pub fn start_exec(channel_id: u32, user: &str, cmd: &[u8]) -> KResult<SessionShell> {
+        // The command arrives as packet bytes. A command line that is not valid
+        // UTF-8 cannot be represented as one here, and silently mangling it would
+        // run something the client did not ask for, so it is refused instead.
+        let cmd = core::str::from_utf8(cmd).map_err(|_| KError::InvalidArgument)?;
+        Self::spawn(channel_id, user, Some(cmd))
+    }
+
+    fn spawn(channel_id: u32, user: &str, exec: Option<&str>) -> KResult<SessionShell> {
         let chan = session::create(
             ChannelKind::Ssh { channel_id },
             Some(String::from(user)),
         );
+        // Recorded before the task is unblocked below, so the task cannot start
+        // without seeing it.
+        if let Some(c) = exec {
+            chan.set_exec(String::from(c));
+        }
 
         let tid = match scheduler::spawn_blocked(
             "ssh-shell",
@@ -181,18 +204,22 @@ impl Channel {
                 }
                 Err(_) => false,
             },
-            b"exec" => match SessionShell::start(self.local_id, user) {
-                Ok(s) => {
-                    if let Some(c) = cmd {
-                        s.chan.push_input(c);
-                        s.chan.push_input(b"\nexit\n");
+            b"exec" => {
+                // Refused rather than run as an empty command: a client that asked
+                // for something specific should not be given a terminal instead.
+                let c = match cmd {
+                    Some(c) => c,
+                    None => return false,
+                };
+                match SessionShell::start_exec(self.local_id, user, c) {
+                    Ok(s) => {
+                        self.shell = Some(s);
+                        self.shell_started = true;
+                        true
                     }
-                    self.shell = Some(s);
-                    self.shell_started = true;
-                    true
+                    Err(_) => false,
                 }
-                Err(_) => false,
-            },
+            }
             b"subsystem" => match subsystem {
                 Some(b"sftp") => {
                     // Served in the net task rather than by a spawned process, so
@@ -296,7 +323,9 @@ impl Channel {
 }
 
 fn ssh_shell_entry(arg: usize) {
-    let user = session::get(arg as u32).and_then(|c| c.user.clone());
+    let sess = session::get(arg as u32);
+    let exec = sess.as_ref().and_then(|c| c.exec_command());
+    let user = sess.as_ref().and_then(|c| c.user.clone());
     // The home travels with the session because the shell composes its own
     // environment: `sh` has no /etc/passwd parser and reads HOME from its own
     // table, so a session that does not pass it reports the built-in default
@@ -305,8 +334,15 @@ fn ssh_shell_entry(arg: usize) {
         .as_deref()
         .and_then(crate::drivers::passwd::lookup)
         .map(|a| a.home);
-    let exit_code = crate::shell::run_userland_at("sh", user.as_deref(), home.as_deref());
-    if exit_code < 0 {
+    let is_exec = exec.is_some();
+    let exit_code = match exec {
+        // One command, then done. Falling back to an interactive session here would
+        // hand a client that asked for a command an open terminal it never asked
+        // for and cannot close from its end.
+        Some(cmd) => crate::shell::run_userland_exec(&cmd, user.as_deref(), home.as_deref()),
+        None => crate::shell::run_userland_at("sh", user.as_deref(), home.as_deref()),
+    };
+    if exit_code < 0 && !is_exec {
         crate::shell::run_session_at(user.as_deref(), home.as_deref());
     }
 }
