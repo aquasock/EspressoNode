@@ -133,3 +133,36 @@ Diagnose the console `sdbench` panic in `kernel/src/arch/xtensa/sync.rs:113` fir
 - User Test: PASS
 
 ---
+
+## 5 COMMIT Unreleased 2026-12-10T00:05:25-07:00
+
+#### Coming From:
+
+Unreleased fe76cec
+
+#### Purpose:
+
+Diagnose the console `sdbench` panic that the watchdog cycle inherited, where the kernel reported a Mutex re-entered on core 0 after a random number of card reads.
+
+#### Outcome:
+
+The panic is `preempt_switch` restoring interrupt state while it still held the scheduler lock on its foreign-stack branch, and it is fixed. The path was found by making the report carry evidence rather than by guessing: `Mutex::lock` gained `#[track_caller]` and an owner-site field, which turned `core 0 re-entered Mutex` into the lock's address plus the site that took it and the site that took it again; a step marker narrowed the holder to `preempt_switch` on a tick that found the CPU on a stack no task owns, and a symbol lookup on the kernel ELF confirmed that address was `SCHED`. Halting a panicked board with openocd-esp32 and gdb over the built-in USB-JTAG then gave the whole chain, from `esp_backtrace::halt` through `panic_fmt`, `Mutex::lock`, `with_sched` and `current_task_is_user` to `user_region_end`, `validate_user`, `user_slice_mut`, `sys_read`, `dispatch` and `__exception`, which is a userland read tripping over a lock an interrupt had left held. The mechanism is API-005: `interrupts::disable` is `rsil 15` while `restore` writes a whole PS back, so restoring a state captured at `INTLEVEL` 1 from inside a guard re-enables exactly the level-2 and level-3 interrupts that ESP32-S3 runs esp-wifi on (API-003) and that the guard was holding off; the branch did `interrupts::restore(prev); return;` with the `SCHED` guard still in scope, the Wi-Fi switcher could run inside that window and abandon the frame before the guard's `Drop`, and the owner stayed set, so the first `SCHED.lock()` afterwards -- the next syscall's `validate_user` -- panicked. The branch now records its decision in `leave_cpu_alone` and the single restore and the return both happen after the block that owns the guard. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, `cargo check --release --features "smp pms"` clean, and 263 of 263 host tests. The image `espflash save-image` produced is 2205568 bytes with sha256 `f036b653ae51faa7e94c7ebe855406f958f6db9af87e2a26eb88f3c7550ae255`, written at 0x20000 with a verified hash and on the board, and an independent rebuild of the same tree reproduced that digest. Before the change every session of `sdbench /mnt/sd/blk64k.bin 4096 200 bench` from the console panicked somewhere between pass 5 and pass 170; after it, 1600 passes across four boots using a temporary boot-time trigger with the watchdog disarmed so a panic would park rather than hide, and 600 passes from the console on the shipped image, completed with no panic at 299 to 304 KiB/s, unchanged from before. The armed watchdog still works on this image: `wdt hang` dropped the USB node at 10.81 s and the board came back reporting `RTC Watchdog Reset`. The same panic reproduced on unmodified `cae8cd0`, which is what makes it inherited rather than a consequence of arming the timer. `tools/sd_console_soak.py` is the regression harness, and it opens the port with `os.open` and raw termios so the board is not reset before the soak starts, which is the BRD-004 refinement from entry 4 put to use. Not verified: the `tools/ssh_stall_test.py` regression, because the credential committed in `tools/test_ssh.py` is overridden by the board's `/etc/passwd` and no password for the real account was available; and the final link that esp-wifi's switcher is what abandons the frame, which is inferred from API-003 and the foreign-stack ticks rather than measured, while the lock being held across the restore and the panic disappearing when it is not are both measured. `.ai/core-reference.md` gained API-005 for the interrupt-restore rule, with a routing row and the measured evidence. The operator tested the board and reported PASS. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 4 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds five entries, and confirmed the reference's index and records now list the same 28 ids in the same order with no duplicates.
+
+#### Next Steps:
+
+Take the kernel panic `curl` triggers in smoltcp's socket set next, since it still takes the board down from userland, followed by the UDP `write` failure behind `nslookup` and the lost ICMP replies behind `ping`; `ping` and `curl` also deserve a re-run now that a console-visible scheduler defect is gone, in case either was being blamed for a symptom of this one. `check_signals` is the one remaining caller that runs after interrupts are restored inside an interrupt handler by design, so it is worth a look if foreign-stack ticks keep appearing. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the SSH `exec` banner, prompt and echo and the missing exit-status, the single SSH socket that a port probe occupies, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, the plaintext credential committed in `tools/test_ssh.py`, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/arch/xtensa/sync.rs
+- kernel/src/scheduler/mod.rs
+- README.md
+- tools/sd_console_soak.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

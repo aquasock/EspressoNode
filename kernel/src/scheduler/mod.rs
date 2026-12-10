@@ -490,8 +490,9 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
 
     let prev = interrupts::disable();
     let core = core_id();
-
-
+    // Set when the CPU is on a stack no task owns; the lock is dropped and
+    // interrupts restored before this function returns either way.
+    let mut leave_cpu_alone = false;
 
     {
         let mut guard = SCHED.lock();
@@ -558,8 +559,17 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
                         a1, save_frame.PC
                     );
                 }
-                interrupts::restore(prev);
-                return;
+                // No `interrupts::restore(prev)` here, and no `return`: both
+                // have to happen after the SCHED guard is dropped. `prev` is the
+                // PS this function was entered with, which inside a level-1
+                // handler is INTLEVEL 1 -- so restoring it while the guard is
+                // still live re-enables the level-2 and level-3 interrupts that
+                // esp-wifi runs on, and its switcher can abandon this frame with
+                // the lock held. The owner then never clears, and the next
+                // SCHED.lock() anywhere -- a userland syscall was the first --
+                // panics with "re-entered Mutex". Reproduced by reading the card
+                // from the console: sdbench died after 20 to 150 passes.
+                leave_cpu_alone = true;
             } else {
                 let still_running = s
                     .tasks
@@ -634,6 +644,10 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
     }
 
     interrupts::restore(prev);
+
+    if leave_cpu_alone {
+        return;
+    }
 }
 
 #[cfg(feature = "smp")]

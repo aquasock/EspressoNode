@@ -105,6 +105,7 @@ rules:
 | Why does the scheduler see a frame on no task's stack | `API-002` |
 | Why does the whole board freeze during a bulk SSH transfer | `API-003`, `API-001` |
 | How does a frozen board recover without a human pressing reset | `API-004`, `API-001` |
+| Why does a lock report itself re-entered after an interrupt | `API-005`, `API-001`, `API-003` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 
 ---
@@ -141,6 +142,7 @@ API-001: "This kernel's Mutex disables interrupts for the whole lifetime of the 
 API-002: "esp-wifi executes parts of itself on heap-allocated stacks that this scheduler does not own, so a timer tick landing there produces a hardware frame whose stack pointer belongs to no task"
 API-003: "esp-wifi waits for a contended blob mutex or semaphore by spinning on yield_task, which raises a level-3 software interrupt; with interrupts masked the owning Wi-Fi task can never run, so the caller spins forever and the whole board freezes"
 API-004: "esp-hal leaves SWD, RWDT and both TIMG watchdogs disabled at init, and its Rwdt handle needs no LPWR peripheral, so this kernel arms the RTC watchdog itself at stage 0 with a reset-system action and the ROM reports that reset as 0x10"
+API-005: "A Mutex guard masks interrupts at PS.INTLEVEL 15 for its whole lifetime, so restoring a previously captured PS while the guard is live re-enables the level-2 and level-3 interrupts it was masking; on this board those are esp-wifi's, and its switcher can then abandon the frame with the lock held"
 ```
 
 ---
@@ -517,8 +519,22 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "esp-hal 0.23.1 src/rtc_cntl/mod.rs: Rwdt, set_timeout, set_enabled, unlisten, feed and set_write_protection"
     - "esp-hal 0.23.1 src/rtc_cntl/rtc/esp32s3.rs: SocResetReason SysRtcWdt = 0x10 and CpuRtcWdt = 0x0d"
     - "kernel/src/drivers/watchdog.rs: arm, feed, set_timeout and selftest_hang"
-    - "Measurement on this bench 2026-12-09 (core-log entry 4): induced freeze, timed reset, and the next boot's reset reason"
-  verification: "Confirmed on this board. wdt hang masks interrupts and spins; with the default 10 s timeout the USB node dropped at 9.89 s and returned at 10.28 s, and after wdt timeout 5 it dropped at 4.60 s and returned at 4.97 s, each time booting with 'Boot reset reason: RTC Watchdog Reset'. A kernel panic reached from userland now also reboots after the timeout rather than parking, which was observed when a local sdbench run panicked at kernel/src/arch/xtensa/sync.rs:113. Not exercised: a deep-sleep wakeup with the timer armed, and any reset arriving during a flash erase."
+
+- record_id: API-005
+  kind: EXTERNAL
+  topic_id: API
+  title: "Restoring PS inside a Mutex guard re-enables interrupts while the lock is held"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "interrupts::disable() is `rsil 15`, which sets PS.INTLEVEL to 15 and returns the previous PS; interrupts::restore() writes a whole PS back with `wsr.ps` and `rsync`. PS.INTLEVEL=N masks every interrupt at level N and below, so a state captured at level 1 re-enables levels 2 and above when written back. A kernel Mutex guard masks at 15 for its whole lifetime and restores the level it captured only in its Drop, which means any call to interrupts::restore() made while a guard is still live re-arms exactly the interrupts that guard was holding off."
+  consequence: "kernel/src/scheduler/mod.rs preempt_switch held SCHED and, on its foreign-stack branch, called interrupts::restore(prev) and returned with the guard still in scope; prev captured inside a level-1 handler carries INTLEVEL 1. That window re-enabled esp-wifi's level-2 timer and level-3 Software1 (API-003) with the scheduler lock held, and the frame could then be left without running the guard's Drop, so the mutex owner never cleared. The next SCHED.lock() anywhere reported a re-entry -- the first one observed was sys_read's validate_user on the following syscall. The branch now records the decision in leave_cpu_alone and the single restore and return both happen after the block that owns the guard. The rule this leaves behind: release every guard before restoring interrupt state, and never restore a captured PS from inside a critical section."
+  sources:
+    - "kernel/src/arch/xtensa/interrupts.rs: disable() executing rsil 15 and restore() writing PS with wsr.ps"
+    - "kernel/src/arch/xtensa/sync.rs: Mutex::lock masking through interrupts::disable, and MutexGuard::drop restoring it"
+    - "kernel/src/scheduler/mod.rs: preempt_switch, the foreign-stack branch and leave_cpu_alone"
+    - "esp-wifi 0.12.0 interrupt levels as cited in API-003"
+    - "Measurement on this bench 2026-12-09 (core-log entry 5)"
+  verification: "Found by measurement and a halted-chip backtrace rather than by reading: a console `sdbench` read of the card panicked with 'Kernel Mutex deadlock detected' after 5 to 170 passes in every session attempted, and the panic named only the core. Adding #[track_caller] and an owner-site field to Mutex made it name SCHED, the second site at with_sched, and the first at preempt_switch; a step marker narrowed that to the foreign-stack branch. Halting a panicked board with openocd-esp32 and gdb (TOL-004) then showed the whole chain: esp_backtrace::halt, panic_fmt, Mutex::lock, with_sched, current_task_is_user, user_region_end, validate_user, user_slice_mut, sys_read, dispatch, __exception -- a userland read tripping over a lock an interrupt had left held. After the change, 1600 passes across four boots with the boot trigger, and 600 passes from the console on the shipped image, completed with no panic; the armed watchdog still reset the board on demand and reported RTC Watchdog Reset."
 ```
 
 ---

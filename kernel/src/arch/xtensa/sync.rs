@@ -3,7 +3,7 @@
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use super::interrupts;
 
@@ -84,6 +84,14 @@ impl Drop for CriticalSection {
 pub struct Mutex<T: ?Sized> {
     lock: SpinLock,
     owner: AtomicU32,
+    /// Address of the `&'static Location` that took the lock, or 0 when free.
+    ///
+    /// Diagnosis without evidence is guesswork: the first version of this panic
+    /// said only "core 0 re-entered Mutex", which names no lock and no caller.
+    /// Recording both sides turns the panic into a report of which lock, where
+    /// it was taken, and where it was taken again. It is one relaxed store on
+    /// acquire and one on release, and no correctness depends on it.
+    owner_site: AtomicUsize,
     data: UnsafeCell<T>,
 }
 
@@ -95,6 +103,7 @@ impl<T> Mutex<T> {
         Self {
             lock: SpinLock::new(),
             owner: AtomicU32::new(0),
+            owner_site: AtomicUsize::new(0),
             data: UnsafeCell::new(value),
         }
     }
@@ -105,15 +114,40 @@ impl<T> Mutex<T> {
 }
 
 impl<T: ?Sized> Mutex<T> {
+    /// `#[track_caller]` is not decoration: the panic below is the only report
+    /// this kernel gets when a lock is re-entered, and without the caller's
+    /// location it names no lock and no site. It caught a real re-entry during
+    /// the sdbench diagnosis with nothing but "core 0 re-entered Mutex".
+    #[track_caller]
     pub fn lock(&self) -> MutexGuard<'_, T> {
         let irq_state = interrupts::disable();
         let core = current_core_id();
         if self.owner.load(Ordering::Relaxed) == core {
             interrupts::restore(irq_state);
-            panic!("Kernel Mutex deadlock detected: core {} re-entered Mutex", core - 1);
+            let site = self.owner_site.load(Ordering::Relaxed);
+            let again = core::panic::Location::caller();
+            match site {
+                0 => panic!(
+                    "Kernel Mutex deadlock detected: core {} re-entered Mutex {:p} at {} (holder site unknown)",
+                    core - 1, self as *const _, again
+                ),
+                _ => {
+                    let held = unsafe {
+                        &*(site as *const core::panic::Location<'static>)
+                    };
+                    panic!(
+                        "Kernel Mutex deadlock detected: core {} re-entered Mutex {:p} at {} - taken first at {}",
+                        core - 1, self as *const _, again, held
+                    )
+                }
+            }
         }
         self.lock.lock();
         self.owner.store(core, Ordering::Relaxed);
+        self.owner_site.store(
+            core::panic::Location::caller() as *const core::panic::Location<'static> as usize,
+            Ordering::Relaxed,
+        );
         MutexGuard {
             mutex: self,
             irq_state,
@@ -169,6 +203,7 @@ impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
 impl<T: ?Sized> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
         self.mutex.owner.store(0, Ordering::Relaxed);
+        self.mutex.owner_site.store(0, Ordering::Relaxed);
         self.mutex.lock.unlock();
         interrupts::restore(self.irq_state);
     }
