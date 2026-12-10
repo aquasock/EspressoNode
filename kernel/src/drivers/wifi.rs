@@ -1,5 +1,6 @@
 #![allow(dead_code, unused_imports)]
 
+use alloc::sync::Weak;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use esp_println::println;
@@ -49,8 +50,15 @@ const OTA_RX_SIZE: usize = 8192;
 const OTA_TX_SIZE: usize = 1024;
 
 pub enum NetCmd {
+    /// A TCP connect that the syscall could not perform itself, because
+    /// `tcp::Socket::connect` needs the interface context owned by the net
+    /// task. The command names the requesting inode weakly rather than its
+    /// `SocketHandle`, because a handle is only an index into the socket set:
+    /// `SocketSet::add` recycles the first free slot, so a handle whose fd was
+    /// closed describes either nothing or, worse, a different socket that now
+    /// occupies that slot. Upgrading the inode proves the slot is still ours.
     Connect {
-        handle: smoltcp::iface::SocketHandle,
+        inode: Weak<dyn crate::vfs::Inode>,
         ip: [u8; 4],
         port: u16,
     },
@@ -682,7 +690,24 @@ pub fn net_task(_arg: usize) {
 
             for cmd in cmds {
                 match cmd {
-                    NetCmd::Connect { handle, ip, port } => {
+                    NetCmd::Connect { inode, ip, port } => {
+                        // Holding this Arc for the rest of the arm is what makes
+                        // the lookup below safe: the slot is released only by
+                        // `SocketInode::drop`, which cannot run while a strong
+                        // reference is alive. A closed fd drops the weak, so a
+                        // stale command is skipped instead of dereferencing a
+                        // dead handle and panicking the kernel.
+                        let inode = match inode.upgrade() {
+                            Some(inode) => inode,
+                            None => continue,
+                        };
+                        if inode.is_udp_socket() || inode.is_icmp_socket() {
+                            continue;
+                        }
+                        let handle = match inode.as_socket() {
+                            Some(handle) => handle,
+                            None => continue,
+                        };
                         let sock = sockets.get_mut::<tcp::Socket>(handle);
                         let remote_addr = smoltcp::wire::IpAddress::Ipv4(
                             smoltcp::wire::Ipv4Address::from_octets(ip),

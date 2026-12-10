@@ -235,3 +235,33 @@ Widen `SLOTS_USED` from a single `AtomicU32` to an array before raising `SLOT_CO
 - User Test: PASS
 
 ---
+## 8 COMMIT Unreleased 2026-12-10T06:47:11-07:00
+
+#### Coming From:
+
+Unreleased a2d3d01
+
+#### Purpose:
+
+Stop `curl` from parking the whole board, by removing the stale-socket reachability that made the net task panic on a handle whose fd had already been closed.
+
+#### Outcome:
+
+The panic is a stale socket handle in this kernel's deferred connect path, not a smoltcp defect, and it is fixed. `sys_connect` pushes a `NetCmd::Connect` onto a queue for the net task and returns `WouldBlock` without waiting, because `tcp::Socket::connect` needs the interface context that only the net task owns; `curl` treats that negative return as fatal, prints `failed to connect`, and closes the fd; `SocketInode::drop` then calls `sockets.remove(handle)`, and the net task's later `sockets.get_mut::<tcp::Socket>(handle)` panicked with `handle does not refer to a valid socket` at `smoltcp-0.12.0/src/iface/socket_set.rs:116`. A `SocketHandle` is an index rather than an identity, and `SocketSet::add` reuses the first free slot, so the same staleness could also have acted on a different socket that had claimed the recycled slot; that property is now recorded as `API-006` in the reference. `NetCmd::Connect` carries `Weak<dyn Inode>` in place of the handle, the net task upgrades it under `NET_SOCKETS` and skips the command when the fd is gone, and holding the upgraded `Arc` for the duration is what makes the following lookup provably safe, since the slot is released only by `SocketInode::drop`, which cannot run while a strong reference is alive. A second guaranteed panic on the same resource was removed in the same cycle: the two error arms of `sys_socket` called `sockets.remove(handle)` explicitly after the inode had already been moved into `OpenFile::new` and dropped there, so `Drop` had released the slot and the explicit remove would have panicked on an empty one. Build PASS with the esp toolchain, the `~/esp-rust/esp-os` rustc and the xtensa GCC on `PATH`, `cargo check --release --features "smp pms"` clean, and 263 of 263 host tests. The image is 2206352 bytes with sha256 `250230d0a58cfe221536295df1c022866c2c179ca0779db42d35b2762eeefa6f`, written at 0x20000 with esptool reporting `Hash of data verified`, and it is on the board: `curl 93.184.215.14` and `curl 10.10.0.42 8099`, the two commands that panicked before the change, both returned to the shell with no panic on the flashed boot and again after the operator rebooted the board, and ten sequential failed connects left `tcp=1` in /proc/net/diag unchanged with uptime monotonic, so the abandoned commands neither panicked nor leaked a slot. The previous cycle's console regression still holds on this image, 3 of 3 runs and 300 of 300 `sdbench` passes clean. Not fixed, and unchanged by this cycle: `curl` still prints `failed to connect` and `ping` still reports 100 percent loss, including against 127.0.0.1, because sockets in this kernel never block -- `vfs::read` makes a single `read_at` attempt and propagates `WouldBlock`, and `SO_RCVTIMEO` is stored by the socket ioctl but consulted only against an elapsed time that is always zero -- so a four-probe `ping` finishes in 0.32 s and those two prior "network defects" were measuring this instead; that belongs to its own cycle rather than this one. Also outstanding and unresolved: the board is associated, holds 10.10.0.37 by DHCP and loops its net task, but the host has no MAC for it, `ip neigh` reports FAILED, and no SYN from the board reached a listener on 10.10.0.42:8099, while the same host reaches the gateway in 1 ms and another wifi client; that is a separate defect to diagnose, since a neighbour entry with no MAC means no frame arrived from the board at all. Two diagnostics were found to be fabricated while chasing this and are left untouched: `ifconfig` prints hardcoded `RX 128`/`TX 96`, and `/proc/net/arp` is a literal `192.168.1.x` string in `procfs.rs`, so neither reflects the kernel's state. User Test is NOT RUN rather than PASS because the operator directed the commit before reporting a hardware result; every check above was agent-run on hardware, and the one harness not exercised is `tools/ssh_stall_test.py`, which needs a board password and a working host-to-board path. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 7 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds eight entries, and confirmed the reference gained exactly one record, `API-006`, with its fast-lookup line, one routing row, `last_reviewed` advanced to 2026-12-10, and no retired id reused.
+
+#### Next Steps:
+
+Make sockets block, because it is what actually blocks `ping`, `curl` and `nslookup` from working: `vfs::read` must honour `SO_RCVTIMEO` and `FIONBIO` instead of making one attempt, which needs a wait primitive that does not nest a syscall, the hazard `API-001` records, and it should be planned as its own cycle with the scheduler boundary in view. Then the host-to-board path, where the board is associated with an address but the host holds no MAC for it and no SYN leaves the radio, which is worth checking against the AP's client isolation before any code is suspected. The UDP `write` failure behind `nslookup` should be re-measured only after sockets block, since it may have been the same non-blocking symptom. Two decisions remain queued for the operator rather than an agent: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step that generates it from the `.example` file. Still open: the fabricated `ifconfig` counters and `/proc/net/arp`, a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the SSH `exec` banner, prompt and echo and the missing exit-status, the single SSH socket that a port probe occupies, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/wifi.rs
+- kernel/src/syscall/handler.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

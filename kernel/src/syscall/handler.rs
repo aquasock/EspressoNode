@@ -857,24 +857,16 @@ fn sys_socket(args: &[usize]) -> isize {
 
     let open_file = match crate::vfs::OpenFile::new(socket_inode, crate::vfs::OpenFlags::RDWR) {
         Ok(f) => f,
-        Err(e) => {
-            let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
-            if let Some(sockets) = guard.as_mut() {
-                sockets.remove(handle);
-            }
-            return e.as_errno();
-        }
+        // No explicit `sockets.remove(handle)` here: constructing the inode
+        // transferred it into `OpenFile::new`, so this arm has already dropped
+        // it and its `Drop` released the slot. Removing again would panic in
+        // `SocketSet::remove` on an empty slot.
+        Err(e) => return e.as_errno(),
     };
 
     match crate::vfs::insert_open_file(open_file) {
         Ok(fd) => fd as isize,
-        Err(e) => {
-            let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
-            if let Some(sockets) = guard.as_mut() {
-                sockets.remove(handle);
-            }
-            e.as_errno()
-        }
+        Err(e) => e.as_errno(),
     }
 }
 
@@ -914,7 +906,9 @@ fn sys_connect(args: &[usize]) -> isize {
     }
 
     let cmd = crate::drivers::wifi::NetCmd::Connect {
-        handle,
+        // The net task upgrades this to decide whether the socket still exists;
+        // a closed fd must not leave it dereferencing a recycled handle.
+        inode: alloc::sync::Arc::downgrade(&inode),
         ip: ip_bytes,
         port,
     };

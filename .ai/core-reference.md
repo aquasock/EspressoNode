@@ -106,6 +106,7 @@ rules:
 | Why does the whole board freeze during a bulk SSH transfer | `API-003`, `API-001` |
 | How does a frozen board recover without a human pressing reset | `API-004`, `API-001` |
 | Why does a lock report itself re-entered after an interrupt | `API-005`, `API-001`, `API-003` |
+| Why does a closed socket panic the net task | `API-006` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 
 ---
@@ -143,6 +144,7 @@ API-002: "esp-wifi executes parts of itself on heap-allocated stacks that this s
 API-003: "esp-wifi waits for a contended blob mutex or semaphore by spinning on yield_task, which raises a level-3 software interrupt; with interrupts masked the owning Wi-Fi task can never run, so the caller spins forever and the whole board freezes"
 API-004: "esp-hal leaves SWD, RWDT and both TIMG watchdogs disabled at init, and its Rwdt handle needs no LPWR peripheral, so this kernel arms the RTC watchdog itself at stage 0 with a reset-system action and the ROM reports that reset as 0x10"
 API-005: "A Mutex guard masks interrupts at PS.INTLEVEL 15 for its whole lifetime, so restoring a previously captured PS while the guard is live re-enables the level-2 and level-3 interrupts it was masking; on this board those are esp-wifi's, and its switcher can then abandon the frame with the lock held"
+API-006: "A smoltcp SocketHandle is an index into the socket set, not an identity: SocketSet::add reuses the first free slot, and get, get_mut and remove all panic when the slot is empty, so a handle kept past its socket's removal is either a dangling index or -- after reuse -- a different socket entirely"
 ```
 
 ---
@@ -538,6 +540,21 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "esp-wifi 0.12.0 interrupt levels as cited in API-003"
     - "Measurement on this bench 2026-12-09 (core-log entry 5)"
   verification: "Found by measurement and a halted-chip backtrace rather than by reading: a console `sdbench` read of the card panicked with 'Kernel Mutex deadlock detected' after 5 to 170 passes in every session attempted, and the panic named only the core. Adding #[track_caller] and an owner-site field to Mutex made it name SCHED, the second site at with_sched, and the first at preempt_switch; a step marker narrowed that to the foreign-stack branch. Halting a panicked board with openocd-esp32 and gdb (TOL-004) then showed the whole chain: esp_backtrace::halt, panic_fmt, Mutex::lock, with_sched, current_task_is_user, user_region_end, validate_user, user_slice_mut, sys_read, dispatch, __exception -- a userland read tripping over a lock an interrupt had left held. After the change, 1600 passes across four boots with the boot trigger, and 600 passes from the console on the shipped image, completed with no panic; the armed watchdog still reset the board on demand and reported RTC Watchdog Reset."
+
+- record_id: API-006
+  kind: EXTERNAL
+  topic_id: API
+  title: "A smoltcp SocketHandle is an index, and a stale one panics or aliases another socket"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "SocketHandle is a newtype over a usize slot index. SocketSet::add places a socket in the first slot whose inner is None, and only appends when every slot is occupied, so indices are recycled as sockets are removed. get, get_mut and remove index self.sockets[handle.0] directly and panic with 'handle does not refer to a valid socket' when that slot's inner is None, and downcast panics separately on a type mismatch. None of the three validates that the handle still denotes the socket the caller meant."
+  consequence: "A handle retained across the socket's removal is not a stale pointer that merely fails: once the slot is reused it silently denotes a different socket, so acting on it connects, closes or removes the wrong one. kernel/src/drivers/wifi.rs therefore queues a net-task connect as a Weak reference to the requesting SocketInode rather than as a SocketHandle, and upgrades it under the NET_SOCKETS guard before any get_mut; holding the upgraded Arc for the duration is what makes the lookup safe, because the slot is released only by SocketInode::drop, which cannot run while a strong reference is alive. The same rule governs any future deferred socket work: carry an identity that can be proven live, never a bare handle."
+  sources:
+    - "smoltcp 0.12.0 src/iface/socket_set.rs: SocketHandle, add's first-free-slot scan, and the panics in get, get_mut and remove"
+    - "kernel/src/drivers/wifi.rs: NetCmd::Connect carrying Weak<dyn Inode>, and the upgrade before get_mut"
+    - "kernel/src/vfs/socket.rs: SocketInode::drop, which calls remove and is the only slot release"
+    - "Measurement on this bench 2026-12-10 (core-log entry 8)"
+  verification: "Reproduced on hardware before the fix and exercised after it: `curl 93.184.215.14` and `curl 10.10.0.42 8099` each panicked at smoltcp socket_set.rs:116 with 'handle does not refer to a valid socket', because sys_connect enqueues the connect and returns WouldBlock without waiting, the client closes the fd on that negative return, and SocketInode::drop removes the slot before the net task drains the queue. After the fix both commands return to the shell on two separate boots, and ten sequential failed connects left tcp=1 unchanged with no panic, so no slot was leaked by the abandoned commands. The aliasing half of the statement is read from add's slot scan and has not been provoked on hardware, since it requires a new socket to claim the slot between the close and the drain."
 ```
 
 ---
@@ -571,7 +588,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
 
 ```yaml
-last_reviewed: 2026-12-09
+last_reviewed: 2026-12-10
 ```
 
 ---
