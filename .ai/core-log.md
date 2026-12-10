@@ -612,3 +612,32 @@ Run `sudo fsck.fat -a` on the unmounted card once, to clear the 71-cluster histo
 - User Test: PASS
 
 ---
+## 20 COMMIT Unreleased 2026-12-10T12:44:10-07:00
+
+#### Coming From:
+
+Unreleased 8dd5342
+
+#### Purpose:
+
+Record the host-mount repair trap that the previous cycle ran into, and re-verify `FS-005`, whose clean-mark depends on the same descriptor-identity helper that had just been found defective.
+
+#### Outcome:
+
+Two records corrected and one confirmed, with no code change: the tree is identical to `8dd5342` and the image rebuilt to the same `d1a11ded89627982d981717d6902bb2f236379c446d74f21d663381ba93b0651`, which is itself the evidence that removing the temporary diagnostics restored exactly the committed source. First, the operating rules in the reference gained a second measurement trap alongside the `statvfs` one: a host mount does not merely cache on-disk state, it REPAIRS it, because Linux's vfat driver rewrites the FSInfo free count and restores the clean-shutdown flag on unmount. The 71-cluster drift left by the broken FSInfo arithmetic vanished between an fsck that reported it and a mount-time read that did not, and the only event in between was mounting the card on a PC, so that correction belongs to Linux and not to this kernel; `FS-007` now says so explicitly rather than leaving the deltas to imply the code had fixed it. The 16 to 19 to 16 cluster deltas measured earlier remain genuine because they were taken on the board with the host's hands off, but the historical repair is attributed correctly. Second, `FS-005` was re-verified, because the clean-mark fires from `vfs::close` only when no other descriptor refers to the inode, and that test used `Arc::ptr_eq` until the previous cycle replaced it with `Inode::open_identity`; a guard that could not see a second descriptor would have marked the volume clean with a file still open, which is exactly the silent-truncation exposure the flag exists to prevent. The first attempt at this test was invalid and is recorded as such: it opened two read handles and closed one, but reads never call `mark_dirty`, so the volume was already clean and the test could not discriminate. The corrected test opens a write handle, which dirties the volume, then a second read handle on the same file, then closes the write handle and resets the board: the boot log reports DIRTY, and with both handles closed it reports clean, so the mark waits for the last descriptor rather than the first close. Instrumenting `inode_open_elsewhere` showed why the mechanism works, with the wanted identity appearing among the candidates on the first close and absent on the second; that instrumentation was removed and the rebuild confirmed byte-identical to the committed image. Verified in the process: a directory is still refused by REMOVE, the six throwaway `hold*.bin` files created for these tests were deleted over SFTP, and the card is back to the seven files it held after the previous cycle. Not verified: no code changed, so no new build or deployment applies beyond confirming reproducibility; the operator did not test this cycle on hardware, so `User Test` is NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 19 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, confirmed the log holds twenty entries, and confirmed the reference still holds 42 records with all 42 indexed in order and only `FS-001`, `FS-003` and `FS-004` marked SOURCED.
+
+#### Next Steps:
+
+MKDIR, the next of the four operations and the first that creates a directory: allocate a cluster, zero it so its first slot reads as an end marker, write the two synthetic entries for dot and dot-dot before publishing the parent's entry, and keep the same publish-last ordering that makes an interruption cost orphans rather than a dangling name. Its risk sits in those two entries, since a wrong dot-dot chain makes a directory unreachable from its parent and fsck will report it as a cross-link rather than as a naming error. Then RMDIR, which needs an emptiness test before it frees, and RENAME last because FAT has no rename primitive. Two things remain outstanding that this cycle deliberately did not close: a genuine power-cut test, which is the only thing that would convert the ordering arguments in `FS-004` and `FS-009` from design into evidence, and the boot-sector to backup difference at offset 65 that fsck has reported since before this work and will not auto-fix. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which the intermittent reachability seen repeatedly on 2026-12-10 may share a cause with. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: `Fat32::sync` is a no-op so an application that writes without closing gives the clean-mark nothing to act on, a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
