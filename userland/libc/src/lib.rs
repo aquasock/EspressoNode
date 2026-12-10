@@ -184,6 +184,18 @@ pub fn spawn(path: &str, argv: *const *const u8) -> isize {
 pub fn ioctl(fd: i32, cmd: u32, arg: usize) -> isize {
     unsafe { syscall(4, fd as usize, cmd as usize, arg, 0, 0, 0) }
 }
+/// `TC_RAW` for the session console: 1 stops the terminal turning every LF into
+/// CRLF, 0 restores it.
+///
+/// Needed by anything that writes bytes rather than text. A program that emits
+/// binary without this arrives at the far end with an extra 0x0d in front of
+/// every 0x0a.
+pub const TC_RAW: u32 = 0x7001;
+
+pub fn set_raw(fd: i32, on: bool) -> isize {
+    ioctl(fd, TC_RAW, if on { 1 } else { 0 })
+}
+
 
 /// Cambia el directorio de trabajo del proceso llamante. 0 en éxito, -errno si el
 /// destino no existe o no es un directorio.

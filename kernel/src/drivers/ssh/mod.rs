@@ -31,6 +31,16 @@ pub const SSH_PORT: u16 = 22;
 
 const MAX_RX_BUFFER_SIZE: usize = 8192;
 
+/// Most output allowed to wait for the socket.
+///
+/// `tx` is a Vec that grows whenever the socket refuses bytes, and this crate
+/// runs on a 128 KB SRAM heap. Left uncapped, a session that outruns the link
+/// doubles the buffer until an allocation fails and the connection dies -- which
+/// is what truncated a file transfer at a couple of hundred kilobytes. The cap
+/// is the backpressure: a full `tx` stops pumping, the session ring fills, and
+/// sys_write blocks the producer until the link catches up.
+const MAX_TX_BUFFER_SIZE: usize = 16 * 1024;
+
 const SSH_MSG_USERAUTH_PK_OK: u8 = 60;
 
 const MAX_AUTH_ATTEMPTS: u32 = 6;
@@ -841,6 +851,9 @@ impl Connection {
         }
         loop {
             if window == 0 {
+                break;
+            }
+            if self.tx.len() >= MAX_TX_BUFFER_SIZE {
                 break;
             }
 

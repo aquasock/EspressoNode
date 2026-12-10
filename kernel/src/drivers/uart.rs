@@ -170,8 +170,30 @@ pub fn write(buf: &[u8]) -> usize {
     buf.len()
 }
 
+/* USB Serial/JTAG input.
+ *
+ * Output already goes through esp_println's jtag-serial backend, but the read
+ * path below only ever drained UART0's RX FIFO. On a board whose console is the
+ * native USB-Serial-JTAG peripheral and which has no UART0 bridge (Arduino Nano
+ * ESP32 / NORA-W106), that leaves the shell with no way to receive a keystroke:
+ * the host's bytes sit in EP1, OUT_EP_DATA_AVAIL stays set, and the host's writes
+ * begin timing out once the endpoint buffer is not drained. Reading EP1 here is
+ * what makes the console bidirectional on such a board. */
+#[inline]
+fn jtag_read_byte() -> Option<u8> {
+    unsafe {
+        if reg_read(EP1_CONF_REG) & CONF_OUT_EP_DATA_AVAIL != 0 {
+            return Some((reg_read(EP1_REG) & 0xff) as u8);
+        }
+    }
+    None
+}
+
 #[inline]
 fn uart0_read_byte() -> Option<u8> {
+    if let Some(b) = jtag_read_byte() {
+        return Some(b);
+    }
     let uart = unsafe { &*esp_hal::peripherals::UART0::PTR };
     if uart.status().read().rxfifo_cnt().bits() > 0 {
         return Some(uart.fifo().read().rxfifo_rd_byte().bits());

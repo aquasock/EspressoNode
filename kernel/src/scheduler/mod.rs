@@ -92,7 +92,7 @@ impl Scheduler {
 
 static SCHED: Mutex<Option<Scheduler>> = Mutex::new(None);
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 static NEED_RESCHED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
@@ -445,11 +445,53 @@ fn core_id() -> usize {
     }
 }
 
+/// Counts switches skipped because the CPU was not on the current task's stack.
+///
+/// Not an error count: a nonzero value means the guard in `preempt_switch` is
+/// doing its job. Exposed as `sched_deferred` in /proc/stat.
+/// Nesting depth of "do not reschedule" regions.
+///
+/// esp-wifi runs parts of itself on heap stacks this scheduler does not own, and
+/// it does not tolerate being switched out in the middle: a tick that lands in
+/// `semphr_take` leaves the driver waiting for a wakeup it can no longer receive,
+/// which hangs the net task and every session with it. The driver wraps its
+/// poll and control calls in enter/exit, and the tick leaves the quantum alone
+/// while the depth is non-zero. Time is not lost -- the counter is an ordinary
+/// atomic and the ISR still clears its interrupt.
+static NO_PREEMPT: AtomicU32 = AtomicU32::new(0);
+
+pub fn no_preempt_enter() {
+    NO_PREEMPT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn no_preempt_exit() {
+    NO_PREEMPT.fetch_sub(1, Ordering::Relaxed);
+}
+
+pub fn preemption_masked() -> bool {
+    NO_PREEMPT.load(Ordering::Relaxed) > 0
+}
+
+static DEFERRED: AtomicU32 = AtomicU32::new(0);
+
+/// Counts times `current` was found stale and corrected from the stack pointer.
+static REPAIRED: AtomicU32 = AtomicU32::new(0);
+
+pub fn repaired_switches() -> u32 {
+    REPAIRED.load(Ordering::Relaxed)
+}
+
+pub fn deferred_switches() -> u32 {
+    DEFERRED.load(Ordering::Relaxed)
+}
+
 pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context) {
     clear_need_resched();
 
     let prev = interrupts::disable();
     let core = core_id();
+
+
 
     {
         let mut guard = SCHED.lock();
@@ -459,72 +501,134 @@ pub fn preempt_switch(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context
             #[cfg(not(feature = "smp"))]
             let cur = s.current;
 
+            // Recover the CPU's real identity from its stack pointer.
+            //
+            // A switch may only store the frame of the task it is leaving, so the
+            // saved stack pointer must lie inside that task's own stack. That
+            // invariant is also what makes recovery possible: if the pointer lies
+            // in a *different* task's stack, that task is the one actually running
+            // and `current` is simply stale -- so correct it and switch normally.
+            //
+            // Skipping without correcting was the earlier attempt, and it wedged
+            // the machine: once `current` was wrong, every later tick was "not on
+            // its stack" too, so no switch was ever allowed again, console
+            // included. Repairing instead converges after one tick.
+            //
+            // A pointer in no task's stack is genuine foreign execution -- esp-wifi
+            // runs parts of itself on heap stacks this scheduler does not own. Those
+            // switches are dropped: the code returns to its real caller a moment
+            // later and the next tick there is on a task stack again.
+            let a1 = save_frame.A1 as usize;
+            let stack_owner = s
+                .tasks
+                .iter()
+                .find(|(_, t)| {
+                    let base = t.stack_base as usize;
+                    base != 0 && a1 >= base && a1 <= base + t.stack_size
+                })
+                .map(|(&tid, _)| tid);
+
+            let cur = match stack_owner {
+                Some(owner) if owner != cur => {
+                    if REPAIRED.fetch_add(1, Ordering::Relaxed) < 3 {
+                        esp_println::println!(
+                            "[sched] current was {} but the CPU is on {}'s stack (SP {:08x}) - correcting",
+                            cur, owner, a1
+                        );
+                    }
+                    owner
+                }
+                _ => cur,
+            };
+
             s.reap_zombies_except(cur);
 
-            let still_running = s
-                .tasks
-                .get(&cur)
-                .map(|t| t.state == TaskState::Running)
-                .unwrap_or(false);
-
-            if still_running {
-                if let Some(t) = s.tasks.get_mut(&cur) {
-                    t.state = TaskState::Ready;
+            if stack_owner.is_none() {
+                // Foreign stack: leave the CPU alone. Not a deferral, so
+                // NEED_RESCHED stays cleared and nothing spins re-arming it.
+                if DEFERRED.fetch_add(1, Ordering::Relaxed) == 0 {
+                    let name = s
+                        .tasks
+                        .get(&cur)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| alloc::string::String::from("?"));
+                    esp_println::println!(
+                        "[sched] foreign stack: cur {} ({}) user {} SP {:08x} PC {:08x}",
+                        cur, name, s.tasks.get(&cur).map(|t| t.is_user).unwrap_or(false),
+                        a1, save_frame.PC
+                    );
                 }
-                if core == 1 {
-                    #[cfg(feature = "smp")]
-                    {
-                        if cur != s.idle1 {
+                interrupts::restore(prev);
+                return;
+            } else {
+                let still_running = s
+                    .tasks
+                    .get(&cur)
+                    .map(|t| t.state == TaskState::Running)
+                    .unwrap_or(false);
+
+                if still_running {
+                    if let Some(t) = s.tasks.get_mut(&cur) {
+                        t.state = TaskState::Ready;
+                    }
+                    if core == 1 {
+                        #[cfg(feature = "smp")]
+                        {
+                            if cur != s.idle1 {
+                                s.ready.push(cur);
+                            }
+                        }
+                    } else {
+                        if cur != s.idle {
                             s.ready.push(cur);
                         }
                     }
+                }
+
+                if let Some(t) = s.tasks.get_mut(&cur) {
+                    t.context.frame = *save_frame;
+                }
+
+                #[cfg(feature = "smp")]
+                let next = if core == 1 {
+                    policy::next_ready(s, 1).unwrap_or(s.idle1)
                 } else {
-                    if cur != s.idle {
-                        s.ready.push(cur);
+                    policy::next_ready(s, 0).unwrap_or(s.idle)
+                };
+                #[cfg(not(feature = "smp"))]
+                let next = policy::next_ready(s, 0).unwrap_or(s.idle);
+
+                if let Some(t) = s.tasks.get_mut(&next) {
+                    t.state = TaskState::Running;
+                }
+
+                #[cfg(feature = "smp")]
+                {
+                    if core == 1 {
+                        s.current1 = next;
+                    } else {
+                        s.current = next;
+                        s.slice_remaining = QUANTUM_TICKS;
                     }
                 }
-            }
-
-            if let Some(t) = s.tasks.get_mut(&cur) {
-                t.context.frame = *save_frame;
-            }
-
-            #[cfg(feature = "smp")]
-            let next = if core == 1 {
-                policy::next_ready(s, 1).unwrap_or(s.idle1)
-            } else {
-                policy::next_ready(s, 0).unwrap_or(s.idle)
-            };
-            #[cfg(not(feature = "smp"))]
-            let next = policy::next_ready(s, 0).unwrap_or(s.idle);
-
-            if let Some(t) = s.tasks.get_mut(&next) {
-                t.state = TaskState::Running;
-            }
-
-            #[cfg(feature = "smp")]
-            {
-                if core == 1 {
-                    s.current1 = next;
-                } else {
+                #[cfg(not(feature = "smp"))]
+                {
                     s.current = next;
                     s.slice_remaining = QUANTUM_TICKS;
                 }
-            }
-            #[cfg(not(feature = "smp"))]
-            {
-                s.current = next;
-                s.slice_remaining = QUANTUM_TICKS;
-            }
 
-            let next_task = s.tasks.get(&next).unwrap();
-            let base = next_task.stack_base as u32;
-            let top = (next_task.stack_base as usize + next_task.stack_size) as u32;
-            crate::mm::mpu::configure_stack_guard(core, base, top);
+                let next_task = s.tasks.get(&next).unwrap();
+                let base = next_task.stack_base as u32;
+                let top = (next_task.stack_base as usize + next_task.stack_size) as u32;
+                crate::mm::mpu::configure_stack_guard(core, base, top);
 
-            if next != cur {
-                *save_frame = next_task.context.frame;
-                crate::mm::mpu::prepare_world_switch(next_task.is_user, next_task.context.frame.A1);
+                if next != cur {
+                    *save_frame = next_task.context.frame;
+                    crate::mm::mpu::prepare_world_switch(
+                        next_task.is_user,
+                        next_task.context.frame.A1,
+                    );
+                }
             }
         }
     }

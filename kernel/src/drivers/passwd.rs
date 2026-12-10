@@ -179,6 +179,73 @@ fn update_passwd_content(existing: &str, user: &str, hashed_field: &str) -> KRes
 
 struct PasswdDevice;
 
+/// One account's POSIX identity, as `/etc/passwd` records it.
+///
+/// Only the four fields a session needs are kept. The password hash is not read
+/// here: this is the lookup for *who is this account*, and authentication is
+/// `ssh::auth`'s job.
+pub struct Account {
+    pub uid: u16,
+    pub gid: u16,
+    pub home: String,
+}
+
+/// Returns the `/etc/passwd` entry for `user`, or None if there is not one.
+///
+/// This exists because a session has no parent to inherit an identity from. The
+/// SSH session is registered by the net task, so `register_process` falls back
+/// to its root defaults and the account's own uid, gid and home have to come
+/// from the file itself.
+///
+/// A line that does not parse as seven colon-separated fields is skipped rather
+/// than trusted, and a uid or gid that is not a number means the account does
+/// not resolve. Returning None is a safe answer at the call site -- the session
+/// keeps the identity it already has -- whereas inventing a uid 0 would silently
+/// promote an account whose record is damaged.
+pub fn lookup(user: &str) -> Option<Account> {
+    let fd = crate::vfs::open("/etc/passwd", OpenFlags::RDONLY).ok()?;
+    let mut buf = [0u8; 512];
+    let mut doc = String::new();
+    loop {
+        match crate::vfs::read(fd, &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if let Ok(chunk) = core::str::from_utf8(&buf[..n]) {
+                    doc.push_str(chunk);
+                }
+                if doc.len() > 8192 {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = crate::vfs::close(fd);
+
+    for line in doc.lines() {
+        let mut field = line.split(':');
+        let (Some(name), Some(_hash), Some(uid), Some(gid)) =
+            (field.next(), field.next(), field.next(), field.next())
+        else {
+            continue;
+        };
+        if name != user {
+            continue;
+        }
+        let (Ok(uid), Ok(gid)) = (uid.parse::<u16>(), gid.parse::<u16>()) else {
+            continue;
+        };
+        let _gecos = field.next();
+        let home = field.next().unwrap_or("/");
+        let home = if home.starts_with('/') { home } else { "/" };
+        return Some(Account {
+            uid,
+            gid,
+            home: String::from(home),
+        });
+    }
+    None
+}
+
 impl crate::vfs::devfs::Device for PasswdDevice {
     fn read(&self, _off: u64, _buf: &mut [u8]) -> KResult<usize> {
         Err(KError::NotSupported)

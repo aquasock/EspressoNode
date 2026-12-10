@@ -44,6 +44,14 @@ pub struct SessionChannel {
     /// Foreground process group id for TTY job control (`0` = interactive shell owns TTY).
     fg_pgid: AtomicU32,
 
+    /// Output post-processing off, for a caller sending bytes rather than text.
+    ///
+    /// ONLCR is right for a terminal and wrong for a file: it turns every 0x0a in
+    /// a stream into CRLF, so a binary copied to the wire arrives corrupted. POSIX
+    /// solves this with termios; this is the same idea with the one bit that
+    /// exists here. A program that emits binary sets it, and sets it back.
+    raw: AtomicBool,
+
     open: AtomicBool,
 }
 
@@ -83,6 +91,26 @@ impl SessionChannel {
         // \n and a channel turns it into \r\n on the way out; a file inode does no
         // such thing, so `echo x > f` lands as LF the way it should. That also
         // stops redirection from being a special case in the shell.
+        // Raw output skips ONLCR entirely. Folding it into one branch here keeps
+        // both arms from having to know about it.
+        if self.raw.load(Ordering::Relaxed) {
+            return match self.kind {
+                ChannelKind::Uart => {
+                    uart::write(buf);
+                    Ok(buf.len())
+                }
+                ChannelKind::Ssh { .. } => {
+                    let mut ring = self.from_session.lock();
+                    let n = core::cmp::min(RING_CAP.saturating_sub(ring.len()), buf.len());
+                    ring.extend(buf[..n].iter().copied());
+                    match n {
+                        0 => Err(KError::WouldBlock),
+                        n => Ok(n),
+                    }
+                }
+            };
+        }
+
         match self.kind {
             // uart::write always takes the whole slice, so this arm can neither
             // tear a \r\n nor report WouldBlock.
@@ -287,6 +315,7 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         to_session: Mutex::new(VecDeque::new()),
         from_session: Mutex::new(VecDeque::new()),
         fg_pgid: AtomicU32::new(0),
+        raw: AtomicBool::new(false),
         open: AtomicBool::new(true),
     });
     SESSIONS.lock().insert(id, chan.clone());
@@ -387,6 +416,9 @@ pub struct SessionConsole {
 }
 
 impl SessionConsole {
+    /// `TC_RAW`: 1 turns output post-processing off, 0 turns it back on.
+    pub const TC_RAW: u32 = 0x7001;
+
     pub fn new(chan: Arc<SessionChannel>) -> Arc<dyn Inode> {
         Arc::new(SessionConsole { chan })
     }
@@ -414,5 +446,17 @@ impl Inode for SessionConsole {
 
     fn write_at(&self, _off: u64, buf: &[u8]) -> KResult<usize> {
         self.chan.write(buf)
+    }
+
+    /// Only `TC_RAW` is supported. Anything else stays NotSupported so a probe
+    /// for termios cannot mistake this for a full terminal interface.
+    fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
+        match cmd {
+            Self::TC_RAW => {
+                self.chan.raw.store(arg != 0, Ordering::Relaxed);
+                Ok(0)
+            }
+            _ => Err(KError::NotSupported),
+        }
     }
 }

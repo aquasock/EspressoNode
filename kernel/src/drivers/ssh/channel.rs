@@ -59,6 +59,29 @@ impl SessionShell {
             scheduler::process::register_process("ssh-shell", tid, false, None);
         scheduler::process::set_process_session(pid, chan.id);
 
+        // Give the session its account's identity.
+        //
+        // A session has no parent to inherit one from: this spawn runs on the
+        // net task, and register_process therefore hands the shell the root
+        // defaults it applies to every parentless process. The authenticated
+        // user name was already resolved by the time we get here, so the real
+        // uid, gid and home are one file read away and belong on the process
+        // before it is unblocked -- not applied by the shell afterwards, which
+        // would leave a window where the account's commands run as root.
+        //
+        // An account that does not resolve leaves the defaults alone, which is
+        // the pre-existing behaviour rather than a new failure mode: the
+        // authentication step above is what refuses unknown users.
+        if let Some(account) = crate::drivers::passwd::lookup(user) {
+            scheduler::process::set_process_creds(pid, account.uid, account.gid);
+            // Only a home that exists and is reachable is worth starting a
+            // session in; a stale entry in /etc/passwd must not leave the shell
+            // somewhere that cannot be resolved.
+            if account.home.starts_with('/') && vfs::stat(&account.home).is_ok() {
+                scheduler::process::set_process_cwd(pid, &account.home);
+            }
+        }
+
         if let Err(e) = vfs::seed_fd_table(pid, SessionConsole::new(chan.clone())) {
             // The task is still blocked and owns nothing, so undoing this is just
             // dropping what we made. It never runs, so it never becomes a zombie
@@ -224,8 +247,16 @@ impl Channel {
 
 fn ssh_shell_entry(arg: usize) {
     let user = session::get(arg as u32).and_then(|c| c.user.clone());
-    let exit_code = crate::shell::run_userland("sh", user.as_deref());
+    // The home travels with the session because the shell composes its own
+    // environment: `sh` has no /etc/passwd parser and reads HOME from its own
+    // table, so a session that does not pass it reports the built-in default
+    // whatever account it is running under.
+    let home = user
+        .as_deref()
+        .and_then(crate::drivers::passwd::lookup)
+        .map(|a| a.home);
+    let exit_code = crate::shell::run_userland_at("sh", user.as_deref(), home.as_deref());
     if exit_code < 0 {
-        crate::shell::run_session(user.as_deref());
+        crate::shell::run_session_at(user.as_deref(), home.as_deref());
     }
 }

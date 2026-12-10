@@ -240,6 +240,7 @@ fn sys_write(args: &[usize]) -> isize {
         Ok(s) => s,
         Err(e) => return e.as_errno(),
     };
+
     ret_usize(crate::vfs::write(fd, buf))
 }
 

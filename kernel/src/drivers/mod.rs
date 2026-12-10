@@ -9,6 +9,7 @@ pub mod i2c;
 pub mod passwd;
 pub mod power;
 pub mod pwm;
+pub mod sd;
 pub mod spi;
 pub mod ssh;
 pub mod uart;

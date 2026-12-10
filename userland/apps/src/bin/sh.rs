@@ -18,6 +18,13 @@ const VAL_MAX: usize = 48;
 
 static mut USER_BUF: [u8; 32] = [0; 32];
 static mut USER_LEN: usize = 0;
+
+// The account's home directory, handed over by whoever started the session.
+// `sh` cannot derive it: it has no /etc/passwd parser and the uid it runs under
+// says nothing about which directory belongs to it. Empty means "not told", and
+// then HOME keeps the built-in default.
+static mut HOME_BUF: [u8; 96] = [0; 96];
+static mut HOME_LEN: usize = 0;
 static mut LAST_STATUS: i32 = 0;
 
 static mut SCRIPT_BUF: [u8; SCRIPT_MAX] = [0; SCRIPT_MAX];
@@ -329,6 +336,16 @@ fn init_env() {
             }
         }
     }
+    // Applied last, deliberately. /etc/profile is a system-wide file and may set
+    // HOME for the root account; a session that was given an account's own home
+    // must not have it overwritten by that.
+    unsafe {
+        if HOME_LEN > 0 {
+            let h = &(&*core::ptr::addr_of!(HOME_BUF))[..HOME_LEN];
+            env_set(b"HOME", h);
+        }
+    }
+
     sync_env_file();
 }
 
@@ -412,6 +429,13 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             unsafe {
                 let ubuf = &mut *core::ptr::addr_of_mut!(USER_BUF);
                 USER_LEN = bcopy(ubuf, 0, u.as_bytes());
+            }
+        } else if a == "--home" && i + 1 < argc {
+            i += 1;
+            let h = unsafe { arg(argv, i) };
+            unsafe {
+                let hbuf = &mut *core::ptr::addr_of_mut!(HOME_BUF);
+                HOME_LEN = bcopy(hbuf, 0, h.as_bytes());
             }
         } else if a == "-c" && i + 1 < argc {
             i += 1;

@@ -11,7 +11,7 @@ const APPS: &[&str] = &[
     "uptime", "free", "ps", "smp", "pms", "i2c", "spi",
     "sha256", "power", "ble", "reboot", "tcping", "kill", "passwd",
     "cp", "head", "wc", "grep", "tail", "df",
-    "dmesg", "date", "sync",
+    "dmesg", "date", "sync", "sdread", "sdbench",
     "nslookup", "curl", "mv", "stat", "tee", "env",
     "clear", "pwd", "poweroff", "mount", "umount", "less", "find", "du",
     "service", "pkg", "which", "true", "false",
@@ -42,6 +42,7 @@ const APPS: &[&str] = &[
     "pstree", "pidof", "killall", "pmap", "pwdx",
     "findmnt", "mountpoint", "lsblk", "lslocks", "uuidgen", "ss",
     "gzip", "awk",
+    "sdprobe", "sdread",
 ];
 
 // Every binary links at the same address and the loader relocates it into whatever
@@ -55,7 +56,7 @@ const APPS: &[&str] = &[
 // overflow into the neighbouring slot at run time and not at build time.
 const LINK_TEXT: u32 = 0x4280_0000; // == psram_exec::slot_text_exec(0)
 const LINK_DATA: u32 = 0x3c17_0000; // == psram_exec::slot_data(0)
-const SLOT_SIZE: u32 = 16 * 1024; // == psram_exec::SLOT_SIZE
+const SLOT_SIZE: u32 = 32 * 1024; // == psram_exec::SLOT_SIZE
 
 // ---------------------------------------------------------------------------
 // Fixup extraction

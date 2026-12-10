@@ -197,7 +197,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             let want = (in_bs - cur_in).min(buf.len());
             let n = read(if_fd, &mut buf[..want]);
             if n < 0 {
-                eprintln!("dd: read error");
+                eprintln!("dd: read error ({})", n);
                 break 'copy_loop;
             }
             if n == 0 {
@@ -210,7 +210,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             while cur_out < cnt {
                 let wn = write(of_fd, &buf[cur_out..cnt]);
                 if wn <= 0 {
-                    eprintln!("dd: write error");
+                    eprintln!("dd: write error ({})", wn);
                     break 'copy_loop;
                 }
                 cur_out += wn as usize;

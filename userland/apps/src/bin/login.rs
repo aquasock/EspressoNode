@@ -181,10 +181,21 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     uarg[..ul].copy_from_slice(&user.as_bytes()[..ul]);
     uarg[ul] = 0;
 
+    // The home has to be handed to the shell explicitly. `login` already chdirs
+    // into it, but `sh` builds its own environment from its own table and would
+    // otherwise report the compiled-in default, which is how a logged-in vash
+    // ended up with HOME set for root while sitting in its own directory.
+    let mut harg = [0u8; 96];
+    let hl = home_len.min(95);
+    harg[..hl].copy_from_slice(&home[..hl]);
+    harg[hl] = 0;
+
     let child_argv = [
         b"sh\0".as_ptr(),
         b"--user\0".as_ptr(),
         uarg.as_ptr(),
+        b"--home\0".as_ptr(),
+        harg.as_ptr(),
         core::ptr::null(),
     ];
     let pid = spawn(sh_str, child_argv.as_ptr());

@@ -154,6 +154,7 @@ pub fn init() -> KResult<Arc<DevFs>> {
 
     register(&devfs, "i2c0", crate::drivers::i2c::devfs_device())?;
     register(&devfs, "spi0", crate::drivers::spi::devfs_device())?;
+    register(&devfs, "sd0", crate::drivers::sd::devfs_device())?;
     register(&devfs, "wlan0", crate::drivers::wifi::wlan_devfs_device())?;
     register(&devfs, "sha0", crate::drivers::crypto::devfs_device())?;
     register(&devfs, "passwd", crate::drivers::passwd::devfs_device())?;

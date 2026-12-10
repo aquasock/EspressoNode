@@ -250,16 +250,80 @@ fn main() -> ! {
         core::sync::atomic::Ordering::Relaxed,
     );
 
-    if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO8, peripherals.GPIO9) {
+    if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO11, peripherals.GPIO12) {
         println!("[kernel] warning: i2c::init failed: {:?}", e);
     }
     if let Err(e) = drivers::spi::init(
         peripherals.SPI2,
-        peripherals.GPIO12,
-        peripherals.GPIO11,
-        peripherals.GPIO13,
+        peripherals.GPIO48,
+        peripherals.GPIO38,
+        peripherals.GPIO47,
     ) {
         println!("[kernel] warning: spi::init failed: {:?}", e);
+    }
+
+    // The panel shares SCLK and MOSI with the card (BRD-007, BRD-009), so its
+    // own select is the only thing that keeps it out of the card's traffic.
+    //
+    // Nothing drove that select, so it floated: with no card driver yet this
+    // was harmless, and once the card started clocking sectors the controller
+    // latched them, which is the pixel snow on the display. Deselecting here
+    // and holding the panel in reset gives both pins a defined level, and the
+    // panel is left silent until it grows a driver of its own.
+    //
+    // Order matters: the select is set before reset is raised, so the panel
+    // cannot see the state of the bus while it is coming out of reset.
+    const PANEL_CS_GPIO: u8 = 18;
+    const PANEL_RST_GPIO: u8 = 10;
+    if let Err(e) = drivers::gpio::configure(PANEL_CS_GPIO, drivers::gpio::PinMode::Output)
+        .and_then(|_| drivers::gpio::write(PANEL_CS_GPIO, true))
+        .and_then(|_| drivers::gpio::configure(PANEL_RST_GPIO, drivers::gpio::PinMode::Output))
+        .and_then(|_| drivers::gpio::write(PANEL_RST_GPIO, false))
+    {
+        println!("[kernel] warning: panel select/reset not configured: {:?}", e);
+    }
+
+    // The card is brought up here rather than on first use so a boot log says
+    // whether storage exists. A missing card is not a warning: the socket is
+    // empty by design most of the time, and a node with no card is a normal node.
+    match drivers::sd::init() {
+        Ok(g) => {
+            let mode = if g.high_capacity {
+                "SDHC/SDXC"
+            } else {
+                "SDSC"
+            };
+            if g.sectors != 0 {
+                println!(
+                    "[sd] card ready: {}, {} sectors of 512 B ({} MiB)",
+                    mode,
+                    g.sectors,
+                    (g.sectors as u64 * 512) / (1024 * 1024)
+                );
+            } else {
+                println!("[sd] card ready: {}, capacity not reported", mode);
+            }
+        }
+        Err(e) => println!("[sd] no card ({:?})", e),
+    }
+
+    // The volume goes up only if the card did. Trying it without a card would
+    // read garbage from an absent bus and report a corrupt filesystem, which
+    // would send the next person looking at the wrong layer.
+    if drivers::sd::is_ready() {
+        match crate::fs::Fat32::mount() {
+            Ok(fs) => {
+                let st = crate::vfs::inode::FileSystem::stat(&*fs);
+                match crate::vfs::mount::mount("/mnt/sd", fs) {
+                    Ok(()) => println!(
+                        "[fat32] mounted on /mnt/sd, {} MiB",
+                        st.total_bytes / (1024 * 1024)
+                    ),
+                    Err(e) => println!("[fat32] mount failed: {:?}", e),
+                }
+            }
+            Err(e) => println!("[fat32] no volume ({:?})", e),
+        }
     }
 
     scheduler::init();

@@ -17,17 +17,37 @@ pub(crate) const MAX_LINE_LEN: usize = MAX_LINE;
 /// Runs a userland program (e.g. "sh") with an optional user context (--user <username>).
 /// Returns the program exit code (negative on error).
 pub fn run_userland(program: &str, user: Option<&str>) -> i32 {
-    match user {
-        Some(u) => commands::run_program(program, &["--user", u]),
-        None => commands::run_program(program, &[]),
+    run_userland_at(program, user, None)
+}
+
+/// As `run_userland`, but also tells the program which home directory the
+/// account owns.
+///
+/// `--home` exists because the shell composes its own environment: `sh` reads
+/// HOME from its own table and has no /etc/passwd parser, so a session that does
+/// not pass it reports the compiled-in default whatever account it is running
+/// under. That is why a uid-1000 login used to sit in its own directory and still
+/// print HOME=/root.
+pub fn run_userland_at(program: &str, user: Option<&str>, home: Option<&str>) -> i32 {
+    match (user, home) {
+        (Some(u), Some(h)) => commands::run_program(program, &["--user", u, "--home", h]),
+        (Some(u), None) => commands::run_program(program, &["--user", u]),
+        (None, Some(h)) => commands::run_program(program, &["--home", h]),
+        (None, None) => commands::run_program(program, &[]),
     }
 }
 
 /// Runs one interactive session on the caller's own fds, and returns when stdin
 pub fn run_session(user: Option<&str>) {
-    // A session starts at the root, and it is this function's job to say so because
-    // this function is what a session IS -- the doc above promises the serial console
-    // and SSH are the same thing here, and until now they were not.
+    run_session_at(user, None)
+}
+
+/// As `run_session`, but starting in the account's home directory.
+pub fn run_session_at(user: Option<&str>, home: Option<&str>) {
+    // A session starts at the account's home when one was given, and at the root
+    // otherwise; it is this function's job to say so because this function is
+    // what a session IS -- the doc above promises the serial console and SSH are
+    // the same thing here, and until now they were not.
     //
     // SSH got "/" by accident: ssh/channel.rs registers a new pid per channel, and
     // register_process falls back to "/" because the net task that calls it has no
@@ -45,7 +65,8 @@ pub fn run_session(user: Option<&str>) {
     // one -- it is what the session IS. Reported rather than dropped anyway: a session
     // that silently started in someone else's directory is the bug this line exists to
     // fix, and a silent failure here would reintroduce it wearing a fix's clothes.
-    if let Err(e) = commands::cwd_set("/") {
+    let start_dir = home.filter(|h| vfs::stat(h).is_ok()).unwrap_or("/");
+    if let Err(e) = commands::cwd_set(start_dir) {
         out(alloc::format!("shell: cannot reset the working directory: {:?}\n", e).as_bytes());
     }
 

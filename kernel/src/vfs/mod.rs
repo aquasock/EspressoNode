@@ -338,7 +338,10 @@ pub fn read(fd: Fd, buf: &mut [u8]) -> KResult<usize> {
     let (inode, offset, readable) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let table = table_of(&mut tables, pid)?;
-        let file = table.get_mut(fd)?;
+        let file = table.get_mut(fd).map_err(|e| {
+            esp_println::println!("[vfs] read: bad fd {} pid {} ({:?})", fd, pid, e);
+            e
+        })?;
         (file.inode.clone(), file.offset, file.readable)
     };
 

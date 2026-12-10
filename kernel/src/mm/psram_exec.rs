@@ -85,12 +85,19 @@ pub fn ibus_addr(offset: u32) -> u32 {
 // and the high 512 KB is the data image, addressed directly. A slot is one index
 // into both halves at once.
 //
-// 16 KB per slot: the largest binary today is sh at 6061 B of text (2.7x
-// headroom), and the biggest p_align any of the ten segments declares is 4096,
-// which 16384 is a multiple of. The bias a slot implies is i * 16384, so it is
-// always a multiple of 4 -- which L32R needs, because it addresses its literal
-// pool as (label - ((PC + 3) & !3)) >> 2 and a bias that is not word-aligned
-// would shift that rounding and break every literal load.
+// 32 KB per slot: the slot is split into a 32 KB text image and a 32 KB data
+// image, and the two halves must each be exactly half of USER_REGION_SIZE, so the
+// slot size has to divide 512 KB evenly on a 4096 boundary. That allows only three
+// layouts -- 32 x 16 KB, 16 x 32 KB, 8 x 64 KB -- and 16 x 32 KB is the one chosen:
+// the median binary needs 4.5 KB of text and the largest, sh, needed 16319 B of
+// the old 16 KB, which left it 65 bytes short of room to grow. Sixteen concurrent
+// userland processes is the operator's stated ceiling for this node.
+//
+// The largest p_align any binary declares is 4096, which 32768 is a multiple of.
+// The bias a slot implies is i * 32768, so it is always a multiple of 4 -- which
+// L32R needs, because it addresses its literal pool as
+// (label - ((PC + 3) & !3)) >> 2 and a bias that is not word-aligned would shift
+// that rounding and break every literal load.
 //
 // A binary can run in ANY slot, which is the whole point: two instances of the
 // same program can coexist. That works because the loader relocates with the
@@ -98,9 +105,9 @@ pub fn ibus_addr(offset: u32) -> u32 {
 // LLVM Xtensa backend refuses to emit it.
 // ---------------------------------------------------------------------------
 
-pub const SLOT_SIZE: u32 = 16 * 1024;
+pub const SLOT_SIZE: u32 = 32 * 1024;
 
-pub const SLOT_COUNT: u32 = 32;
+pub const SLOT_COUNT: u32 = 16;
 
 /// Half the reserved region; the other half is the data image.
 const TEXT_REGION_SIZE: u32 = SLOT_SIZE * SLOT_COUNT;

@@ -1217,7 +1217,9 @@ wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
                      btime 1700000000\n\
                      processes {}\n\
                      procs_running {}\n\
-                     procs_blocked 0\n",
+                     procs_blocked 0\n\
+                     sched_deferred {}\n\
+                     sched_repaired {}\n",
                     user_ticks,
                     user_ticks / 2,
                     idle_ticks,
@@ -1226,7 +1228,9 @@ wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
                     idle_ticks,
                     user_ticks * 2,
                     total_procs,
-                    running
+                    running,
+                    crate::scheduler::deferred_switches(),
+                    crate::scheduler::repaired_switches()
                 )
             }
             ProcFsFile::SysKernelHostname => {
@@ -1296,7 +1300,7 @@ Node 0, zone   PSRAM\n\
   present      {}\n\
   managed      {}\n\
   psram_exec_slots_free {}\n\
-  psram_exec_slots_total 32\n",
+  psram_exec_slots_total {}\n",
                     sram_total / 4096,
                     sram_free / 4096,
                     sram_free / 4096,
@@ -1310,6 +1314,7 @@ Node 0, zone   PSRAM\n\
                     stats.total / 4096,
                     stats.total / 4096,
                     slots_free,
+                    crate::mm::psram_exec::SLOT_COUNT,
                 )
             }
             ProcFsFile::DiskStats => {

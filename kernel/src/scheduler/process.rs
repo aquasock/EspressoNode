@@ -503,6 +503,37 @@ pub fn set_process_session(pid: Pid, sid: u32) {
     }
 }
 
+/// Applies an account's credentials to a process that has none of its own.
+///
+/// The only caller is the SSH session spawn. A session is registered by the net
+/// task, which has no account to inherit from, so `register_process` hands the
+/// shell the root defaults it applies to any parentless process. This is where
+/// the authenticated account's uid and gid are put in their place.
+///
+/// It deliberately does not go through `set_caller_creds`: that is the syscall
+/// path and asks whether the *caller* may make the change, which is a question
+/// with no meaning here. The kernel is the one making it, on a process that has
+/// not run yet.
+pub fn set_process_creds(pid: Pid, uid: u16, gid: u16) {
+    if let Some(proc) = PROCESS_TABLE.lock().table.get_mut(&pid) {
+        proc.uid = uid;
+        proc.gid = gid;
+    }
+}
+
+/// Sets the working directory of a process that has not started yet.
+///
+/// Same caller and same reason as `set_process_creds`: `cwd_set` acts on the
+/// *current* process, and the current process here is the net task, not the
+/// shell being prepared. The path is used as given -- the caller resolves it
+/// and checks that it exists first.
+pub fn set_process_cwd(pid: Pid, cwd: &str) {
+    if let Some(proc) = PROCESS_TABLE.lock().table.get_mut(&pid) {
+        proc.cwd.clear();
+        proc.cwd.push_str(cwd);
+    }
+}
+
 pub fn caller_session_id() -> u32 {
     match get_current_pid() {
         Some(pid) => PROCESS_TABLE
