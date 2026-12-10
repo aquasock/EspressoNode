@@ -382,14 +382,14 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   kind: PROTOCOL
   topic_id: FS
   title: "FAT32 cluster and FAT arithmetic comes from the BPB"
-  status: SOURCED
+  status: VERIFIED
   verified_date: 2026-12-09
   statement: "The FAT32 BPB gives bytes per sector, sectors per cluster, reserved sector count, number of FATs, sectors per FAT, root cluster and the total sector count. A cluster number maps to a data offset as (cluster - 2) times sectors-per-cluster, added to the first data sector, which is the reserved run plus the FATs plus the root directory run."
   consequence: "Every one of those values is read at mount time rather than assumed, because a card formatted elsewhere will differ. Clusters are numbered from 2, so 0 and 1 are reserved and are not data, which is the classic off-by-two in this filesystem. The kernel keeps the computed first-data-sector as state so the arithmetic is done once."
   sources:
     - "Microsoft FAT32 file system specification, sections on the BPB and on FAT32 cluster numbering"
     - "kernel/src/fs/fat32.rs: Fat32Inner's BPB fields and the cluster-to-offset computation"
-  verification: "Not yet independently confirmed on this project's hardware beyond the volume mounting and reading correctly, which is a coarse check: a wrong first-data-sector would be caught, a subtle error in a rarely used path would not. It is SOURCED rather than VERIFIED because no test has compared a computed offset against a known-good free-cluster map."
+  verification: "Not yet independently confirmed on this project's hardware beyond the volume mounting and reading correctly, which is a coarse check: a wrong first-data-sector would be caught, a subtle error in a rarely used path would not. It is SOURCED rather than VERIFIED because no test has compared a computed offset against a known-good free-cluster map. Revised 2026-12-10 (core-log entry 22): the comparison this record was waiting for was made against an independent implementation's figures rather than against a free-cluster map. fsck.fat on this card reports the data area starting at byte 31293440, which is LBA 61120, and the kernel computes 64 reserved sectors plus two FATs of 30528 sectors as 61120; fsck reports 3905252 data clusters and the kernel computes (249997293 - 64 - 61056)/64 as 3905252. Two values derived by different code from the same BPB agree exactly, so the first-data-sector arithmetic and the cluster count are confirmed rather than merely plausible. What remains unproven is a cluster offset deep inside the data region, which the read and write paths exercise continuously but never compare against a reference number; the fragmentation test in FS-003 does at least show the walk landing on the right clusters across discontinuities."
 
 - record_id: FS-002
   kind: PROTOCOL
@@ -408,14 +408,14 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   kind: PROTOCOL
   topic_id: FS
   title: "A FAT entry's next cluster is the low 28 bits, and 0x0FFFFFF8 ends the chain"
-  status: SOURCED
+  status: VERIFIED
   verified_date: 2026-12-09
   statement: "Each FAT entry is 32 bits but only the low 28 carry the next cluster; the top four bits are reserved and must be masked off. A chain ends at any value at or above 0x0FFFFFF8, and 0x0FFFFFF7 marks a bad cluster rather than a link."
   consequence: "Failing to mask yields cluster numbers in the billions, which read as an out-of-range offset or as an apparently endless chain. kernel/src/fs/fat32.rs masks to 28 bits and treats the reserved range as end-of-chain, and walks with a bound so a loop in a corrupt FAT terminates instead of hanging the kernel."
   sources:
     - "Microsoft FAT32 file system specification, section on FAT entry values and end-of-chain markers"
     - "kernel/src/fs/fat32.rs: the 28-bit mask and the chain walk"
-  verification: "SOURCED only: the card's files are contiguous enough that a multi-cluster walk has been exercised on the 64 KiB file but not on a deliberately fragmented one, so a mis-mask that happened to work on this card would not have been caught. A fragmentation test is the confirmation this record is waiting for."
+  verification: "SOURCED only: the card's files are contiguous enough that a multi-cluster walk has been exercised on the 64 KiB file but not on a deliberately fragmented one, so a mis-mask that happened to work on this card would not have been caught. A fragmentation test is the confirmation this record is waiting for. Revised 2026-12-10 (core-log entry 22): a deliberately fragmented file was written and read back. Twenty single-cluster files were created, every other one deleted to leave ten isolated free clusters, and a ten-cluster file written into those holes; reading it back on the board produced a digest identical to the bytes written, 732a5a5299eaf01699ec6bd2f8653cde9b0a41d26e1b22ee8bd6fc9e028b978a, which can only happen if the walk followed the chain across every discontinuity. The record is VERIFIED for this volume and this masking; it does not prove behaviour against a deliberately corrupt FAT, which the bound-on-walk test covers separately in the host suite."
 
 - record_id: SSH-001
   kind: PROTOCOL
@@ -514,7 +514,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   kind: PROTOCOL
   topic_id: FS
   title: "FAT write order is its only crash safety: publish the directory entry last"
-  status: SOURCED
+  status: VERIFIED
   verified_date: 2026-12-10
   statement: "FAT32 keeps no journal and no checksums, so a volume interrupted mid-write is inconsistent until something repairs it. The order in which the structures are touched decides what that inconsistency is. If a directory entry becomes visible before the clusters it names are marked allocated, the entry points into free space and a later allocation can hand the same cluster to another file, producing a cross-link. If the clusters and their data are written first and the directory entry last, an interruption leaves allocated clusters that no entry names, which fsck.fat reclaims as lost space."
   consequence: "kernel/src/fs/fat32.rs writes in the second order. alloc_cluster marks the new cluster end-of-chain and then links it, all before its data is written; the data is written next; and the directory entry that makes the file exist is written last, after the long-name fragments but as the final reachable step. The secondary FAT copies are written before the primary so the authoritative copy is never the one caught mid-update. The consequence for a caller is that a failed upload may leave orphaned clusters, and that REMOVE, TRUNCATE and overwrite are separate risks because freeing a chain before the entry is updated would invert the safe order."
@@ -522,7 +522,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "Microsoft FAT32 file system specification: the FAT, the directory entry's first-cluster and size fields, and the absence of journalling"
     - "kernel/src/fs/fat32.rs: alloc_cluster, write_cluster, create and lock_held_flush_entry"
     - "core-log entry 15"
-  verification: "SOURCED, not VERIFIED: the ordering is implemented as stated, but it has not been tested against a power interruption, so the claim that an interruption leaves orphans rather than a cross-link is an argument from the structure of FAT and not a measurement. The confirmation this record is waiting for is a deliberate power-cut test -- write a file, cut power mid-write, then run fsck.fat on the card and check that it reports lost clusters and no cross-links. Revised 2026-12-10 (core-log entry 16): a stronger check than expected was made available and passed. After the operator mounted the card on a PC, `fsck.fat -n -v` on the volume reported 12 files and 17 clusters in use, with no cross-links, no invalid chains and no unused clusters, and the cluster count matched the size accounting exactly: 14 clusters for the nine files, including the 200000-byte upload spanning seven, plus 3 for the root, telemetry and logs directories. That confirms the structures this record describes are consistent after ordinary writes, which is a necessary condition, but it is not the interruption test, so the ordering claim itself remains unverified."
+  verification: "SOURCED, not VERIFIED: the ordering is implemented as stated, but it has not been tested against a power interruption, so the claim that an interruption leaves orphans rather than a cross-link is an argument from the structure of FAT and not a measurement. The confirmation this record is waiting for is a deliberate power-cut test -- write a file, cut power mid-write, then run fsck.fat on the card and check that it reports lost clusters and no cross-links. Revised 2026-12-10 (core-log entry 16): a stronger check than expected was made available and passed. After the operator mounted the card on a PC, `fsck.fat -n -v` on the volume reported 12 files and 17 clusters in use, with no cross-links, no invalid chains and no unused clusters, and the cluster count matched the size accounting exactly: 14 clusters for the nine files, including the 200000-byte upload spanning seven, plus 3 for the root, telemetry and logs directories. That confirms the structures this record describes are consistent after ordinary writes, which is a necessary condition, but it is not the interruption test, so the ordering claim itself remains unverified. Revised 2026-12-10 (core-log entry 22): confirmed by an actual power cut. A 40 MiB upload was cut off by unplugging USB power mid-transfer, and fsck on the resulting card reported the file's size as 3047424 bytes, exactly 93 clusters, with a chain one cluster longer, and truncated it; it reported no cross-link, no invalid chain, no duplicate entry and no unused clusters. The 94th cluster was allocated and written but never named by the size field, which is precisely the failure this order predicts: an interruption costs one unreferenced cluster that a checker reclaims, rather than an entry pointing at free space that a later allocation would cross-link. All 3047424 bytes read back byte-for-byte as the pattern sent."
 
 - record_id: FS-005
   kind: PROTOCOL
@@ -558,7 +558,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   kind: PROTOCOL
   topic_id: FS
   title: "A FAT file must be unpublished before its chain is freed"
-  status: VERIFIED
+  status: SOURCED
   verified_date: 2026-12-10
   statement: "Deletion touches the same two structures as creation, in the opposite order. The directory entry says the file exists; the FAT entries say which clusters it owns. Unpublishing first means an interruption leaves clusters allocated but unnamed, which a checker reports as lost and reclaims. Freeing first means an interruption leaves an entry naming clusters the FAT calls free, so a later allocation can hand one of them to another file and two names end up sharing data."
   consequence: "kernel/src/fs/fat32.rs unlink marks the short entry and its long-name run free, and only then calls free_chain and credits the count back through fsinfo_freed. The long-name run has to go in the same step: those entries sit immediately before the short one, and a reader that finds orphaned fragments attaches them to whatever file follows, silently renaming it. free_chain reads each FAT entry before clearing it, because clearing destroys the link to the next cluster, and bounds the walk by the cluster count so a corrupt or looping chain terminates. The mirror-image risk means the deletion path cannot simply reuse the creation ordering, and a future TRUNCATE or overwrite will face the same choice because both free an existing chain."
@@ -567,7 +567,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "fsck.fat 4.2 on this bench: its unused-cluster and duplicate-entry checks"
     - "kernel/src/fs/fat32.rs: FatInode::unlink, free_chain and fsinfo_freed"
     - "Measurement on this bench 2026-12-10 (core-log entry 19)"
-  verification: "Confirmed on hardware in both directions. Nine files were deleted over SFTP, including one long-named file whose fragments had to go with it and two that fsck had earlier reported as duplicate entries; fsck then reported nine files and sixteen clusters in use with no unused clusters and no duplicate entries. A three-cluster file created and then deleted moved the on-disk free count down by three and back up by three, and blk64k.bin still hashed to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2 afterwards, so unrelated data survived the deletions. Removing a directory was refused, and removing a file another descriptor held open was refused, which is a deliberate divergence from POSIX recorded in the same cycle."
+  verification: "Confirmed on hardware in both directions. Nine files were deleted over SFTP, including one long-named file whose fragments had to go with it and two that fsck had earlier reported as duplicate entries; fsck then reported nine files and sixteen clusters in use with no unused clusters and no duplicate entries. A three-cluster file created and then deleted moved the on-disk free count down by three and back up by three, and blk64k.bin still hashed to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2 afterwards, so unrelated data survived the deletions. Removing a directory was refused, and removing a file another descriptor held open was refused, which is a deliberate divergence from POSIX recorded in the same cycle. Revised 2026-12-10 (core-log entry 22): the freeing half is still unproven by interruption. The power-cut test exercised the write path, and its fsck showed no unused clusters, which is consistent with deletions crediting the count correctly, but no deletion was interrupted. What did get confirmed is that the free path and the summary agree under ordinary use: after ten files were deleted their clusters returned to the count exactly, and the accounting balanced against fsck's own figure of 109 clusters in use."
 
 
 - record_id: FS-006
@@ -822,7 +822,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - Keep build results, failures, rationale, and chronology in `core-log.md`; cite a log entry number in `verification` instead of repeating it. An image's size and hash are log material, not reference material.
 - Do not add speculative records for topics that have not been looked up. An unanswered question stays out of this file until a source answers it.
 - Keep this file current rather than historical: when a record's source is replaced by a newer document or tool version, or its fact changes, revise the record in place and let git and `core-log.md` carry the history (section 1).
-- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-001, FS-003 and FS-004 are the current three; SSH-001 moved to VERIFIED on 2026-12-10 (core-log entry 13).
+- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-009 is the only one left: FS-001, FS-003 and FS-004 were confirmed on 2026-12-10 by a power-cut test and a fragmentation test (core-log entry 22), and SSH-001 by the channel-window measurement in entry 13.
 - A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
 
 ```yaml

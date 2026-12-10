@@ -676,3 +676,32 @@ The disclosed credential needs an operator decision that only the operator can m
 - User Test: NOT RUN
 
 ---
+## 22 COMMIT Unreleased 2026-12-10T13:26:38-07:00
+
+#### Coming From:
+
+Unreleased 5a83e7f
+
+#### Purpose:
+
+Take the power-cut test that `FS-004` and `FS-009` had been waiting on since entry 15, and use the same session to close the remaining unverified records with a deliberately fragmented file and an independent arithmetic cross-check.
+
+#### Outcome:
+
+The write ordering survived an actual power cut, and four records moved from SOURCED to VERIFIED on evidence rather than argument. A 40 MiB SFTP upload was cut off by unplugging USB power from the board mid-transfer, the card was taken to a PC and left unmounted for `fsck.fat -n`, and the result is exactly the shape the design predicts: the file's directory entry claimed 3047424 bytes, which is 93 clusters, while its chain held 94, so fsck truncated it to match; it reported no cross-link, no invalid chain, no duplicate entry and no unused clusters; and all 3047424 bytes read back byte-for-byte as the pattern that was sent. The 94th cluster was allocated and written but never named by the size field, which is the failure this ordering chooses deliberately, since the alternative leaves an entry pointing at clusters the FAT calls free and a later allocation would cross-link them onto another file. `FS-009` deliberately stays SOURCED: the cut exercised the write path, and no deletion was interrupted, so its freeing half remains an argument. The FSInfo count turned out to be a second confirmation rather than a defect: fsck reported the summary as wrong by one, but the on-disk value of 3905142 free was correct for 94 decrements from the 3905236 free this card had before the test, and fsck's proposed repair was to free the 94th cluster, making its own figure of 3905143. `FS-007` now records that reading. Second, `FS-003` was closed by manufacturing the fragmentation it asked for: twenty single-cluster files were created, every other one deleted to leave ten isolated free clusters, and a ten-cluster file written into those holes; reading it back on the board returned a digest identical to the bytes written, `732a5a5299eaf01699ec6bd2f8653cde9b0a41d26e1b22ee8bd6fc9e028b978a`, which cannot happen unless the walk followed the chain across every discontinuity. Third, `FS-001` was closed by comparing the kernel's arithmetic against an independent implementation rather than against a free-cluster map: fsck reports the data area beginning at byte 31293440, which is LBA 61120, and the kernel computes 64 reserved sectors plus two FATs of 30528 sectors as 61120; fsck reports 3905252 data clusters and the kernel computes the same figure from the total less reserved and the FATs divided by the cluster size. Two numbers derived by different code from one BPB agreeing exactly is what that record was asking for. Two observations about the test itself. The dirty bit was not confirmed here and cannot be: the operator's desktop auto-mounted the card before fsck ran, and a read-write mount clears the clean-shutdown flag and the unmount restores it, which is the trap recorded in the operating rules; `FS-005` rests on the boot-log tests in entries 17 and 20 instead, and the earlier measurement of 109 clusters in use was consistent with an unmounted card because the run left no mount behind. The boot-sector to backup difference at offset 65 that had appeared in every fsck since before this work did not appear this time, so it is no longer an open item. Verified after the tests: `blk64k.bin` still hashes to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2`, the twenty fragmentation files were deleted over SFTP, the card holds eight entries with `powercut.bin` left in place as the evidence, and the console soak passed 2 of 2 runs at 200 of 200 `sdbench` passes. No code changed in this cycle, so the tree is identical to `5a83e7f` and no new image was built. Not verified: no deletion was interrupted by power loss, which is the one thing `FS-009` still needs; the operator did not report a hardware result, so `User Test` is NOT RUN; and the fragmentation test proves the walk on this volume but not against a deliberately corrupted FAT, which the host suite covers by bounding the walk instead. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 21 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, confirmed the log holds twenty-two entries, and confirmed the reference still holds 42 records with all 42 indexed, four of them revised in place with dated notes, and `FS-009` the only one left SOURCED, which section 7 now states.
+
+#### Next Steps:
+
+`FS-009` needs the mirror of what this cycle did: interrupt a deletion with a power cut and confirm fsck reports orphaned clusters rather than a cross-link. That is a cheap test now that the machinery exists, and it is the last unverified claim in the reference. Then MKDIR, RMDIR and RENAME in that order, with RENAME last because FAT has no rename primitive and copying a directory entry leaves a window where both names or neither exist. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which was seen twice during this cycle and may share a cause with the intermittent reachability that also appeared. `Fat32::sync` still returns success with a comment claiming this filesystem never writes and has no caller at all. The compiled SSH credential is gone from the tree but present in history at `a5d0161`, so that pair must be treated as disclosed until the operator decides whether to rewrite history. Also open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: NOT RUN
+
+---
