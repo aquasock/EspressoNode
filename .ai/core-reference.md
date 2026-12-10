@@ -39,6 +39,7 @@ rules:
   - "Never reuse a record_id. When a record is folded into another, or split, move its id to the retired-id table in section 8 with the record that now holds its facts, after checking that every fact still true has been carried across."
   - "An INFERRED record must say how it was inferred, in verification."
   - "A fact that came from measurement on this bench is a source: cite the log entry and the tool that produced it."
+  - "Verify on-disk state from a tool that reads the disk, never through a host driver that caches: `statvfs` and `df` on a mounted card report the kernel's own accounting, so a filesystem that never writes a field looks correct while the field is stale. This cost two cycles on the FSInfo count (FS-007, FS-008)."
 ```
 
 ---
@@ -106,6 +107,8 @@ rules:
 | What does the FAT32 dirty bit mean, and who maintains it | `FS-005` |
 | Why do two different filenames collide on disk | `FS-006` |
 | Must the FSInfo free-cluster count be maintained | `FS-007` |
+| Is BPB_FSInfo relative to the volume or the FAT | `FS-008` |
+| In what order may a FAT file be deleted safely | `FS-009` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -155,6 +158,8 @@ FS-004: "FAT has no journal, so write order is the only crash safety: a chain an
 FS-005: "In FAT32 the clean-shutdown flag is bit 31 of the FAT entry for cluster 1, alongside a hard-error bit at bit 30: cleared means the volume was not unmounted cleanly and a checker should verify it, and Linux's vfat driver clears it on an rw mount and restores it on unmount, so a mounted card reads as dirty"
 FS-006: "Uniqueness in a FAT directory is a property of the 11-byte 8.3 name, not the long name: two long names that differ only past the point where the short name is truncated reduce to the same 8.3 name, and a directory then holds two entries with identical short names, which fsck reports as a duplicate directory entry and resolves by renaming one to FSCK0000.000"
 FS-007: "FSInfo records a free-cluster count at offset 488 of the sector named in BPB_FSInfo, behind the lead signature 0x41615252 and the structure signature 0x61417272 at offset 484; 0xFFFFFFFF means unknown, and a writer that allocates without decrementing it leaves a summary that every checker reports as wrong"
+FS-008: "BPB_FSInfo is a sector number relative to the START OF THE VOLUME, not to the first FAT, so it is added to the partition LBA; adding it to the FAT LBA instead reads a sector inside FAT1, whose contents will not carry the FSInfo signatures, and a signature-guarded update then silently does nothing"
+FS-009: "Deletion in FAT is the mirror of creation: the directory entry must be unpublished before its chain is freed, because the reverse order leaves an entry naming clusters the FAT calls free, which a later allocation hands to another file, whereas the safe order costs only orphaned clusters that a checker reclaims"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -533,6 +538,36 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/fs/fat32.rs: set_fat_entry preserving the top four bits of every entry it writes"
     - "Measurement on this bench 2026-12-10 (core-log entry 16)"
   verification: "Confirmed on hardware and then attributed with care. After the operator mounted the card read-write and ran `fsck.fat -n -v` on it, fsck reported 'Dirty bit is set. Fs was not properly unmounted' and removed the bit in its working copy only, since -n makes no changes. Because the volume was mounted at the time, the flag is explained by Linux's own rw mount rather than by the board, and this bench cannot tell the two apart while it is mounted: the disambiguating step is to unmount and repeat the check, which was not done. What is independently established from the code is that this kernel never writes the flag, so the gap described in consequence exists regardless of what set the bit in this particular observation. Revised 2026-12-10 (core-log entry 17): the gap is closed and both directions were then measured on hardware. A card found DIRTY at mount read clean after a completed upload and close, and a card found clean read DIRTY after an upload was cut off by a board reset partway through, with the partial file left at its truncated length. That is the whole mechanism demonstrated: the mark precedes the write, and only a successful close clears it."
+- record_id: FS-008
+  kind: PROTOCOL
+  topic_id: FS
+  title: "BPB_FSInfo is relative to the volume start, not to the FAT"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "The BPB field at offset 48 names the sector holding the FSInfo structure, and that number counts from the first sector of the volume, the same origin as the reserved-sector count and the FAT locations. Adding it to the FAT LBA rather than the partition LBA lands inside FAT1, where the bytes are FAT entries and carry neither the lead signature 0x41615252 nor the structure signature 0x61417272."
+  consequence: "kernel/src/fs/fat32.rs computed the FSInfo sector as fat_lba plus the BPB value, which is 64 sectors past the correct place on this card because the volume reserves 64 sectors before its first FAT. The signature check then rejected the sector and returned early, so every FSInfo update was a silent no-op while the code looked correct and the function had no error path to notice. Geometry now carries volume_lba separately from fat_lba, and the distinction is stated where it is used. The general lesson, which applies to every BPB field: an offset in the BPB is measured from the start of the volume unless the specification says otherwise, and mixing it with a FAT or data offset happens to look plausible because both are sector numbers."
+  sources:
+    - "Microsoft FAT32 file system specification: the BPB_FSInfo field and the reserved-sector region it indexes"
+    - "fsck.fat 4.2 on this bench: 'Free cluster summary wrong' reported on every run while the update was a no-op"
+    - "kernel/src/fs/fat32.rs: volume_lba and fat_lba in Geometry, and read_fsinfo_free_at used for the mount-time report"
+    - "Measurement on this bench 2026-12-10 (core-log entry 19)"
+  verification: "Confirmed by the change in fsck's output. With the wrong offset, fsck reported a free-cluster summary error on every single run, including after deletions that should have corrected it, and the kernel's own mount-time report could not exist because the read failed its signature check. With the offset corrected, the kernel reads and prints the on-disk count at mount, that count moved by exactly three when a three-cluster file was created and returned by exactly three when it was deleted, and fsck reported no free-cluster-summary line at all for the first time in this sequence."
+
+- record_id: FS-009
+  kind: PROTOCOL
+  topic_id: FS
+  title: "A FAT file must be unpublished before its chain is freed"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "Deletion touches the same two structures as creation, in the opposite order. The directory entry says the file exists; the FAT entries say which clusters it owns. Unpublishing first means an interruption leaves clusters allocated but unnamed, which a checker reports as lost and reclaims. Freeing first means an interruption leaves an entry naming clusters the FAT calls free, so a later allocation can hand one of them to another file and two names end up sharing data."
+  consequence: "kernel/src/fs/fat32.rs unlink marks the short entry and its long-name run free, and only then calls free_chain and credits the count back through fsinfo_freed. The long-name run has to go in the same step: those entries sit immediately before the short one, and a reader that finds orphaned fragments attaches them to whatever file follows, silently renaming it. free_chain reads each FAT entry before clearing it, because clearing destroys the link to the next cluster, and bounds the walk by the cluster count so a corrupt or looping chain terminates. The mirror-image risk means the deletion path cannot simply reuse the creation ordering, and a future TRUNCATE or overwrite will face the same choice because both free an existing chain."
+  sources:
+    - "Microsoft FAT32 file system specification: directory entries, FAT chains, and the absence of journalling"
+    - "fsck.fat 4.2 on this bench: its unused-cluster and duplicate-entry checks"
+    - "kernel/src/fs/fat32.rs: FatInode::unlink, free_chain and fsinfo_freed"
+    - "Measurement on this bench 2026-12-10 (core-log entry 19)"
+  verification: "Confirmed on hardware in both directions. Nine files were deleted over SFTP, including one long-named file whose fragments had to go with it and two that fsck had earlier reported as duplicate entries; fsck then reported nine files and sixteen clusters in use with no unused clusters and no duplicate entries. A three-cluster file created and then deleted moved the on-disk free count down by three and back up by three, and blk64k.bin still hashed to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2 afterwards, so unrelated data survived the deletions. Removing a directory was refused, and removing a file another descriptor held open was refused, which is a deliberate divergence from POSIX recorded in the same cycle."
+
 
 - record_id: FS-006
   kind: PROTOCOL
@@ -562,7 +597,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "fsck.fat 4.2 on this bench: its 'Free cluster summary wrong (3905165 vs. really 3905166)' report and its automatic correction"
     - "kernel/src/fs/fat32.rs: fsinfo_account, BPB_FSINFO, and the call from alloc_cluster"
     - "Measurement on this bench 2026-12-10 (core-log entry 18)"
-  verification: "Measured by the size of the discrepancy rather than its presence, since a stale count from before the fix cannot be repaired by the fix. Before, fsck reported the summary one cluster low. After the fix, two files totalling four clusters were written and the discrepancy stayed at exactly one: the computed usage rose from 82 to 86 clusters while FSInfo's count of used clusters rose from 87 to 91, and fsck independently reported 86 clusters in use with a summary one low. Had the decrement not been happening, four allocations would have widened the gap to five. The remaining single-cluster error predates the fix and would need fsck.fat -a to correct."
+  verification: "Confirmed from the disk itself, after an earlier attempt was measured the wrong way. The first version offset BPB_FSInfo from the FAT instead of the volume (FS-008), so every update was a silent no-op, and the check used statvfs on a mounted card, which reports the kernel in-memory accounting rather than the on-disk word: a completely dead feature looked like it worked for two cycles. The kernel now prints the count it reads from the disk at mount, so verification does not pass through a host driver. On the fixed build the count read 16 clusters in use; creating a 98304-byte file, exactly three clusters, moved it to 19; deleting that file returned it to 16; and fsck then reported 16 clusters in use with no free-cluster-summary line at all, having reported one on every previous run. Revised 2026-12-10 (core-log entry 19): the maintenance now works in both directions and is demonstrated rather than asserted."
 
 
 

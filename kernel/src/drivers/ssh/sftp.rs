@@ -678,9 +678,28 @@ impl Sftp {
                 }
             }
 
+            SSH_FXP_REMOVE => {
+                let path = r.get_string()?;
+                let p = Self::absolute(&String::from_utf8_lossy(path));
+                match vfs::unlink(&p) {
+                    Ok(()) => self.status(req_id, SSH_FX_OK, "ok"),
+                    // A directory needs RMDIR, and an open file cannot have its
+                    // chain freed under a live descriptor. Both are reported as
+                    // themselves rather than as a generic failure, because the
+                    // client shows the text.
+                    Err(KError::IsADirectory) => {
+                        self.status(req_id, SSH_FX_FAILURE, "is a directory")
+                    }
+                    Err(KError::Busy) => {
+                        self.status(req_id, SSH_FX_FAILURE, "file is open")
+                    }
+                    Err(e) => self.status_for(req_id, e),
+                }
+            }
+
             // Mutating operations still outside this cycle. Answered explicitly so
             // a client shows a clear failure instead of a dropped channel.
-            SSH_FXP_REMOVE | SSH_FXP_MKDIR | SSH_FXP_RMDIR
+            SSH_FXP_MKDIR | SSH_FXP_RMDIR
             | SSH_FXP_RENAME | SSH_FXP_SETSTAT | SSH_FXP_FSETSTAT | SSH_FXP_SYMLINK => {
                 let _ = r.remaining();
                 self.status(req_id, SSH_FX_OP_UNSUPPORTED, "not supported yet");

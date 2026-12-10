@@ -91,6 +91,19 @@ pub trait Inode: Send + Sync {
         Err(KError::NotSupported)
     }
 
+    /// A stable identity for this file, used to tell whether some other fd
+    /// already refers to it.
+    ///
+    /// `Arc::ptr_eq` cannot answer that in general: a filesystem that builds a
+    /// fresh inode per lookup -- FAT32 does -- returns a different Arc for the same
+    /// file every time, so pointer identity is false for an open file. The default
+    /// falls back to pointer identity, which is correct for filesystems that cache
+    /// their inodes; a filesystem that does not must override this with something
+    /// derived from the on-disk location.
+    fn open_identity(&self) -> Option<u64> {
+        Some(self as *const Self as *const () as usize as u64)
+    }
+
     /// Called when the last fd referring to this inode is closed.
     ///
     /// Exists so a filesystem can settle whatever it deferred while the file was

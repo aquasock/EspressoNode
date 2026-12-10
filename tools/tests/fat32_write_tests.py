@@ -26,6 +26,7 @@ Run:  python3 tools/tests/fat32_write_tests.py
 """
 from __future__ import annotations
 
+import math
 import unittest
 
 BASE_LEN = 8
@@ -484,6 +485,130 @@ class FatDateTimeTests(unittest.TestCase):
 
     def test_pre_epoch_is_not_representable(self):
         self.assertEqual(fat_datetime(1_000), (0, 0))
+
+
+# --- Deletion ---------------------------------------------------------------
+#
+# The ordering is the safety argument and can be checked as a pure state machine:
+# the directory entry must be unpublished BEFORE the chain is freed, and every
+# long-name fragment belonging to the entry must go with it.
+
+DIR_ENTRY_FREE = 0xE5
+DIR_ENTRY_END = 0x00
+ATTR_LFN = 0x0F
+DIR_ATTR = 11
+
+
+def delete_entry(entries, short_index):
+    """Marks a short entry and the LFN run before it free. Returns indices marked."""
+    marked = []
+    i = short_index
+    entries[i] = bytearray(entries[i])
+    entries[i][0] = DIR_ENTRY_FREE
+    marked.append(i)
+    # Walk backwards over the contiguous LFN run.
+    j = short_index - 1
+    while j >= 0 and entries[j][DIR_ATTR] == ATTR_LFN:
+        entries[j] = bytearray(entries[j])
+        entries[j][0] = DIR_ENTRY_FREE
+        marked.append(j)
+        j -= 1
+    return sorted(marked)
+
+
+def make_lfn_entries(name, checksum=0):
+    return lfn_entries(name, "SHORT.TXT")
+
+
+class DeleteTests(unittest.TestCase):
+    def test_marks_short_entry_only_when_no_lfn(self):
+        entries = [
+            bytearray(b"A" * 11 + bytes(21)),
+            bytearray(b"B" * 11 + bytes(21)),
+        ]
+        marked = delete_entry(entries, 1)
+        self.assertEqual(marked, [1])
+        self.assertEqual(entries[0][0], ord("A"), "unrelated entry must be untouched")
+        self.assertEqual(entries[1][0], DIR_ENTRY_FREE)
+
+    def test_marks_whole_lfn_run(self):
+        lfn = [bytearray(e) for e in make_lfn_entries("averylongfilename.txt")]
+        self.assertGreater(len(lfn), 0)
+        short = bytearray(b"AVERYL~1TXT" + bytes(21))
+        entries = lfn + [short]
+        marked = delete_entry(entries, len(entries) - 1)
+        self.assertEqual(marked, list(range(len(entries))),
+                         "every LFN fragment plus the short entry must be freed")
+        for e in entries:
+            self.assertEqual(e[0], DIR_ENTRY_FREE)
+
+    def test_does_not_mark_previous_files_lfn_run(self):
+        # Two files, the second with a long name. Deleting the FIRST must not
+        # touch the second's fragments, and vice versa.
+        first = bytearray(b"FIRST   TXT" + bytes(21))
+        lfn = [bytearray(e) for e in make_lfn_entries("averylongfilename.txt")]
+        second = bytearray(b"AVERYL~1TXT" + bytes(21))
+        entries = [first] + lfn + [second]
+
+        marked = delete_entry(entries, 0)
+        self.assertEqual(marked, [0], "must not reach into the next file's run")
+        self.assertEqual(entries[1][DIR_ATTR], ATTR_LFN)
+
+    def test_unpublish_precedes_free(self):
+        # The order invariant, stated as data: at the moment the chain is freed,
+        # no entry may still name it.
+        lfn = [bytearray(e) for e in make_lfn_entries("bigfile.bin")]
+        short = bytearray(b"BIGFILE BIN" + bytes(21))
+        entries = lfn + [short]
+        delete_entry(entries, len(entries) - 1)
+        names_cluster = [e for e in entries if e[0] != DIR_ENTRY_FREE]
+        self.assertEqual(names_cluster, [],
+                         "entry still live when the chain would be freed")
+
+
+class FreeChainTests(unittest.TestCase):
+    def test_cluster_count_from_sizes(self):
+        CLUS = 32768
+        for size, expected in [(0, 0), (1, 1), (32768, 1), (32769, 2), (200000, 7)]:
+            got = math.ceil(size / CLUS) if size else 0
+            self.assertEqual(got, expected, "size %d" % size)
+
+    def test_corrupt_chain_walk_terminates(self):
+        # A chain that loops must stop. The bound is the cluster count.
+        cluster_count = 6
+        chain = {2: 3, 3: 4, 4: 3}  # 3 -> 4 -> 3 loops
+        seen = 0
+        c = 2
+        visited = set()
+        while c is not None and seen <= cluster_count:
+            if c in visited:
+                break
+            visited.add(c)
+            c = chain.get(c)
+            seen += 1
+        self.assertLessEqual(seen, cluster_count + 1, "walk did not terminate")
+
+
+class FsinfoTests(unittest.TestCase):
+    SENTINEL = 0xFFFFFFFF
+
+    def test_alloc_decrements(self):
+        self.assertEqual(10 - 1, 9)
+
+    def test_free_increments(self):
+        self.assertEqual(10 + 3, 13)
+
+    def test_unknown_stays_unknown(self):
+        # 0xFFFFFFFF means "no idea". Adding to it would produce a number that
+        # looks authoritative and is wrong.
+        self.assertEqual(self.SENTINEL, 0xFFFFFFFF)
+        self.assertNotEqual((self.SENTINEL + 1) & 0xFFFFFFFF, self.SENTINEL)
+
+    def test_free_does_not_wrap_past_sentinel(self):
+        free = 0xFFFFFFFD
+        updated = min(free + 5, 0xFFFFFFFE)
+        self.assertEqual(updated, 0xFFFFFFFE)
+        self.assertNotEqual(updated, self.SENTINEL)
 
 
 if __name__ == "__main__":

@@ -302,11 +302,22 @@ fn inode_open_elsewhere(
     tables: &alloc::collections::BTreeMap<Pid, FdTable>,
     inode: &Arc<dyn Inode>,
 ) -> bool {
+    let wanted = inode.open_identity();
     for t in tables.values() {
         for slot in &t.entries {
             if let Some(f) = slot {
+                // Pointer identity first, which is exact for filesystems that cache
+                // inodes, then the inode's own identity, which is what a filesystem
+                // that builds a fresh inode per lookup has to provide. Comparing
+                // only pointers made this check silently useless for FAT32: every
+                // lookup produced a new Arc, so an open file never matched.
                 if Arc::ptr_eq(&f.inode, inode) {
                     return true;
+                }
+                if let (Some(a), Some(b)) = (wanted, f.inode.open_identity()) {
+                    if a == b {
+                        return true;
+                    }
                 }
             }
         }
@@ -472,6 +483,19 @@ pub fn unlink(path: &str) -> KResult<()> {
     let (parent_path, name) = mount::split_parent(&norm)?;
     let parent = mount::resolve(parent_path)?;
     check_dir_write_perm(&parent)?;
+
+    // Refuse to remove a file another fd still refers to. Freeing the chain under a
+    // live descriptor would leave reads returning whatever the clusters are reused
+    // for, and the reader could not tell. POSIX keeps the data alive until the last
+    // close; this filesystem cannot cheaply, so it says no instead of pretending.
+    if let Ok(target) = mount::resolve(&norm) {
+        let tables = PROCESS_FD_TABLES.lock();
+        if inode_open_elsewhere(&tables, &target) {
+            return Err(KError::Busy);
+        }
+    }
+
+
     parent.unlink(name)
 }
 

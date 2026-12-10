@@ -85,6 +85,10 @@ struct Geometry {
     data_lba: u32,
     /// Total clusters; used for capacity and for bound checks.
     cluster_count: u32,
+    /// First sector of the volume, i.e. the partition's start. FSInfo's sector
+    /// number in the BPB is relative to THIS, not to the FAT, which is the
+    /// arithmetic that made the first implementation a silent no-op.
+    volume_lba: u32,
     /// Sector holding the FSInfo structure, from the BPB. Zero means the volume
     /// declares none, in which case the free-cluster summary cannot be kept and
     /// nothing tries to.
@@ -213,6 +217,18 @@ impl Fat32Inner {
             Err(e) => esp_println::println!("[fat32] volume state unreadable: {:?}", e),
         }
 
+        // The on-disk free count against the total, printed at mount: this is the
+        // number a checker will compare, not any value this kernel caches, so a
+        // stale summary shows up on the boot log instead of only in fsck.
+        match read_fsinfo_free_at(part_lba, fsinfo_sector) {
+            Ok(Some(free)) => esp_println::println!(
+                "[fat32] FSInfo: {} free of {} clusters ({} in use)",
+                free, cluster_count, cluster_count.saturating_sub(free)
+            ),
+            Ok(None) => esp_println::println!("[fat32] FSInfo: no usable free count"),
+            Err(e) => esp_println::println!("[fat32] FSInfo unreadable: {:?}", e),
+        }
+
         esp_println::println!(
             "[fat32] volume at LBA {}, {} B/sector x {} = {} B/cluster, {} clusters, label \"{}\", type {}",
             part_lba,
@@ -235,6 +251,7 @@ impl Fat32Inner {
                 root_cluster,
                 data_lba,
                 cluster_count,
+                volume_lba: part_lba,
                 fsinfo_sector,
             },
             lock: Mutex::new(()),
@@ -539,7 +556,7 @@ impl Fat32Inner {
         if sec == 0 {
             return;
         }
-        let lba = self.geom.fat_lba + sec;
+        let lba = self.geom.volume_lba + sec;
         let mut buf = [0u8; SECTOR_SIZE];
         if sd::read_block(lba, &mut buf).is_err() {
             return;
@@ -557,6 +574,64 @@ impl Fat32Inner {
         let updated = free.saturating_sub(n);
         buf[488..492].copy_from_slice(&updated.to_le_bytes());
         let _ = sd::write_block(lba, &buf);
+    }
+
+    /// Adds `n` clusters back to the FSInfo free summary after a deletion.
+    ///
+    /// The mirror of `fsinfo_account`, and it has to guard the sentinel in the
+    /// other direction: `0xFFFFFFFF` means unknown, and adding to it would turn a
+    /// deliberate "no idea" into a wrong number that looks authoritative.
+    fn fsinfo_freed(&self, n: u32) {
+        let sec = self.geom.fsinfo_sector;
+        if sec == 0 || n == 0 {
+            return;
+        }
+        let lba = self.geom.volume_lba + sec;
+        let mut buf = [0u8; SECTOR_SIZE];
+        if sd::read_block(lba, &mut buf).is_err() {
+            return;
+        }
+        if le32(&buf, 0) != 0x4161_5252 || le32(&buf, 484) != 0x6141_7272 {
+            return;
+        }
+        let free = le32(&buf, 488);
+        if free == 0xFFFF_FFFF {
+            return;
+        }
+        // Saturating, so a corrupted count cannot wrap past the sentinel and read
+        // as "unknown" by accident.
+        let updated = free.saturating_add(n).min(0xFFFF_FFFE);
+        buf[488..492].copy_from_slice(&updated.to_le_bytes());
+        let _ = sd::write_block(lba, &buf);
+    }
+
+    /// Frees every cluster in the chain starting at `first`, returning how many.
+    ///
+    /// Each entry is read before it is cleared, because once it is zero the link to
+    /// the next cluster is gone. The walk is bounded by the cluster count so a
+    /// corrupt or looping chain terminates instead of spinning forever.
+    fn free_chain(&self, first: u32) -> KResult<u32> {
+        if first < 2 {
+            return Ok(0);
+        }
+        let mut cluster = first;
+        let mut freed = 0u32;
+        loop {
+            if cluster < 2 || cluster >= self.geom.cluster_count + 2 {
+                return Err(KError::Corrupt);
+            }
+            let next = self.next_cluster(cluster)?;
+            self.set_fat_entry(cluster, 0)?;
+            freed += 1;
+            match next {
+                Some(n) => cluster = n,
+                None => break,
+            }
+            if freed > self.geom.cluster_count {
+                return Err(KError::Corrupt);
+            }
+        }
+        Ok(freed)
     }
 
     /// Republishes a file's first cluster and size into its directory entry.
@@ -701,6 +776,24 @@ fn wall_clock_secs() -> Option<u64> {
 /// Free of `self` so `probe` can report the mount-time state before an instance
 /// exists: whether a card was left dirty is the first thing worth knowing about
 /// it, and printing that at mount turns a silent inconsistency into a visible one.
+/// The free-cluster count as stored on disk, read independently of any cached
+/// value. Reported at mount so a stale summary is visible rather than inferred.
+fn read_fsinfo_free_at(volume_lba: u32, fsinfo_sector: u32) -> KResult<Option<u32>> {
+    if fsinfo_sector == 0 {
+        return Ok(None);
+    }
+    let mut buf = [0u8; SECTOR_SIZE];
+    sd::read_block(volume_lba + fsinfo_sector, &mut buf)?;
+    if le32(&buf, 0) != 0x4161_5252 || le32(&buf, 484) != 0x6141_7272 {
+        return Ok(None);
+    }
+    let free = le32(&buf, 488);
+    if free == 0xFFFF_FFFF {
+        return Ok(None);
+    }
+    Ok(Some(free))
+}
+
 fn read_volume_flags_at(fat_lba: u32) -> KResult<u32> {
     let sector_idx = (VOLUME_FLAGS_CLUSTER_OFF / SECTOR_SIZE as u64) as u32;
     let within = (VOLUME_FLAGS_CLUSTER_OFF % SECTOR_SIZE as u64) as usize;
@@ -960,6 +1053,20 @@ impl Inode for FatInode {
         }
     }
 
+    /// Identity from the on-disk location: the directory's first cluster and this
+    /// entry's byte offset within it.
+    ///
+    /// Necessary because `lookup` builds a fresh inode for every call, so two
+    /// handles on one file are different Arcs. The entry offset is what is unique:
+    /// an empty file has no cluster of its own, so keying on the cluster would make
+    /// every empty file look like the same object.
+    fn open_identity(&self) -> Option<u64> {
+        match self.entry_loc {
+            Some((dir, off)) => Some(((dir as u64) << 40) ^ (off & 0xFF_FFFF_FFFF)),
+            None => None,
+        }
+    }
+
     fn on_close(&self) -> KResult<()> {
         if !self.is_dir {
             self.fs.mark_clean()?;
@@ -1129,6 +1236,118 @@ impl Inode for FatInode {
             String::from(name),
             Some((dir, off)),
         ))
+    }
+
+    /// Removes a file from this directory.
+    ///
+    /// The order is the mirror of `create` and is the whole safety argument: the
+    /// directory entry is unpublished FIRST, and only then is the chain freed. An
+    /// interruption in between leaves clusters that no entry names, which fsck
+    /// reclaims as lost space. The reverse order -- free first, unpublish second --
+    /// would leave an entry pointing at free clusters, which a later allocation
+    /// would hand to another file, cross-linking two names onto one cluster.
+    ///
+    /// Long-name entries are deleted with the short entry they belong to. They sit
+    /// immediately BEFORE it, so a deletion that marked only the short entry would
+    /// leave orphaned fragments that a reader would attach to whatever file came
+    /// next in the directory, silently renaming it.
+    fn unlink(&self, name: &str) -> KResult<()> {
+        if !self.is_dir {
+            return Err(KError::NotADirectory);
+        }
+
+        let _g = self.fs.lock.lock();
+        let dir = self.live().0;
+        self.fs.mark_dirty()?;
+
+        // Locate the short entry and the first offset of the long-name run that
+        // precedes it. The run is accumulated as the walk goes, because a client
+        // deleting by long name -- "interrupted3.bin" -- never matches the 8.3
+        // alias, so matching only the alias would make long names undeletable.
+        let mut off = 0u64;
+        let mut run_start: Option<u64> = None;
+        let mut lfn = LfnBuf::new();
+        let mut found: Option<(u64, u64, [u8; DIR_ENTRY_LEN])> = None;
+        loop {
+            let entry = match self.fs.read_dirent(dir, off)? {
+                Some(e) => e,
+                None => break,
+            };
+            let here = off;
+            off += DIR_ENTRY_LEN as u64;
+
+            if entry[DIR_NAME] == DIR_ENTRY_END {
+                break;
+            }
+            if entry[DIR_NAME] == DIR_ENTRY_FREE {
+                run_start = None;
+                lfn.reset();
+                continue;
+            }
+            let attr = entry[DIR_ATTR];
+            if attr == ATTR_LFN {
+                if run_start.is_none() {
+                    run_start = Some(here);
+                }
+                lfn.push(&entry);
+                continue;
+            }
+            if attr & ATTR_VOLUME_ID != 0 {
+                run_start = None;
+                lfn.reset();
+                continue;
+            }
+
+            let long = lfn.name();
+            let alias = short_name(&entry);
+            let matches = long
+                .as_ref()
+                .map(|l| l.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+                || alias.eq_ignore_ascii_case(name);
+            if matches {
+                found = Some((run_start.unwrap_or(here), here, entry));
+                break;
+            }
+            run_start = None;
+            lfn.reset();
+        }
+
+        let (first_off, short_off, entry) = match found {
+            Some(v) => v,
+            None => return Err(KError::NotFound),
+        };
+
+        // REMOVE is for files. Directories are RMDIR's business, and deleting one
+        // here would leave its chain unreachable rather than empty-checked.
+        if entry[DIR_ATTR] & ATTR_DIRECTORY != 0 {
+            return Err(KError::IsADirectory);
+        }
+
+        // Unpublish: the long-name run and the short entry, first byte to 0xE5.
+        // Readers test that byte before they look at the attribute, so a marked LFN
+        // entry is skipped rather than misread as part of the next name.
+        let mut o = first_off;
+        loop {
+            let mut e = match self.fs.read_dirent(dir, o)? {
+                Some(e) => e,
+                None => return Err(KError::Corrupt),
+            };
+            e[DIR_NAME] = DIR_ENTRY_FREE;
+            self.fs.write_dirent(dir, o, &e)?;
+            if o >= short_off {
+                break;
+            }
+            o += DIR_ENTRY_LEN as u64;
+        }
+
+        // Now the data is unreachable, so the chain can be freed and the count
+        // returned to the free summary.
+        let freed = self.fs.free_chain(cluster_of(&entry))?;
+        self.fs.fsinfo_freed(freed);
+
+        self.fs.mark_clean()?;
+        Ok(())
     }
 
     fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
