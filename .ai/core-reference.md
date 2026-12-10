@@ -99,6 +99,7 @@ rules:
 | How is a long filename stored | `FS-002` |
 | Why does bulk output stall at a channel boundary | `SSH-001` |
 | Why does a binary stream arrive with extra bytes | `SSH-002` |
+| How is aes128-gcm@openssh.com framed, and what advances its nonce | `SSH-003` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
 | Why is a newly written userland binary not present on the board | `TOL-003` |
 | Why does holding a lock disable interrupts | `API-001` |
@@ -138,6 +139,7 @@ FS-002: "Each long-filename entry holds 13 UCS-2 code units, is sequence-numbere
 FS-003: "A FAT entry's next cluster is the low 28 bits of the 32-bit word, with the top four bits reserved, and the end of a chain is any value at or above 0x0FFFFFF8"
 SSH-001: "SSH channels are window-controlled: the peer advertises a window and the sender must stop when it reaches zero until a WINDOW_ADJUST arrives, so a server that ignores the adjust while producing bulk output stalls permanently"
 SSH-002: "ONLCR is a terminal output discipline, not part of the SSH channel protocol, and applying it to channel data rewrites every 0x0a as CRLF and corrupts any binary stream"
+SSH-003: "aes128-gcm@openssh.com and aes256-gcm@openssh.com (RFC 5647) send the 4-byte packet length in the clear as AAD, encrypt the rest with a 16-byte tag, and use a 12-byte nonce made of a 4-byte fixed field plus an 8-byte invocation counter that advances once per encrypted packet -- not the SSH sequence number, so the plaintext key-exchange packets do not count"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -420,6 +422,23 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/session.rs: the raw flag, the onlcr_chunks bypass in write, and the TC_RAW ioctl on SessionConsole"
     - "userland/libc/src/lib.rs: set_raw and TC_RAW 0x7001"
   verification: "Confirmed by measurement on this bench: a 64 KiB file with a byte pattern arrived with an extra 0x0d before every 0x0a, and the pattern could not be located in the received stream at all. After TC_RAW the same transfer hashed to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2, matching the host."
+
+- record_id: SSH-003
+  kind: PROTOCOL
+  topic_id: SSH
+  title: "AES-GCM in SSH keeps the length in the clear and advances its own nonce counter"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "RFC 5647 defines aes128-gcm@openssh.com and aes256-gcm@openssh.com for SSH. The 12-octet nonce is a 4-octet fixed field followed by an 8-octet invocation counter that advances once per encrypted packet. The 4-octet packet length is sent in the clear and is the additional authenticated data; the plaintext under the tag is padding_length, payload and padding, and the tag is the full 16 octets. AES has a 16-octet block, so padding must align to 16 rather than the 8 an unencrypted SSH packet requires. OpenSSH's own implementation passes the length as AAD without encrypting it (cipher_crypt copies the aadlen bytes straight through) and increments the counter before use. The counter is NOT the SSH packet sequence number: RFC 4253 sequence numbers continue across NEWKEYS and are consumed by the plaintext version and key-exchange packets, whereas this counter starts at NEWKEYS and counts only encrypted packets."
+  consequence: "kernel/src/drivers/ssh/crypt.rs implements both AES variants behind the same three operations the transport already used, so the transport is unchanged apart from asking the cipher for its block size, key length and IV length. The distinction between the two nonce rules is what the transport has to carry explicitly: userland/libc-style sequence numbers feed chacha20-poly1305, while AES-GCM is fed a separate per-direction counter that resets at NEWKEYS and increments only for encrypted packets (crypt::uses_seq_nonce decides which). Getting that wrong is invisible on the first packet and fatal on the second, which is exactly how it first failed here. Because the length is cleartext, open_length returns it unmodified for AES-GCM, while chacha20-poly1305 decrypts it with its K_1 stream."
+  sources:
+    - "RFC 5647 sections 7.1 to 7.3: the nonce fixed field and invocation counter, the cleartext packet length as AAD, the 16-octet tag, and the 16-octet block alignment"
+    - "OpenSSH cipher.c: cipher_crypt passing aadlen bytes through unencrypted and using EVP_CTRL_GCM_IV_GEN before each packet"
+    - "russh src/cipher/gcm.rs: NonceSequence::advance returning the current nonce then incrementing, and decrypt_packet_length returning the length unmodified"
+    - "kernel/src/drivers/ssh/crypt.rs: Cipher::new, gcm_nonce, aes_seal, aes_open, CIPHER_LIST and uses_seq_nonce"
+    - "kernel/src/drivers/ssh/mod.rs: cipher_in_name/cipher_out_name, cipher_in_count/cipher_out_count, and the KDF letters A and B for the IVs"
+    - "Measurement on this bench 2026-12-10 (core-log entry 11)"
+  verification: "Confirmed by interoperability on hardware against OpenSSH 10.2p1 as the client, which is the definition of correct here. Before the counter rule was fixed, both AES variants completed key exchange and then closed the connection when the first encrypted packet failed to authenticate; after it, `ssh -c aes128-gcm@openssh.com` and `ssh -c aes256-gcm@openssh.com` each returned CIPHER_OK, and chacha20-poly1305 still did, so the change did not regress the existing cipher. A 1 MiB transfer from the card over each AES variant hashed to cc2cffa7208256c3d2e7fc44bc928e2b18c4390920e90bf087c97fcc4bec1f23, the recorded 16-copy digest of the test block, which exercises many encrypted packets in both directions rather than a single packet. tools/tests/ssh_proto_tests.py pins the parts that are pure logic: the negotiation preference order and the counter rule, including carry within the 8-octet field."
 
 - record_id: TOL-001
   kind: TOOLCHAIN

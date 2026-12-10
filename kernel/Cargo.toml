@@ -140,6 +140,10 @@ sha2          = { version = "0.10", default-features = false }
 chacha20      = { version = "0.9",  default-features = false, features = ["zeroize"] }
 # Etiqueta AEAD Poly1305 (tag de 16B) de la construcción openssh. Sin `std`.
 poly1305      = { version = "0.8",  default-features = false }
+# AES-GCM para `aes128-gcm@openssh.com` y `aes256-gcm@openssh.com` (RFC 5647),
+# que es lo que ofrecen los clientes de escritorio como FileZilla. La feature
+# `aes` selecciona el backend AES en software (sin AES-NI, que Xtensa no tiene).
+aes-gcm       = { version = "0.10", default-features = false, features = ["aes"] }
 # Comparación en tiempo constante de etiquetas/credenciales (`ct_eq`). Sin `std`.
 subtle        = { version = "2",    default-features = false }
 # Borrado seguro de secretos. `derive` habilita `#[derive(Zeroize)]`. Sin `std`.

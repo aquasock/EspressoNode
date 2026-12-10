@@ -330,3 +330,36 @@ Next is the cipher: the server advertises a single name, `chacha20-poly1305@open
 - User Test: PASS
 
 ---
+## 11 COMMIT Unreleased 2026-12-10T07:40:05-07:00
+
+#### Coming From:
+
+Unreleased 51b644c
+
+#### Purpose:
+
+Offer AES-GCM alongside chacha20-poly1305 so that a desktop SFTP client such as FileZilla can negotiate with this server at all, since it does not implement the single cipher the server previously advertised.
+
+#### Outcome:
+
+The server now offers three ciphers and negotiates the first that both sides support, per direction: `chacha20-poly1305@openssh.com`, `aes128-gcm@openssh.com` and `aes256-gcm@openssh.com`, with the construction recorded as `SSH-003` in the reference. Before this, KEXINIT advertised one name and `negotiate()` accepted nothing else, so a client whose list was AES-only failed with no matching client-to-server encryption algorithm, which is exactly the error FileZilla reported. AES-GCM needed four things the chacha path never did: a 16-octet block size so packets pad to it, a 12-octet IV from the key exchange, which this server had never derived because chacha takes its nonce from the sequence number and so only letters C and D of RFC 4253 were being computed, a 16 or 32-octet key rather than 64, and a nonce whose invocation counter advances once per encrypted packet. That last distinction is the one that cost an iteration on hardware: the SSH sequence number continues across NEWKEYS and is consumed by the plaintext version and key-exchange packets, whereas the GCM counter starts at NEWKEYS and counts only encrypted packets, so the transport now carries `cipher_in_count` and `cipher_out_count` and `crypt::uses_seq_nonce` decides which value feeds the nonce. The first build introduced AES but fed it the sequence number; both AES variants completed key exchange and then had the connection closed by the first encrypted packet, which is the signature of a nonce mismatch rather than of a wrong key. `kernel/src/drivers/ssh/crypt.rs` gained a `Cipher` enum wrapping the existing `Aead` and an AES-GCM variant that derives its counter from the packet index, so the transport keeps the same three operations and stays `Clone` with no interior mutability; the AES key is zeroized on drop, closing the gap where the chacha key material was already wiped. `kernel/src/drivers/ssh/mod.rs` selects the cipher, records both names, derives IVs A and B alongside keys C and D at the length each cipher asks for, pads to the cipher's block size, and resets the invocation counters at NEWKEYS. `tools/tests/ssh_proto_tests.py` gained nine tests over the parts that are pure logic rather than cryptography, which the suite deliberately delegates to audited crates and hardware: the negotiation preference order, the absence of an intersection, and the counter rule including carry inside the 8-octet field. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, and 272 of 272 host tests. The image is 2238224 bytes with sha256 `be519388b409fde28aa13460bc207ad6ce1dc9ddb24487b906b1525e1cbd19c6`, written at 0x20000 with a verified hash, and a rebuild after the test-only change reproduced that digest exactly, so the board is running the committed source. On hardware, against OpenSSH 10.2p1 as the client, `ssh -c chacha20-poly1305@openssh.com`, `ssh -c aes128-gcm@openssh.com` and `ssh -c aes256-gcm@openssh.com` each executed a command and returned its output, so an AES-only client offer now negotiates instead of failing; a 1 MiB transfer from the card over each AES variant hashed to `cc2cffa7208256c3d2e7fc44bc928e2b18c4390920e90bf087c97fcc4bec1f23`, the recorded 16-copy digest, which exercises many encrypted packets in both directions rather than one; `ping 1.1.1.1` still reports 4 of 4, and the console soak passed 2 of 2 runs at 200 of 200 `sdbench` passes. Not verified: The operator had not reported a hardware result when this entry was written, so User Test is NOT RUN; every check above is agent-run against OpenSSH as the client and recorded on the board's image. FileZilla itself was not run, because it needs a graphical session and, more decisively, an SFTP subsystem this server does not have, so the cipher error is cleared but the client would still be refused at the subsystem request; the AES paths are also only exercised against OpenSSH's client, not against another vendor's GCM implementation. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 10 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds eleven entries, and confirmed the reference gained exactly one record, `SSH-003`, with its fast-lookup line and routing row, no retired id reused, and no existing record altered.
+
+#### Next Steps:
+
+Next is the read-only SFTP version 3 subsystem, which is the remaining reason a FileZilla-class client cannot browse this board even now that it can negotiate a cipher: the server handles only pty-req, shell and exec, and answers a subsystem request by failing the channel. The minimum that makes a client useful is INIT/VERSION, REALPATH, OPENDIR, READDIR, LSTAT and STAT, OPEN, READ, CLOSE and STATUS, over the existing channel layer, and it should be planned before it is written because the channel window accounting is where a bug will be hardest to see. FAT32 writes follow as their own cycle, since the card is read-only by design and uploads need allocation, directory-entry creation and long-name generation on a journal-less filesystem holding the operator's data. Two smaller defects remain worth a cycle each: the exec channel prepends 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes is refused until the socket frees, which a client opening several connections will hit. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, the three records the reference fast-lookup index omits, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- Cargo.lock
+- kernel/Cargo.toml
+- kernel/src/drivers/ssh/crypt.rs
+- kernel/src/drivers/ssh/mod.rs
+- tools/tests/ssh_proto_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

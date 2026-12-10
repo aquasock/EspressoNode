@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use crate::prelude::*;
 
 use channel::Channel;
-use crypt::Aead;
+use crypt::Cipher;
 pub use crypto_rng::HwRng;
 use ed25519_dalek::SigningKey;
 use proto::{frame_packet, Reader, Writer};
@@ -140,8 +140,17 @@ pub struct Connection {
 
     out_encrypted: bool,
     in_encrypted: bool,
-    enc_out: Option<Aead>,
-    enc_in: Option<Aead>,
+    enc_out: Option<Cipher>,
+    enc_in: Option<Cipher>,
+    /// Name of the cipher the key exchange selected, so framing can pad to its
+    /// block size and key derivation can ask for its key and IV lengths.
+    cipher_in_name: &'static str,
+    cipher_out_name: &'static str,
+    /// Invocation counters for ciphers whose nonce advances per encrypted packet
+    /// rather than following the SSH sequence number. They start at zero at
+    /// NEWKEYS and count only packets that were actually encrypted.
+    cipher_in_count: u32,
+    cipher_out_count: u32,
     awaiting_client_newkeys: bool,
 
     authed: bool,
@@ -177,6 +186,10 @@ impl Connection {
             in_encrypted: false,
             enc_out: None,
             enc_in: None,
+            cipher_in_name: crypt::CIPHER_NAME,
+            cipher_out_name: crypt::CIPHER_NAME,
+            cipher_in_count: 0,
+            cipher_out_count: 0,
             awaiting_client_newkeys: false,
             authed: false,
             auth_user: String::new(),
@@ -340,11 +353,22 @@ impl Connection {
         let pad_fill = (self.rng.next_u32() & 0xff) as u8;
 
         let framed = if self.out_encrypted {
-            proto::frame_packet_aead(payload, proto::MIN_BLOCK, pad_fill)
+            // Padding must fill a whole cipher block, and the block size is a
+            // property of the negotiated cipher: 8 for chacha20-poly1305, 16 for
+            // AES-GCM (RFC 5647 section 7.1).
+            proto::frame_packet_aead(
+                payload,
+                crypt::block_size(self.cipher_out_name),
+                pad_fill,
+            )
         } else {
             frame_packet(payload, proto::MIN_BLOCK, pad_fill)
         };
-        let seq = self.send_seq;
+        let seq = if crypt::uses_seq_nonce(self.cipher_out_name) {
+            self.send_seq
+        } else {
+            self.cipher_out_count
+        };
         let record = if self.out_encrypted {
             let aead = self.enc_out.clone().ok_or(KError::InvalidArgument)?;
             aead.seal(&framed, seq)?
@@ -353,6 +377,9 @@ impl Connection {
         };
         self.tx.extend_from_slice(&record);
         self.send_seq = self.send_seq.wrapping_add(1);
+        if self.out_encrypted {
+            self.cipher_out_count = self.cipher_out_count.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -364,7 +391,12 @@ impl Connection {
             }
             let mut enc_len = [0u8; 4];
             enc_len.copy_from_slice(&self.rx[..4]);
-            let len = aead.open_length(&enc_len, self.recv_seq)? as usize;
+            let cipher_seq = if crypt::uses_seq_nonce(self.cipher_in_name) {
+                self.recv_seq
+            } else {
+                self.cipher_in_count
+            };
+            let len = aead.open_length(&enc_len, cipher_seq)? as usize;
             if len < 1 + proto::MIN_PADDING || len > proto::MAX_PACKET {
                 return Err(KError::InvalidArgument);
             }
@@ -373,9 +405,10 @@ impl Connection {
                 return Ok(None);
             }
             let record = self.rx[..total].to_vec();
-            let payload = aead.open(&record, self.recv_seq)?;
+            let payload = aead.open(&record, cipher_seq)?;
             self.rx.drain(0..total);
             self.recv_seq = self.recv_seq.wrapping_add(1);
+            self.cipher_in_count = self.cipher_in_count.wrapping_add(1);
             Ok(Some(payload))
         } else {
             if self.rx.len() < 4 {
@@ -434,8 +467,8 @@ impl Connection {
         }
         w.put_name_list(&[kex::KEX_NAME, kex::KEX_NAME_ALIAS])
             .put_name_list(&[kex::HOSTKEY_NAME])
-            .put_name_list(&[crypt::CIPHER_NAME])
-            .put_name_list(&[crypt::CIPHER_NAME])
+            .put_name_list(&crypt::CIPHER_LIST)
+            .put_name_list(&crypt::CIPHER_LIST)
             .put_name_list(&[])
             .put_name_list(&[])
             .put_name_list(&["none"])
@@ -447,7 +480,7 @@ impl Connection {
         w.into_bytes()
     }
 
-    fn negotiate(&self, client_kexinit: &[u8]) -> KResult<()> {
+    fn negotiate(&mut self, client_kexinit: &[u8]) -> KResult<()> {
         let mut r = Reader::new(client_kexinit);
         let _msg = r.get_u8()?;
         let _cookie = {
@@ -463,13 +496,27 @@ impl Connection {
         let kex_ok = kex_algs
             .iter()
             .any(|a| a == kex::KEX_NAME || a == kex::KEX_NAME_ALIAS);
-        let enc_ok = enc_c2s.iter().any(|a| a == crypt::CIPHER_NAME)
-            && enc_s2c.iter().any(|a| a == crypt::CIPHER_NAME);
-        if kex_ok && enc_ok {
-            Ok(())
-        } else {
-            Err(KError::NotSupported)
+        if !kex_ok {
+            return Err(KError::NotSupported);
         }
+
+        // Pick the client's first choice that this server also offers, per
+        // direction. A client that supports only AES-GCM (which is what a
+        // desktop SFTP client does) now finds a match instead of being told the
+        // algorithms do not overlap.
+        let pick = |client: &[alloc::string::String]| -> Option<&'static str> {
+            for name in crypt::CIPHER_LIST.iter() {
+                if client.iter().any(|a| a == name) {
+                    return Some(name);
+                }
+            }
+            None
+        };
+        let c2s = pick(&enc_c2s).ok_or(KError::NotSupported)?;
+        let s2c = pick(&enc_s2c).ok_or(KError::NotSupported)?;
+        self.cipher_in_name = c2s;
+        self.cipher_out_name = s2c;
+        Ok(())
     }
 
     fn handle_packet(&mut self, payload: &[u8], host: &HostKey) -> KResult<()> {
@@ -575,16 +622,46 @@ impl Connection {
         let nk = nk.into_bytes();
         self.send_packet(&nk)?;
 
-        let mut c_key = [0u8; 64];
-        let mut d_key = [0u8; 64];
-        kex::derive_key(&kx.k_mpint, &kx.h, b'C', &session_id, &mut c_key);
-        kex::derive_key(&kx.k_mpint, &kx.h, b'D', &session_id, &mut d_key);
-        self.enc_in = Some(Aead::new(&c_key));
-        self.enc_out = Some(Aead::new(&d_key));
+        // RFC 4253 section 7.2 derives four values per direction pair: A and B
+        // are the IVs, C and D the encryption keys. chacha20-poly1305 takes its
+        // nonce from the packet sequence number and needs no IV, while AES-GCM
+        // needs a 12-octet one, so the lengths come from the negotiated cipher
+        // rather than being fixed.
+        let in_klen = crypt::key_len(self.cipher_in_name);
+        let out_klen = crypt::key_len(self.cipher_out_name);
+        let in_ivlen = crypt::iv_len(self.cipher_in_name);
+        let out_ivlen = crypt::iv_len(self.cipher_out_name);
+
+        let mut c_key = alloc::vec![0u8; in_klen];
+        let mut d_key = alloc::vec![0u8; out_klen];
+        let mut a_iv = alloc::vec![0u8; in_ivlen];
+        let mut b_iv = alloc::vec![0u8; out_ivlen];
+        if in_klen > 0 {
+            kex::derive_key(&kx.k_mpint, &kx.h, b'C', &session_id, &mut c_key);
+        }
+        if out_klen > 0 {
+            kex::derive_key(&kx.k_mpint, &kx.h, b'D', &session_id, &mut d_key);
+        }
+        if in_ivlen > 0 {
+            kex::derive_key(&kx.k_mpint, &kx.h, b'A', &session_id, &mut a_iv);
+        }
+        if out_ivlen > 0 {
+            kex::derive_key(&kx.k_mpint, &kx.h, b'B', &session_id, &mut b_iv);
+        }
+
+        let enc_in = Cipher::new(self.cipher_in_name, &c_key, &a_iv)?;
+        let enc_out = Cipher::new(self.cipher_out_name, &d_key, &b_iv)?;
+        self.enc_in = Some(enc_in);
+        self.enc_out = Some(enc_out);
         c_key.zeroize();
         d_key.zeroize();
+        a_iv.zeroize();
+        b_iv.zeroize();
 
         self.out_encrypted = true;
+        // New keys start their own invocation counters.
+        self.cipher_in_count = 0;
+        self.cipher_out_count = 0;
 
         self.awaiting_client_newkeys = true;
         Ok(())

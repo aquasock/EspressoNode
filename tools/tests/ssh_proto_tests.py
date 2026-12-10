@@ -190,5 +190,92 @@ class TestBinaryPacket(unittest.TestCase):
             parse_packet(bad)
 
 
+# --- Selección de cifrado y nonce AES-GCM (espejo de crypt.rs) --------------
+#
+# La criptografía en sí se valida por interoperabilidad en hardware, no aquí.
+# Lo que sí es lógica pura, y donde un error real ya costó una iteración de
+# placa, es la REGLA del nonce: `chacha20-poly1305@openssh.com` toma el nonce del
+# número de secuencia SSH, mientras que AES-GCM avanza su propio contador de
+# invocación sólo por paquete cifrado (RFC 5647 §7.1), de modo que los paquetes
+# de texto claro del intercambio de claves no cuentan.
+
+CIPHER_LIST = [
+    "chacha20-poly1305@openssh.com",
+    "aes128-gcm@openssh.com",
+    "aes256-gcm@openssh.com",
+]
+
+
+def pick_cipher(client_offer):
+    """Primer cifrado del servidor que el cliente también ofrece, o None."""
+    for name in CIPHER_LIST:
+        if name in client_offer:
+            return name
+    return None
+
+
+def uses_seq_nonce(name):
+    return name == "chacha20-poly1305@openssh.com"
+
+
+def gcm_nonce(iv, count):
+    """IV de 12 bytes con el contador de 8 bytes avanzado `count` veces."""
+    base = int.from_bytes(iv[4:12], "big")
+    advanced = (base + count) % (1 << 64)
+    return iv[0:4] + advanced.to_bytes(8, "big")
+
+
+class CipherSelectionTests(unittest.TestCase):
+    def test_cliente_solo_aes_negocia_aes(self):
+        # Lo que ofrece un cliente de escritorio que no implementa chacha.
+        self.assertEqual(
+            pick_cipher(["aes128-gcm@openssh.com"]), "aes128-gcm@openssh.com"
+        )
+
+    def test_cliente_solo_chacha(self):
+        self.assertEqual(
+            pick_cipher(["chacha20-poly1305@openssh.com"]),
+            "chacha20-poly1305@openssh.com",
+        )
+
+    def test_preferencia_del_servidor_manda(self):
+        # El cliente ofrece AES primero, pero el servidor prefiere chacha y
+        # ambos soportan los dos.
+        offered = ["aes256-gcm@openssh.com", "chacha20-poly1305@openssh.com"]
+        self.assertEqual(pick_cipher(offered), "chacha20-poly1305@openssh.com")
+
+    def test_sin_interseccion_es_none(self):
+        self.assertIsNone(pick_cipher(["aes256-ctr", "aes192-ctr"]))
+        self.assertIsNone(pick_cipher([]))
+
+    def test_chacha_usa_secuencia_y_gcm_no(self):
+        self.assertTrue(uses_seq_nonce("chacha20-poly1305@openssh.com"))
+        self.assertFalse(uses_seq_nonce("aes128-gcm@openssh.com"))
+        self.assertFalse(uses_seq_nonce("aes256-gcm@openssh.com"))
+
+
+class GcmNonceTests(unittest.TestCase):
+    IV = bytes(range(12))
+
+    def test_primer_paquete_usa_el_iv_tal_cual(self):
+        self.assertEqual(gcm_nonce(self.IV, 0), self.IV)
+
+    def test_avanza_un_contador_por_paquete(self):
+        self.assertEqual(
+            gcm_nonce(self.IV, 1), self.IV[0:4] + (int.from_bytes(self.IV[4:12], "big") + 1).to_bytes(8, "big")
+        )
+
+    def test_campo_fijo_no_cambia(self):
+        self.assertEqual(gcm_nonce(self.IV, 1000)[0:4], self.IV[0:4])
+
+    def test_acarreo_dentro_del_contador(self):
+        # IV con el contador al máximo: avanzar desborda sólo el contador de 8
+        # bytes, que es lo que el campo fijo debe absorber.
+        iv = b"\x01\x02\x03\x04" + b"\xff" * 8
+        n = gcm_nonce(iv, 1)
+        self.assertEqual(n[0:4], b"\x01\x02\x03\x04")
+        self.assertEqual(n[4:12], b"\x00" * 8)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
