@@ -487,6 +487,81 @@ impl Fat32Inner {
         self.write_cluster(cluster, within, entry)
     }
 
+    /// Finds a directory entry by name, matching the long name or the 8.3 alias.
+    ///
+    /// Returns the offset of the long-name run that precedes it (equal to the short
+    /// offset when there is none), the short entry's offset, and the entry itself.
+    /// The run start is what a caller needs to delete: the fragments belong to this
+    /// entry and would otherwise be adopted by the next file in the directory.
+    fn find_entry(
+        &self,
+        dir: u32,
+        name: &str,
+    ) -> KResult<Option<(u64, u64, [u8; DIR_ENTRY_LEN])>> {
+        let mut off = 0u64;
+        let mut run_start: Option<u64> = None;
+        let mut lfn = LfnBuf::new();
+        loop {
+            let entry = match self.read_dirent(dir, off)? {
+                Some(e) => e,
+                None => return Ok(None),
+            };
+            let here = off;
+            off += DIR_ENTRY_LEN as u64;
+            if entry[DIR_NAME] == DIR_ENTRY_END {
+                return Ok(None);
+            }
+            if entry[DIR_NAME] == DIR_ENTRY_FREE {
+                run_start = None;
+                lfn.reset();
+                continue;
+            }
+            let attr = entry[DIR_ATTR];
+            if attr == ATTR_LFN {
+                if run_start.is_none() {
+                    run_start = Some(here);
+                }
+                lfn.push(&entry);
+                continue;
+            }
+            if attr & ATTR_VOLUME_ID != 0 {
+                run_start = None;
+                lfn.reset();
+                continue;
+            }
+            let long = lfn.name();
+            let alias = short_name(&entry);
+            let matches = long
+                .as_ref()
+                .map(|l| l.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+                || alias.eq_ignore_ascii_case(name);
+            if matches {
+                return Ok(Some((run_start.unwrap_or(here), here, entry)));
+            }
+            run_start = None;
+            lfn.reset();
+        }
+    }
+
+    /// Marks a long-name run and its short entry free, oldest fragment first.
+    fn free_dirent_run(&self, dir: u32, first_off: u64, short_off: u64) -> KResult<()> {
+        let mut o = first_off;
+        loop {
+            let mut e = match self.read_dirent(dir, o)? {
+                Some(e) => e,
+                None => return Err(KError::Corrupt),
+            };
+            e[DIR_NAME] = DIR_ENTRY_FREE;
+            self.write_dirent(dir, o, &e)?;
+            if o >= short_off {
+                break;
+            }
+            o += DIR_ENTRY_LEN as u64;
+        }
+        Ok(())
+    }
+
     /// Writes the dot and dot-dot entries into a freshly zeroed directory cluster.
     ///
     /// `self_cluster` is the new directory's own first cluster; `parent` is what
@@ -1328,6 +1403,77 @@ impl Inode for FatInode {
             String::from(name),
             Some((dir, off)),
         ))
+    }
+
+    /// Renames a child of this directory.
+    ///
+    /// FAT has no rename primitive: this copies the directory entry to a new name
+    /// and then deletes the old one, and no ordering makes that atomic. The two
+    /// possible interruptions are not equally bad, so the NEW entry is published
+    /// first and the old one deleted second. A crash between them leaves two names
+    /// sharing one cluster chain, which a checker reports as a cross-link and can
+    /// repair, and the data stays readable under both names. Deleting first would
+    /// orphan the chain instead, and the file would be gone.
+    ///
+    /// Everything that describes the data -- first cluster, size, attributes,
+    /// timestamps -- is copied from the old entry, so this moves the name and
+    /// nothing else.
+    fn rename_child(&self, old_name: &str, new_name: &str) -> KResult<()> {
+        if !self.is_dir {
+            return Err(KError::NotADirectory);
+        }
+        if old_name.eq_ignore_ascii_case(new_name) {
+            // Nothing to move. A case-only change lives in the NT reserved byte and
+            // is a real operation on FAT, but it is not worth a separate path until
+            // something needs it.
+            return Ok(());
+        }
+
+        let _g = self.fs.lock.lock();
+        let dir = self.live().0;
+
+        let (old_run, old_short, entry) = match self.fs.find_entry(dir, old_name)? {
+            Some(v) => v,
+            None => return Err(KError::NotFound),
+        };
+        if entry[DIR_ATTR] & ATTR_DIRECTORY != 0 {
+            // Renaming a directory would also have to rewrite the dot-dot of every
+            // child. Refusing beats doing half of that.
+            return Err(KError::NotSupported);
+        }
+        if self.fs.find_entry(dir, new_name)?.is_some() {
+            return Err(KError::AlreadyExists);
+        }
+
+        // Collisions are checked against the 8.3 names present, with the old entry's
+        // own name removed: renaming a file must not count as colliding with itself.
+        let mut taken = self.short_names()?;
+        let old_alias = short_name(&entry);
+        if let Some(pos) = taken.iter().position(|t| t.eq_ignore_ascii_case(&old_alias)) {
+            taken.remove(pos);
+        }
+        let short = fat_names::short_name_for(new_name, &taken);
+        let lfn = fat_names::lfn_entries(new_name, &short);
+
+        self.fs.mark_dirty()?;
+
+        // Publish the new name first.
+        let at = self.fs.find_free_run(dir, lfn.len() + 1)?;
+        let mut off = at;
+        for e in lfn.iter() {
+            self.fs.write_dirent(dir, off, e)?;
+            off += DIR_ENTRY_LEN as u64;
+        }
+        let mut fresh = entry;
+        fresh[..DIR_NAME + 11].copy_from_slice(&short.name);
+        fresh[DIR_NTRES] = short.ntres;
+        self.fs.write_dirent(dir, off, &fresh)?;
+
+        // Then drop the old name and its long-name run.
+        self.fs.free_dirent_run(dir, old_run, old_short)?;
+
+        self.fs.mark_clean()?;
+        Ok(())
     }
 
     /// Removes a file from this directory.

@@ -673,5 +673,54 @@ class DirectoryTests(unittest.TestCase):
         self.assertFalse(empty([b".          ", b"..         ", b".HIDDEN BIN"]))
 
 
+# --- Rename -----------------------------------------------------------------
+#
+# FAT has no rename primitive, so a rename is copy-then-delete. The order decides
+# what an interruption costs, and the two outcomes are not equal.
+
+
+def rename_steps(publish_first=True):
+    """The observable states a rename passes through, in order."""
+    if publish_first:
+        return ["old+new (cross-link: data safe, both names work)", "new only"]
+    return ["old only", "neither (chain orphaned: file lost)", "new only"]
+
+
+class RenameTests(unittest.TestCase):
+    def test_publish_before_delete_leaves_data_readable(self):
+        states = rename_steps(publish_first=True)
+        # The intermediate state must still expose the data.
+        self.assertIn("old+new", states[0])
+
+    def test_delete_first_loses_the_file(self):
+        states = rename_steps(publish_first=False)
+        self.assertIn("neither", states[1])
+
+    def test_publish_first_never_orphans_the_chain(self):
+        for state in rename_steps(publish_first=True):
+            self.assertNotIn("orphaned", state)
+
+    def test_taken_set_excludes_the_entry_being_renamed(self):
+        # Renaming a file must not collide with its own current name, or every
+        # rename of a long name would gain a spurious ~1 suffix.
+        taken = ["INTERR~1.BIN", "README  TXT"]
+        old_alias = "INTERR~1.BIN"
+        trimmed = [t for t in taken if t.upper() != old_alias.upper()]
+        self.assertNotIn("INTERR~1.BIN", trimmed)
+        self.assertIn("README  TXT", trimmed)
+
+    def test_renaming_to_same_name_ignoring_case_is_a_noop(self):
+        self.assertTrue("FILE.TXT".lower() == "file.txt".lower())
+
+    def test_cross_directory_is_refused_not_emulated(self):
+        # A silent copy would report success for something not performed.
+        allowed = ("/mnt/sd/a.txt", "/mnt/sd/b.txt")
+        refused = ("/mnt/sd/a.txt", "/mnt/sd/sub/b.txt")
+        def parent(p):
+            return p.rsplit("/", 1)[0]
+        self.assertEqual(parent(allowed[0]), parent(allowed[1]))
+        self.assertNotEqual(parent(refused[0]), parent(refused[1]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

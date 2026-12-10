@@ -111,6 +111,7 @@ rules:
 | Is BPB_FSInfo relative to the volume or the FAT | `FS-008` |
 | In what order may a FAT file be deleted safely | `FS-009` |
 | What must a new FAT directory start with | `FS-010` |
+| Why can a FAT rename not be atomic | `FS-011` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -163,6 +164,7 @@ FS-007: "FSInfo records a free-cluster count at offset 488 of the sector named i
 FS-008: "BPB_FSInfo is a sector number relative to the START OF THE VOLUME, not to the first FAT, so it is added to the partition LBA; adding it to the FAT LBA instead reads a sector inside FAT1, whose contents will not carry the FSInfo signatures, and a signature-guarded update then silently does nothing"
 FS-009: "Deletion in FAT is the mirror of creation: the directory entry must be unpublished before its chain is freed, because the reverse order leaves an entry naming clusters the FAT calls free, which a later allocation hands to another file, whereas the safe order costs only orphaned clusters that a checker reclaims"
 FS-010: "A FAT directory owns a cluster like a file does, and its entry must name that cluster; it begins with two 11-byte entries, dot pointing at itself and dot-dot at its parent, where a child of the root stores zero rather than the root's cluster number because the root has no parent entry"
+FS-011: "FAT has no rename operation, so a rename writes a new directory entry describing the same clusters and then deletes the old one; the order is chosen so an interruption leaves two names sharing one chain, which a checker repairs, rather than an orphaned chain, which loses the file"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -584,6 +586,21 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/fs/fat32.rs: create's directory branch, write_dir_dots and dotdot_target"
     - "Measurement on this bench 2026-12-10 (core-log entry 23)"
   verification: "Confirmed on hardware. Three levels of directory were created and each level listed correctly from its parent, a file written inside the innermost directory read back intact, rmdir refused a directory holding a child and refused one holding a file, and rmdir succeeded on an empty one. The cluster-0 defect was found by exactly that test rather than by reading: root-level mkdir appeared to succeed while nested mkdir failed, and fsck later attributed the two leaked clusters to directories created by that build whose entries named cluster 0, since a later rmdir read cluster 0 and the free path treats 0 as nothing to free. fsck on the resulting volume reported no cross-link and no duplicate entry across the three-level tree, and its free-cluster arithmetic reconciled exactly with the kernel's once its own pending repairs were accounted for."
+- record_id: FS-011
+  kind: PROTOCOL
+  topic_id: FS
+  title: "A FAT rename is copy-then-delete, and the order decides what is lost"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "FAT provides no rename operation. Changing a file's name means writing a new directory entry that describes the same data and then removing the old one, so the two states before, between and after are the only ones available: the old name alone, both names, and the new name alone. No ordering reaches the last state from the first without passing through the middle, so a rename cannot be made atomic on this filesystem."
+  consequence: "The middle state is chosen rather than avoided. kernel/src/fs/fat32.rs publishes the new entry first and deletes the old second, because the two possible interruptions are not equally bad: an interruption after the new entry exists leaves two names sharing one cluster chain, which a checker reports as a cross-link and can repair, with the data still readable under both names, whereas deleting first would orphan the chain and lose the file entirely. Everything describing the data -- first cluster, size, attributes, timestamps -- is copied from the old entry, so a rename moves the name and nothing else. Two further constraints are deliberate: the entry being renamed is excluded from its own collision set, or every rename to a similar name would gain a spurious numeric suffix, and renames between directories are refused with an unsupported-operation status rather than silently performed, because a client that asked to move a file must not be told it succeeded."
+  sources:
+    - "Microsoft FAT32 file system specification: directory entries as the only naming structure, and the absence of a rename operation"
+    - "kernel/src/fs/fat32.rs: FatInode::rename_child, find_entry and free_dirent_run"
+    - "kernel/src/vfs/mod.rs: rename, which requires both paths to share a normalised parent"
+    - "Measurement on this bench 2026-12-10 (core-log entry 24)"
+  verification: "Confirmed on hardware. A 600-byte file with a long name was renamed to a different long name, the old name disappeared, and the content hash was unchanged. A file was renamed from a short name to a long one and a new file created immediately afterwards; the new file took its own name correctly, which is the test for orphaned long-name fragments, since a fragment left behind by the rename would have been adopted by the next entry. Renaming onto an existing name was refused and the target was untouched, renaming across directories was refused and the file stayed where it was, and a rename inside a subdirectory worked. Filesystem checking on the resulting volume reported no cross-link and no duplicate entry."
+
 
 
 

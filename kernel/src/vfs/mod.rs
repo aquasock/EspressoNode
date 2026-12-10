@@ -812,13 +812,20 @@ pub fn rename(old_path: &str, new_path: &str) -> KResult<()> {
     if !Arc::ptr_eq(&fs_old, &fs_new) {
         return Err(KError::NotSupported);
     }
-    let (old_parent_path, _) = mount::split_parent(&old_norm)?;
-    let (new_parent_path, _) = mount::split_parent(&new_norm)?;
-    let old_parent = mount::resolve(old_parent_path)?;
-    let new_parent = mount::resolve(new_parent_path)?;
-    check_dir_write_perm(&old_parent)?;
-    check_dir_write_perm(&new_parent)?;
-    fs_old.rename(&rel_old, &rel_new)
+    let (old_parent_path, old_name) = mount::split_parent(&old_norm)?;
+    let (new_parent_path, new_name) = mount::split_parent(&new_norm)?;
+    // Same directory only. A move between directories needs no extra ordering risk,
+    // but refusing it keeps this small, and a refusal is honest where a silent
+    // cross-directory copy would not be. The comparison is on the normalised paths,
+    // which is reliable; inode identity is not, since FAT builds a fresh inode per
+    // lookup.
+    if old_parent_path != new_parent_path {
+        return Err(KError::NotSupported);
+    }
+    let parent = mount::resolve(old_parent_path)?;
+    check_dir_write_perm(&parent)?;
+    let _ = (&fs_old, &fs_new, rel_old, rel_new);
+    parent.rename_child(old_name, new_name)
 }
 
 pub fn flock(fd: Fd, operation: u32) -> KResult<()> {

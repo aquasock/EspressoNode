@@ -173,6 +173,15 @@ pub trait Inode: Send + Sync {
         Err(KError::NotADirectory)
     }
 
+    /// Renames a child of this directory to another name in the same directory.
+    ///
+    /// Takes names rather than paths because the caller has already resolved the
+    /// parent, and because a same-directory rename is the only form FAT can perform
+    /// without inventing an ordering that loses data.
+    fn rename_child(&self, _old_name: &str, _new_name: &str) -> KResult<()> {
+        Err(KError::NotSupported)
+    }
+
     /// Removes a subdirectory from this directory, which must be empty.
     ///
     /// Separate from `unlink` because the emptiness rule belongs to the

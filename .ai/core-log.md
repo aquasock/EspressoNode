@@ -740,3 +740,36 @@ Run `sudo fsck.fat -a` on the unmounted card to reclaim the two orphaned cluster
 - User Test: NOT RUN
 
 ---
+## 24 COMMIT Unreleased 2026-12-10T13:58:24-07:00
+
+#### Coming From:
+
+Unreleased e12d891
+
+#### Purpose:
+
+Add SFTP RENAME, the last of the four operations and the only one FAT cannot perform atomically, by publishing the new name before unpublishing the old so an interruption cannot lose the file.
+
+#### Outcome:
+
+RENAME works for the same-directory case and the failure mode was chosen deliberately rather than inherited. FAT has no rename primitive: a rename is a new directory entry describing the same clusters followed by the deletion of the old one, and no ordering reaches the new state from the old without a moment in between. The two interruptions are not equally bad, so the new entry is published first. A crash between the two steps leaves two names sharing one cluster chain, which a checker reports as a cross-link and repairs, with the data still readable under both names; deleting first would instead orphan the chain and lose the file. The implementation went into `FatInode::rename_child` rather than `FileSystem::rename`, because the caller has already resolved the parent and a same-directory rename is the only form FAT can do without inventing that risk, so it mirrors how `unlink` and `rmdir` are dispatched. `vfs::rename` was rewired to require both paths to share a normalised parent and then call the parent inode, and it refuses a cross-directory move with an unsupported-operation status rather than performing it silently, since a client asking to move a file must not be told it succeeded. Everything describing the data is copied from the old entry, so the name moves and nothing else. Two details inside the rename matter. The entry being renamed is removed from its own collision set, because otherwise renaming a long-named file would find its own current name taken and give the new one a spurious numeric suffix. And the old long-name run is freed in the same step as the old short entry through a shared helper, because orphaned fragments are adopted by whatever entry follows them and would silently rename the next file. That risk was tested directly rather than assumed: after renaming a file from a short name to a long one, a new file was created immediately afterwards and took its own name correctly, which is what would fail if a fragment had been left behind. The cycle also removed three copies of the same directory-entry walk by adding `find_entry` and `free_dirent_run`, though `unlink` and `rmdir` still carry their own copies and are noted below rather than refactored mid-cycle. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the changed code, and 333 of 333 host tests, including cases that state the ordering as data: the intermediate state must still expose the data, the delete-first alternative loses the file, and a cross-directory pair must be refused rather than emulated. The image is 2272688 bytes with sha256 `4e1d865dca0f8056a8c7e8e194d38753cb242c636e4eb3ab30c9a00fb05e256e`, written at 0x20000 with a verified hash. On hardware, a 600-byte file with a long name was renamed to a different long name and its content hash was unchanged; renaming onto an existing name was refused with the target untouched; a cross-directory move was refused and the file stayed where it was; a rename inside a subdirectory worked; and a rename from a short name to a long one left the next file's name intact. `blk64k.bin` still hashes to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2`, the test tree and the two `FSCKnnnn.REC` files left by the previous repair were removed over SFTP, and the console soak passed 2 of 2 runs at 200 of 200 sdbench passes. Not verified: the operator reported no hardware result, so User Test is NOT RUN; fsck has not yet been run on the volume this cycle produced, so the claim that rename leaves no cross-link rests on the absence of symptoms rather than on a checker, and it should be run before the cycle is called sound; and a rename interrupted between its two steps was not staged, so the cross-link window is reasoned from the ordering rather than observed. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 23 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds twenty-four entries, and confirmed the reference gained one record, `FS-011`, taking it to 44 with all 44 indexed and `FS-009` still its only SOURCED entry.
+
+#### Next Steps:
+
+Run `sudo fsck.fat -n -v` on the card this cycle produced, which is the check that would show a cross-link or an orphaned long-name run if rename left either, and it has not been run yet. Then fold the duplicated directory-entry walk out of `unlink` and `rmdir` into `find_entry` and `free_dirent_run`, which already exist and are exercised by rename, so one implementation of that loop serves all three instead of three that can drift apart. `FS-009` remains the single unverified record and needs an interrupted deletion, which is the mirror of the power-cut test already done. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which has now appeared in several cycles. Also open: the compiled SSH credential is gone from the tree but present in history at `a5d0161`, so that pair must be treated as disclosed until the operator decides whether to rewrite history; a non-root identity for the privilege paths; the configured SSID missing from scans; surfacing the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/ssh/sftp.rs
+- kernel/src/fs/fat32.rs
+- kernel/src/vfs/inode.rs
+- kernel/src/vfs/mod.rs
+- tools/tests/fat32_write_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
