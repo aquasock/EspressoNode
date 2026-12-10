@@ -104,6 +104,8 @@ rules:
 | Why did a large SSH packet hang the connection | `API-010` |
 | In what order may a FAT file be written safely | `FS-004` |
 | What does the FAT32 dirty bit mean, and who maintains it | `FS-005` |
+| Why do two different filenames collide on disk | `FS-006` |
+| Must the FSInfo free-cluster count be maintained | `FS-007` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -151,6 +153,8 @@ SSH-005: "RFC 4253 section 7.1 selects the first algorithm on the CLIENT's name-
 API-010: "An SSH reassembly buffer must hold at least one whole packet, because a receiver cannot consume a partial packet and will stop reading once its buffer is full, so a limit smaller than the largest packet a peer may send deadlocks that connection with the TCP receive buffer full"
 FS-004: "FAT has no journal, so write order is the only crash safety: a chain and its data must be on the card before the directory entry that publishes the file, which makes an interruption cost orphaned clusters -- reclaimed by fsck -- instead of a directory entry pointing into free space, which a PC would cross-link with later allocations"
 FS-005: "In FAT32 the clean-shutdown flag is bit 31 of the FAT entry for cluster 1, alongside a hard-error bit at bit 30: cleared means the volume was not unmounted cleanly and a checker should verify it, and Linux's vfat driver clears it on an rw mount and restores it on unmount, so a mounted card reads as dirty"
+FS-006: "Uniqueness in a FAT directory is a property of the 11-byte 8.3 name, not the long name: two long names that differ only past the point where the short name is truncated reduce to the same 8.3 name, and a directory then holds two entries with identical short names, which fsck reports as a duplicate directory entry and resolves by renaming one to FSCK0000.000"
+FS-007: "FSInfo records a free-cluster count at offset 488 of the sector named in BPB_FSInfo, behind the lead signature 0x41615252 and the structure signature 0x61417272 at offset 484; 0xFFFFFFFF means unknown, and a writer that allocates without decrementing it leaves a summary that every checker reports as wrong"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -529,6 +533,37 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/fs/fat32.rs: set_fat_entry preserving the top four bits of every entry it writes"
     - "Measurement on this bench 2026-12-10 (core-log entry 16)"
   verification: "Confirmed on hardware and then attributed with care. After the operator mounted the card read-write and ran `fsck.fat -n -v` on it, fsck reported 'Dirty bit is set. Fs was not properly unmounted' and removed the bit in its working copy only, since -n makes no changes. Because the volume was mounted at the time, the flag is explained by Linux's own rw mount rather than by the board, and this bench cannot tell the two apart while it is mounted: the disambiguating step is to unmount and repeat the check, which was not done. What is independently established from the code is that this kernel never writes the flag, so the gap described in consequence exists regardless of what set the bit in this particular observation. Revised 2026-12-10 (core-log entry 17): the gap is closed and both directions were then measured on hardware. A card found DIRTY at mount read clean after a completed upload and close, and a card found clean read DIRTY after an upload was cut off by a board reset partway through, with the partial file left at its truncated length. That is the whole mechanism demonstrated: the mark precedes the write, and only a successful close clears it."
+
+- record_id: FS-006
+  kind: PROTOCOL
+  topic_id: FS
+  title: "Uniqueness in FAT is on the 8.3 name, so long names can collide on disk"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "Every directory entry carries an 11-byte short name, and an optional run of preceding long-name entries that a reader prefers when present. Uniqueness is defined over the short name: two long names that differ only beyond the character where the short name is truncated produce the same 8.3 name, and both entries then occupy the directory with identical short names. fsck reports this as a duplicate directory entry and repairs it by renaming one to FSCK0000.000, so the data survives but the name is lost."
+  consequence: "A writer must therefore test collisions against the short names actually present, not against the long names it can read back. kernel/src/fs/fat32.rs compared a candidate 8.3 name against the long names from `readdir`, which never match when a long name exists, so collision detection was dead for any file needing a numbered suffix: the first interrupted.bin became INTERR~1.BIN and interrupted2.bin became INTERR~1.BIN too. `FatInode::short_names` now reads the 8.3 names straight out of the directory entries and the whole read-then-write happens under one lock, so two concurrent creations cannot both see a name free. The general rule for this filesystem is that any uniqueness check has to be made against the form the check will be enforced in."
+  sources:
+    - "Microsoft FAT32 file system specification: the 8.3 directory entry name field, long-name entries, and name uniqueness"
+    - "fsck.fat 4.2 on this bench: its report of a duplicate directory entry and the FSCK0000.000 rename"
+    - "kernel/src/fs/fat32.rs: short_name, short_names, and FatInode::create"
+    - "Measurement on this bench 2026-12-10 (core-log entry 18)"
+  verification: "Found by running fsck.fat on a card this kernel had written, which reported /interrupted.bin as a duplicate directory entry with two sizes, and renamed the second to FSCK0000.000. The two names were reproduced in isolation: short_name_for('interrupted.bin') and short_name_for('interrupted2.bin') both yield INTERR~1.BIN, because both bases truncate to INTERRU before the ~1 suffix. After the fix, three files in the same family created in sequence took INTERR~2.BIN, INTERR~3.BIN and INTERR~4.BIN, and fsck on the resulting card reported no duplicate for any of them, flagging only the original pair written by the defective build, which remains on the card as unrepaired evidence."
+
+- record_id: FS-007
+  kind: PROTOCOL
+  topic_id: FS
+  title: "FSInfo carries a free-cluster hint that a writer must maintain"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "The sector named by BPB_FSInfo holds an FSInfo structure: lead signature 0x41615252 at offset 0, a structure signature 0x61417272 at offset 484, and the last known free-cluster count at offset 488. The count is a hint rather than authority, and the value 0xFFFFFFFF means unknown. A volume whose count drifts is still mountable and its data still readable, but every checker that compares the hint against reality reports the difference."
+  consequence: "kernel/src/fs/fat32.rs allocates clusters without touching this count, so it drifted one cluster low per interrupted or misattributed allocation and fsck reported 'Free cluster summary wrong' on every run. `Fat32Inner::fsinfo_account` now decrements it by one per allocated cluster, after checking both signatures so a volume without a real FSInfo is left alone, and it leaves an unknown count unknown rather than inventing a number. The maintenance is deliberately best effort: a card that will not accept the write is still correct, and failing an allocation over a stale hint would be worse than the hint. Only the primary copy is updated, which the specification treats as the one that counts."
+  sources:
+    - "Microsoft FAT32 file system specification: FSInfo sector, the two signatures, the free-cluster count and the unknown value"
+    - "fsck.fat 4.2 on this bench: its 'Free cluster summary wrong (3905165 vs. really 3905166)' report and its automatic correction"
+    - "kernel/src/fs/fat32.rs: fsinfo_account, BPB_FSINFO, and the call from alloc_cluster"
+    - "Measurement on this bench 2026-12-10 (core-log entry 18)"
+  verification: "Measured by the size of the discrepancy rather than its presence, since a stale count from before the fix cannot be repaired by the fix. Before, fsck reported the summary one cluster low. After the fix, two files totalling four clusters were written and the discrepancy stayed at exactly one: the computed usage rose from 82 to 86 clusters while FSInfo's count of used clusters rose from 87 to 91, and fsck independently reported 86 clusters in use with a summary one low. Had the decrement not been happening, four allocations would have widened the gap to five. The remaining single-cluster error predates the fix and would need fsck.fat -a to correct."
+
 
 
 

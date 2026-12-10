@@ -40,6 +40,7 @@ const BPB_FAT_SZ_32: usize = 36;
 const BPB_ROOT_CLUS: usize = 44;
 const BPB_VOL_LABEL: usize = 71;
 const BPB_FS_TYPE: usize = 82;
+const BPB_FSINFO: usize = 48;
 const SIG_OFF: usize = 510;
 const SIG_VAL: u16 = 0xAA55;
 
@@ -84,6 +85,10 @@ struct Geometry {
     data_lba: u32,
     /// Total clusters; used for capacity and for bound checks.
     cluster_count: u32,
+    /// Sector holding the FSInfo structure, from the BPB. Zero means the volume
+    /// declares none, in which case the free-cluster summary cannot be kept and
+    /// nothing tries to.
+    fsinfo_sector: u32,
 }
 
 /// The volume, behind an Arc so every inode can reach it.
@@ -179,6 +184,7 @@ impl Fat32Inner {
             return Err(KError::Corrupt);
         }
 
+        let fsinfo_sector = le16(&bpb, BPB_FSINFO) as u32;
         let fat_lba = part_lba + rsvd_secs;
         let data_lba = fat_lba + num_fats * fat_size;
         let data_secs = tot_sec.saturating_sub(rsvd_secs + num_fats * fat_size);
@@ -229,6 +235,7 @@ impl Fat32Inner {
                 root_cluster,
                 data_lba,
                 cluster_count,
+                fsinfo_sector,
             },
             lock: Mutex::new(()),
             alloc_hint: Mutex::new(2),
@@ -361,6 +368,7 @@ impl Fat32Inner {
                     self.set_fat_entry(prev, cluster)?;
                 }
                 *hint = cluster + 1;
+                self.fsinfo_account(1);
                 return Ok(cluster);
             }
             cluster += 1;
@@ -515,6 +523,42 @@ impl Fat32Inner {
         }
     }
 
+    /// Decrements the FSInfo free-cluster summary after `n` allocations.
+    ///
+    /// FSInfo is a hint, not authoritative: 0xFFFFFFFF means "unknown". It is
+    /// kept because a volume whose summary drifts makes every checker complain,
+    /// and the summary was in fact wrong by one cluster after this kernel's first
+    /// interrupted upload. Only the primary copy is written, which is what the
+    /// specification calls the one that counts; the backup is refreshed at the
+    /// next clean state.
+    fn fsinfo_account(&self, n: u32) {
+        // Best effort by design: a card that will not take the hint is still a
+        // correct filesystem, and failing an allocation over it would be worse
+        // than a stale summary.
+        let sec = self.geom.fsinfo_sector;
+        if sec == 0 {
+            return;
+        }
+        let lba = self.geom.fat_lba + sec;
+        let mut buf = [0u8; SECTOR_SIZE];
+        if sd::read_block(lba, &mut buf).is_err() {
+            return;
+        }
+        // The lead and struct signatures identify a real FSInfo structure; a
+        // volume that does not carry them has nothing to update.
+        if le32(&buf, 0) != 0x4161_5252 || le32(&buf, 484) != 0x6141_7272 {
+            return;
+        }
+        let free = le32(&buf, 488);
+        if free == 0xFFFF_FFFF {
+            // Already "unknown"; leave it that way rather than inventing a count.
+            return;
+        }
+        let updated = free.saturating_sub(n);
+        buf[488..492].copy_from_slice(&updated.to_le_bytes());
+        let _ = sd::write_block(lba, &buf);
+    }
+
     /// Republishes a file's first cluster and size into its directory entry.
     ///
     /// Called with the filesystem lock already held. The entry is read back and
@@ -665,6 +709,10 @@ fn read_volume_flags_at(fat_lba: u32) -> KResult<u32> {
     Ok(le32(&buf, within))
 }
 
+fn le16(buf: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([buf[at], buf[at + 1]])
+}
+
 fn le32(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
 }
@@ -713,6 +761,37 @@ impl FatInode {
             wstate: Mutex::new((cluster, size)),
             entry_loc,
         })
+    }
+
+    /// The 8.3 names present in this directory.
+    ///
+    /// Needed because an 8.3 name is what collides: two long names that differ
+    /// only past the eighth character reduce to the same short name, and the
+    /// directory then holds a duplicate. `readdir` cannot answer this, since it
+    /// returns the long name when one exists.
+    fn short_names(&self) -> KResult<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let first = self.live().0;
+        let mut off = 0u64;
+        loop {
+            let entry = match self.fs.read_dirent(first, off)? {
+                Some(e) => e,
+                None => break,
+            };
+            off += DIR_ENTRY_LEN as u64;
+            if entry[DIR_NAME] == DIR_ENTRY_END {
+                break;
+            }
+            if entry[DIR_NAME] == DIR_ENTRY_FREE {
+                continue;
+            }
+            let attr = entry[DIR_ATTR];
+            if attr == ATTR_LFN || attr & ATTR_VOLUME_ID != 0 {
+                continue;
+            }
+            out.push(short_name(&entry));
+        }
+        Ok(out)
     }
 
     /// Live first cluster and size, which the write path updates.
@@ -1005,20 +1084,16 @@ impl Inode for FatInode {
             return Err(KError::NotSupported);
         }
 
-        // Names already present, gathered before any lock is taken: readdir takes
-        // the filesystem lock itself and this Mutex is not reentrant.
-        let mut taken: Vec<String> = Vec::new();
-        let mut i = 0;
-        while let Some(e) = self.readdir(i)? {
-            taken.push(e.name);
-            i += 1;
-        }
-
-        let short = fat_names::short_name_for(name, &taken);
-        let lfn = fat_names::lfn_entries(name, &short);
         let (date, time) = fat_names::fat_datetime(wall_clock_secs());
 
         let _g = self.fs.lock.lock();
+        // The short names already present are read AND the entry is written under
+        // one lock, so two creations racing for the same name cannot both see it
+        // free and both take it.
+        let taken = self.short_names()?;
+        let short = fat_names::short_name_for(name, &taken);
+        let lfn = fat_names::lfn_entries(name, &short);
+
         // find_free_run can extend the directory chain, which is a structural
         // change, so the dirty mark has to precede it rather than the first write.
         self.fs.mark_dirty()?;

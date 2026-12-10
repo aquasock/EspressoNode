@@ -549,3 +549,33 @@ Run fsck against a card left dirty by an interrupted write, which is the one che
 - User Test: NOT RUN
 
 ---
+## 18 COMMIT Unreleased 2026-12-10T12:01:16-07:00
+
+#### Coming From:
+
+Unreleased ff55064
+
+#### Purpose:
+
+Fix the two defects fsck found in the write path, a duplicate 8.3 directory entry from collision detection that could never fire, and a free-cluster summary the kernel never maintained.
+
+#### Outcome:
+
+Both defects are fixed and both were verified on hardware, and the first is a genuine corruption bug rather than a cosmetic one. `FS-006`: uniqueness in a FAT directory is a property of the 11-byte 8.3 name, and `FatInode::create` was testing its candidate short name against the LONG names returned by `readdir`, which never match when a long name exists, so collision detection was dead for any file needing a numbered suffix. `interrupted.bin` and `interrupted2.bin` therefore both became `INTERR~1.BIN`, and fsck reported `/interrupted.bin` as a duplicate directory entry with two sizes before renaming one to `FSCK0000.000`. The fix reads the 8.3 names straight out of the directory entries through a new `FatInode::short_names`, and the read-then-write now happens under a single lock so two concurrent creations cannot both see a name free. `FS-007`: the FSInfo free-cluster summary at offset 488 was never touched, so it drifted and every checker reported it; `Fat32Inner::fsinfo_account` now decrements it once per allocated cluster, validates both structure signatures first so a volume without a real FSInfo is left alone, and leaves an unknown count at `0xFFFFFFFF` rather than inventing one, accepting failure silently because a card that will not take the hint is still a correct filesystem. Verification was built around the fact that a stale summary from before the fix cannot be repaired by the fix, so the measurement is the size of the discrepancy rather than its presence: two files totalling four clusters were written after the fix and the gap stayed at exactly one, where a missing decrement would have widened it to five, and fsck independently reported 86 clusters in use which is exactly the figure arrived at by summing file and directory chains. For the collision fix, three files in the same family were created in sequence and took `INTERR~2.BIN`, `INTERR~3.BIN` and `INTERR~4.BIN`, and fsck on the resulting card reported no duplicate for any of them, flagging only the original pair written by the defective build. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the changed code, and 311 of 311 host tests, including new cases that fail against the old logic: two names differing only past the eighth character must take different suffixes, and a run of similar long names must stay unique. Two host tests were added and the short-name suite now also covers the exact `interrupted` pair that hardware found, so the bug cannot return unnoticed. Not verified: the card was mounted read-write on the PC when fsck ran, which clears the clean-shutdown flag, so that run's "dirty bit is set" report is explained by the mount and says nothing about this kernel -- and I said the card had been unmounted before that run when in fact it had not, which is a false statement I am correcting here rather than leaving in the record. The dirty-bit behaviour itself remains covered by the boot-log tests recorded in entry 17. Also unverified: fsck was not run against a card left dirty by a genuine power cut, and the two clusters worth of duplicate entry damage on the card is real and unrepaired, since this kernel still has no DELETE. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 17 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds eighteen entries, and confirmed the reference gained exactly two records, `FS-006` and `FS-007`, each with its fast-lookup line and routing row, both marked VERIFIED, taking the reference to 40 records with all 40 indexed in order.
+
+#### Next Steps:
+
+Run `sudo fsck.fat -a` on the card with it unmounted, so the duplicate entry and the one-cluster summary error are actually repaired rather than merely reported, and so the volume stops carrying damage this kernel caused; after that a fresh fsck should report nothing. Then the operations entry 15 left out, each of which frees a chain that existing data depends on: DELETE, which is now also the only way to remove the test debris on the card, followed by TRUNCATE and overwrite, MKDIR and RMDIR, and RENAME. A genuine power-cut test remains the outstanding check on the write ordering in `FS-004`, which is still SOURCED for want of it, and would now be worth doing together with `Fat32::sync` marking the volume clean so an application that writes without closing also settles. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which the intermittent reachability seen repeatedly on 2026-12-10 may share a cause with. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, the cosmetic `rw` in `/proc/mounts`, the panel driver, the boot-sector and backup difference at offset 65 that predates this work, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/fs/fat32.rs
+- tools/tests/fat32_write_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

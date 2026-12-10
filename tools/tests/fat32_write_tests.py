@@ -270,6 +270,27 @@ class ShortNameTests(unittest.TestCase):
         self.assertNotEqual(render(first), render(second))
         self.assertEqual(render(second), "AVERYL~2.TXT")
 
+    def test_names_differing_past_eighth_still_collide(self):
+        # The bug fsck caught on hardware: "interrupted.bin" and
+        # "interrupted2.bin" both reduce to INTERR~1.BIN, so the second must take
+        # a different suffix. Collision detection has to compare SHORT names --
+        # comparing long names, as the first version did, never sees this.
+        first, _ = short_name_for("interrupted.bin")
+        second, _ = short_name_for("interrupted2.bin", [render(first)])
+        self.assertEqual(render(first), "INTERR~1.BIN")
+        self.assertNotEqual(render(first), render(second))
+        self.assertEqual(render(second), "INTERR~2.BIN")
+
+    def test_sequence_of_similar_long_names_is_unique(self):
+        taken = []
+        seen = set()
+        for n in ["interrupted.bin", "interrupted2.bin", "interrupted3.bin"]:
+            nm, _ = short_name_for(n, taken)
+            r = render(nm)
+            self.assertNotIn(r, seen, "duplicate short name %s" % r)
+            seen.add(r)
+            taken.append(r)
+
     def test_many_collisions_stay_unique(self):
         taken = []
         seen = set()
