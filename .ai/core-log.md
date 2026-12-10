@@ -99,3 +99,37 @@ Arm a real hardware watchdog in its own cycle, because `kernel/src/drivers/watch
 - User Test: PASS
 
 ---
+
+## 4 COMMIT Unreleased 2026-12-09T23:29:26-07:00
+
+#### Coming From:
+
+Unreleased cae8cd0
+
+#### Purpose:
+
+Arm the hardware watchdog so a board that stops feeding is reset by the timer itself, in its own cycle so that it could not mask whether entry 3's fix worked.
+
+#### Outcome:
+
+`kernel/src/drivers/watchdog.rs` now drives the RTC watchdog instead of only counting its own feeds: stage 0 is set to reset the system after a 10 s default, fed by the heartbeat task every 500 ms and by the boot sequence at each step whose duration is bounded, which is after the mounts, after LittleFS, after each rewritten userland binary and around the SD and FAT32 bring-up, with one feed immediately before `scheduler::run`; only a rewrite feeds inside `install_userland`, so an up-to-date boot does not count a feed per binary. RWDT was chosen because it counts on the RTC slow clock in the low-power domain and therefore keeps counting while `PS.INTLEVEL` is 15 and the CPU spins, which is exactly the state entry 2 and entry 3 were about, and because the ROM reports its reset as 0x10, which `ResetReason` already decodes. Nothing upstream contests the arm: `esp_hal::init` disables SWD, RWDT and both TIMG watchdogs from `WatchdogConfig`'s disabled default, and `Rwdt::new()` is a zero-sized handle that takes no `LPWR`, so it does not contend with the `Rtc` that `drivers::power` keeps; `enable()` also sets `wdt_pause_in_slp`, so deep sleep is not reset on the way in. Retiming writes the hardware and feeds in the same call, because the hold register is compared against a counter that is already running and shortening it without a fresh feed can fire against time already spent, and `set_enabled` now disarms and re-arms the timer rather than only a flag. `write` on `/dev/watchdog` and `WDT_IOC_FEED`/`WDT_IOC_SET_TIMEOUT`/`WDT_IOC_ENABLE` are root-only, which is what this project's README already claimed and the driver did not do. The new `WDT_IOC_SELFTEST` (0x5705) disables interrupts and spins, and `/dev/watchdog` and `/proc/watchdog` gained a `hardware:` line so a status read can no longer say enabled while nothing is armed. Userland `wdt` gained `timeout <N>`, `off`, `on` and `hang`. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, `cargo check --release --features "smp pms"` clean, and 263 of 263 host tests. The image `espflash save-image` produced is 2194688 bytes with sha256 `e2305f7112be903425a4ef15e00638e89134e60be0b5bda95a25b43daf0ff874`, written at 0x20000 with a verified hash and on the board, and an independent rebuild reproduced that digest; rebuilding `cae8cd0` itself reproduced entry 3's `61fe2ca7d0c759c5ba2feddc3404566b5c2081f2c2a640c5112da0e68b04ac93` byte for byte. On that image the boot log prints the armed line, `wdt hang` at the default timeout made the USB node drop at 9.89 s and return at 10.28 s with the next boot reporting `RTC Watchdog Reset`, and after `wdt timeout 5` the same test dropped at 4.60 s and returned at 4.97 s with the same reason, so two different timeouts produced two matching intervals; a 120 s idle soak reached 218 s of uptime with 431 feeds and no reset, `wdt off` left the feed count frozen with `hardware: rwdt disarmed`, `wdt on` re-armed it, and `wdt timeout 2` then `10` applied and read back. The cycle's most useful by-product is that a panic is no longer fatal without a human: a console `sdbench /mnt/sd/blk64k.bin 4096 200 bench` panicked in `kernel/src/arch/xtensa/sync.rs:113` with a Mutex re-entered on core 0 after 5 to 106 passes at random, and the board rebooted itself on the timeout instead of parking. That panic is not this cycle's: on unmodified `cae8cd0` it reproduced at pass 5 and pass 23 and the board stayed dead until esptool reset it, entry 3's 36 of 36 band was measured over SSH and never touched this path, and the console was the missing reporter. Not verified: a non-root caller being refused, because this board has one account, `vash` at uid 0, and no second identity was invented to test it; the `tools/ssh_stall_test.py` regression, because the credential committed in `tools/test_ssh.py` is overridden by the `/etc/passwd` on the board and no password for the real account was available; a deep-sleep wakeup with the timer armed; and the rewrite feed on a freshly erased espfs. `.ai/core-reference.md` gained API-004 for the esp-hal watchdog facts and the measured reset, and BRD-004 was revised because the reset follows from asserting DTR rather than from the open call: a raw `os.open` with termios attributes that leaves DTR alone kept the board running at 72935 ms of uptime, which is what let the watchdog's own boot log be captured at all. The operator tested the board and reported PASS. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1, 2 and 3 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds four entries, and confirmed the reference's index and records now list the same 27 ids in the same order with no duplicates.
+
+#### Next Steps:
+
+Diagnose the console `sdbench` panic in `kernel/src/arch/xtensa/sync.rs:113` first, where a task re-enters a Mutex on the same core, because it is reachable from userland without a network and it now reboots the board instead of hanging it; the kernel panic `curl` triggers in smoltcp's socket set follows, along with the UDP `write` failure behind `nslookup` and the lost ICMP replies behind `ping`. Also worth a cycle of its own is a non-root identity for privilege testing, since the uid-0 EPERM paths cannot be exercised on this board today. Still open: the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the SSH `exec` banner, prompt and echo and the missing exit-status, the single SSH socket that a port probe occupies, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, the plaintext credential committed in `tools/test_ssh.py`, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/watchdog.rs
+- kernel/src/fs/procfs.rs
+- kernel/src/main.rs
+- userland/apps/src/bin/wdt.rs
+- README.md
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

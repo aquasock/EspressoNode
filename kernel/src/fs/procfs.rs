@@ -965,8 +965,9 @@ type         : rng\n"
             ProcFsFile::Watchdog => {
                 let reason = crate::drivers::watchdog::get_reset_reason();
                 alloc::format!(
-                    "watchdog\t: {}\ntimeout\t\t: {}s\nfeeds\t\t: {}\nreset_reason\t: {}\n",
+                    "watchdog\t: {}\nhardware\t: {}\ntimeout\t\t: {}s\nfeeds\t\t: {}\nreset_reason\t: {}\n",
                     if crate::drivers::watchdog::is_enabled() { "enabled" } else { "disabled" },
+                    crate::drivers::watchdog::hardware_desc(),
                     crate::drivers::watchdog::timeout_secs(),
                     crate::drivers::watchdog::feeds_count(),
                     reason.as_str()

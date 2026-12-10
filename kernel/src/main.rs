@@ -172,6 +172,12 @@ fn main() -> ! {
         println!("[kernel] warning: mount /mnt failed: {:?}", e);
     }
 
+    // The watchdog was armed before any of this. Every step from here to the
+    // scheduler is individually shorter than its timeout, so each one that ends
+    // feeds: a hang inside a step is then a hang the timer can still see, and a
+    // slow boot is not mistaken for one.
+    drivers::watchdog::feed();
+
     // Every task with no process of its own -- this boot code, the net task, the
     // heartbeat -- shares pid 0's fd table, via `get_current_pid().unwrap_or(0)` in
     // vfs. It used to spring into existence on first use, and conjuring it is exactly
@@ -245,6 +251,7 @@ fn main() -> ! {
     install_userland();
 
     init_etc_files();
+    drivers::watchdog::feed();
     BOOT_USERLAND_MS.store(
         arch::xtensa::timer::uptime_ms() as u32,
         core::sync::atomic::Ordering::Relaxed,
@@ -310,6 +317,7 @@ fn main() -> ! {
     // The volume goes up only if the card did. Trying it without a card would
     // read garbage from an absent bus and report a corrupt filesystem, which
     // would send the next person looking at the wrong layer.
+    drivers::watchdog::feed();
     if drivers::sd::is_ready() {
         match crate::fs::Fat32::mount() {
             Ok(fs) => {
@@ -326,6 +334,7 @@ fn main() -> ! {
         }
     }
 
+    drivers::watchdog::feed();
     scheduler::init();
 
     println!("[kernel] starting interactive console (kernel shell) on UART0...");
@@ -405,6 +414,8 @@ fn main() -> ! {
     }
 
     println!("[kernel] starting the scheduler...");
+    // Last feed before the heartbeat task takes over as the steady-state feeder.
+    drivers::watchdog::feed();
     BOOT_READY_MS.store(
         arch::xtensa::timer::uptime_ms() as u32,
         core::sync::atomic::Ordering::Relaxed,
@@ -523,9 +534,16 @@ fn install_userland() {
         // and never triggered a compaction. The write path is exonerated. Leaving it on
         // was actively harmful -- it appended ~180 KB to the log every boot, marching the
         // active half toward the compaction that is the remaining suspect.
+        // One binary is a bounded step: a full rewrite on a fresh espfs is a
+        // couple of thousand erase-and-write calls, and no single one of them
+        // may be what the watchdog sees as a stall. Only a rewrite feeds: the
+        // up-to-date path is a read and a compare per binary, which is bounded
+        // as a whole and would otherwise inflate the feed count by the size of
+        // the userland set on every boot.
         if match_exists {
             continue;
         }
+        drivers::watchdog::feed();
 
         let _ = vfs::unlink(&path);
 

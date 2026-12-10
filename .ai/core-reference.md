@@ -104,6 +104,7 @@ rules:
 | Why does holding a lock disable interrupts | `API-001` |
 | Why does the scheduler see a frame on no task's stack | `API-002` |
 | Why does the whole board freeze during a bulk SSH transfer | `API-003`, `API-001` |
+| How does a frozen board recover without a human pressing reset | `API-004`, `API-001` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 
 ---
@@ -116,7 +117,7 @@ One line per live record, in the order of section 5. Retired ids are in section 
 BRD-001: "Nano ESP32 pins are numbered twice, Arduino-style D0..D13/A0..A7 and ESP32-style GPIO numbers; an esp-hal build must use GPIO numbers, and the I2C pair at GPIO 11/12 is A4/A5 only in the ESP32-style block"
 BRD-002: "The fitted panel is a 128x128 SSD1351 on SCL GPIO48, DIN GPIO38, CS GPIO18, DC GPIO17 and RST GPIO10, 4-wire SPI with no MISO, sharing clock and data with the microSD; its select and reset float unless driven, which let card traffic clock into it as pixel snow until 2026-12-09"
 BRD-003: "The carrier microSD is SPI-only and shares SCLK GPIO48 and MOSI GPIO38 with the panel, MISO is GPIO47 alone, and card select is not a fixed pin but one of three solder jumpers, with SJ1 at D4/GPIO7 bridged on this unit; DAT1, DAT2 and CD are unconnected"
-BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG, not UART0: espflash cannot connect over it while esptool can, console input arrives on the JTAG serial endpoint, and opening the port on Linux resets the chip"
+BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG, not UART0: espflash cannot connect over it while esptool can, console input arrives on the JTAG serial endpoint, and asserting DTR on the port resets the chip while a raw termios open that leaves DTR alone does not"
 BRD-005: "I2C on GPIO 11/12 carries the fitted sensor stack at 0x10, 0x1c, 0x44 and 0x47, with LIS3MDL answering WHO_AM_I 0x3d and a BMP581 at chip id 0x50"
 SOC-001: "The board has 16 MB of flash and 8 MB of octal PSRAM, and the kernel runs from a 128 KB SRAM heap because PSRAM is reserved for userland"
 SOC-002: "Userland executes from a 1 MB PSRAM region at 0x3c220000 carved into 16 slots of 32 KB, and a slot is consumed per process, so enough concurrent processes exhaust it and further exec fails"
@@ -139,6 +140,7 @@ TOL-004: "The ESP32-S3's built-in USB-JTAG lets openocd-esp32 and xtensa-esp32s3
 API-001: "This kernel's Mutex disables interrupts for the whole lifetime of the guard, so any code path that blocks, sleeps or waits on another task while holding one deadlocks with interrupts off"
 API-002: "esp-wifi executes parts of itself on heap-allocated stacks that this scheduler does not own, so a timer tick landing there produces a hardware frame whose stack pointer belongs to no task"
 API-003: "esp-wifi waits for a contended blob mutex or semaphore by spinning on yield_task, which raises a level-3 software interrupt; with interrupts masked the owning Wi-Fi task can never run, so the caller spins forever and the whole board freezes"
+API-004: "esp-hal leaves SWD, RWDT and both TIMG watchdogs disabled at init, and its Rwdt handle needs no LPWR peripheral, so this kernel arms the RTC watchdog itself at stage 0 with a reset-system action and the ROM reports that reset as 0x10"
 ```
 
 ---
@@ -203,7 +205,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/uart.rs: the EP1 read at 0x6003_8000 and the EP1_CONF bit 2 write"
     - "Espressif ESP32-S3 TRM: USB Serial/JTAG controller registers EP1 and EP1_CONF"
     - "espflash, measured on this bench 2026-12-09"
-  verification: "Confirmed on this bench: esptool at 460800 reads the MAC and writes the app image, espflash fails to connect over the same port, and the shell responds to typed commands only after the EP1 read was added. Opening the port with pyserial and asserting rts/dtr was observed to reset the board; lowering both before reading leaves it running, which is what uptime probes rely on. Revised 2026-12-09 (core-log entry 2): that does not hold on this Linux bench with pyserial 3.5, where every open, with dtr and rts set False before open(), produced a fresh boot log and an uptime of a few seconds, so tools/ssh_stall_test.py treats an open as a reset."
+  verification: "Confirmed on this bench: esptool at 460800 reads the MAC and writes the app image, espflash fails to connect over the same port, and the shell responds to typed commands only after the EP1 read was added. Opening the port with pyserial and asserting rts/dtr was observed to reset the board; lowering both before reading leaves it running, which is what uptime probes rely on. Revised 2026-12-09 (core-log entry 2): that does not hold on this Linux bench with pyserial 3.5, where every open, with dtr and rts set False before open(), produced a fresh boot log and an uptime of a few seconds, so tools/ssh_stall_test.py treats an open as a reset. Revised 2026-12-09 (core-log entry 4): the reset follows from asserting DTR, which pyserial does on open, and not from the open call, because opening the same port with os.open and raw termios attributes, never touching DTR or RTS, left the board running and /proc/uptime read 72935 ms afterwards; that is how the boot log of the watchdog's own reset was captured."
 
 - record_id: BRD-005
   kind: BOARD
@@ -500,6 +502,23 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/wifi.rs: net_task taking NET_SOCKETS.lock() before iface.poll"
     - "Measurement on this bench 2026-12-09 (core-log entry 2): JTAG halt of a frozen board, TOL-004"
   verification: "Confirmed on this board by halting it while frozen during an SSH transfer: pc in critical_section acquire inside esp_wifi::compat::common::lock_mutex, called from the blob's ieee80211_output_do and esp_wifi_internal_tx, from smoltcp Interface::poll at kernel/src/drivers/wifi.rs:685 in net_task, with PS.INTLEVEL reading 5, which masks both the level-2 and level-3 interrupts the switcher needs. The freeze reproduced in 3 of 9 bulk sessions on the image recorded in core-log entry 2. Revised 2026-12-09 (core-log entry 3): with every blob call moved outside NET_SOCKETS through QueuedDevice, 36 of 36 bulk sessions completed byte-exact with no freeze, which confirms the mechanism by removing it."
+
+- record_id: API-004
+  kind: EXTERNAL
+  topic_id: API
+  title: "esp-hal leaves every hardware watchdog disabled at init, and its Rwdt handle needs no LPWR peripheral"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "esp-hal 0.23.1's init() applies Config::default()'s WatchdogConfig, whose WatchdogStatus defaults to Disabled, so it disables SWD (where present), RWDT, TIMG0 and TIMG1 before returning. rtc_cntl::Rwdt is a zero-sized handle whose new() takes no peripheral; its methods write RTC_CNTL registers under the WDT write-protection key 0x50D83AA1. set_timeout(stage, MicrosDurationU64) writes the stage's hold register shifted by one plus the efuse RWDT multiplier, enable() sets wdt_en and wdt_pause_in_slp with wdt_flashboot_mod_en false and stage 0's action, unlisten() restores stage 0 to ResetSystem and clears the interrupt enable, and feed() writes wdtfeed. Stage action ResetSystem is 4, and the ROM reports a reset caused by it as rtc_get_reset_reason 0x10."
+  consequence: "Because nothing upstream is armed, this kernel arms the timer itself in kernel/src/drivers/watchdog.rs: stage 0 ResetSystem, 10 s by default, fed every 500 ms by the heartbeat task and at each bounded boot step. ResetReason already decodes the resulting 0x10 as RTC Watchdog Reset, so the recovery is visible on the next boot. pause_in_slp means drivers::power::enter_deep_sleep does not trip it, and since Rwdt::new() takes no LPWR the driver does not contend with the Rtc handle that drivers::power keeps. Retiming is applied together with a feed, because the hold register is compared against a counter that is already running and shortening it without a fresh feed can fire against time already spent."
+  sources:
+    - "esp-hal 0.23.1 src/lib.rs: init() applying WatchdogConfig, and rtc.rwdt.disable() on the Disabled arm"
+    - "esp-hal 0.23.1 src/config.rs: WatchdogStatus with the Disabled variant marked default"
+    - "esp-hal 0.23.1 src/rtc_cntl/mod.rs: Rwdt, set_timeout, set_enabled, unlisten, feed and set_write_protection"
+    - "esp-hal 0.23.1 src/rtc_cntl/rtc/esp32s3.rs: SocResetReason SysRtcWdt = 0x10 and CpuRtcWdt = 0x0d"
+    - "kernel/src/drivers/watchdog.rs: arm, feed, set_timeout and selftest_hang"
+    - "Measurement on this bench 2026-12-09 (core-log entry 4): induced freeze, timed reset, and the next boot's reset reason"
+  verification: "Confirmed on this board. wdt hang masks interrupts and spins; with the default 10 s timeout the USB node dropped at 9.89 s and returned at 10.28 s, and after wdt timeout 5 it dropped at 4.60 s and returned at 4.97 s, each time booting with 'Boot reset reason: RTC Watchdog Reset'. A kernel panic reached from userland now also reboots after the timeout rather than parking, which was observed when a local sdbench run panicked at kernel/src/arch/xtensa/sync.rs:113. Not exercised: a deep-sleep wakeup with the timer armed, and any reset arriving during a flash erase."
 ```
 
 ---

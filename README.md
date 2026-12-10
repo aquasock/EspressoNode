@@ -249,7 +249,7 @@ The system call ABI spans 50 syscalls (`0..=49` in `kernel/src/syscall/table.rs`
   - `/dev/power`: System power and reset controller.
   - `/dev/ble0`: Bluetooth Low Energy controller.
   - `/dev/gpio`: GPIO controller for pins 0..48.
-  - `/dev/watchdog`: Hardware Watchdog Timer interface.
+  - `/dev/watchdog`: Hardware Watchdog Timer interface (`RWDT` stage 0, reset on timeout); feeding and configuration are root-only.
   - `/dev/pwm0`: LEDC hardware PWM controller (8 channels).
   - `/dev/adc0`: SAR ADC analog reader (10 channels, GPIO 1..10).
 - **ProcFs Synthesized Files (`/proc`)**:
@@ -259,7 +259,7 @@ The system call ABI spans 50 syscalls (`0..=49` in `kernel/src/syscall/table.rs`
   - `/proc/misc`: Miscellaneous system drivers, watchdog hooks, and hardware auxiliary interfaces.
   - `/proc/stacks`, `/proc/tasks`: Complete kernel task listing, states, and stack watermarks.
   - `/proc/net/sockets`: Active network socket table.
-  - `/proc/watchdog`: Watchdog enabled status, timeout, feed count, and boot reset reason.
+  - `/proc/watchdog`: Watchdog enabled status, hardware mode, timeout, feed count, and boot reset reason.
   - `/proc/devices`: Registered character and block device driver table.
   - `/proc/interrupts`: CPU interrupt lines, vectors, and scheduler tick counters.
   - `/proc/partitions`: Flash partition table matching hardware memory layout.
@@ -294,7 +294,7 @@ Data-carrying drivers follow a unified architecture pattern: `open("/dev/<node>"
 | `wlan0` | `esp-wifi` STA | `WLAN_NOP` (0), `WLAN_CONNECT` (1), `WLAN_DISCONNECT` (2), `WLAN_SCAN` (3). | Hardware-Verified |
 | `ble0` | `esp-wifi` BLE | `BLE_ADVERTISE` (0). Queues atomic advertising request. | Hardware-Verified |
 | `gpio` | GPIO Matrix (pins 0..48) | `GPIO_IOC_CONFIGURE` (0x4701), `GPIO_IOC_WRITE` (0x4702), `GPIO_IOC_READ` (0x4703), `GPIO_IOC_TOGGLE` (0x4704). Also accepts text commands on write. | Hardware-Verified |
-| `watchdog` | RTC/Timer Watchdog | `WDT_IOC_FEED` (0x5701), `WDT_IOC_GET_STATUS` (0x5702), `WDT_IOC_SET_TIMEOUT` (0x5703), `WDT_IOC_ENABLE` (0x5704). Writing feeds watchdog. | Hardware-Verified |
+| `watchdog` | RTC Watchdog (`RWDT`) stage 0, reset system | `WDT_IOC_FEED` (0x5701), `WDT_IOC_GET_STATUS` (0x5702), `WDT_IOC_SET_TIMEOUT` (0x5703), `WDT_IOC_ENABLE` (0x5704), `WDT_IOC_SELFTEST` (0x5705). Writing feeds watchdog. Feed, retime, arm/disarm and the self-test are root-only. | Hardware-Verified |
 | `pwm0` | LEDC Peripheral (8 channels) | `PWM_IOC_CONFIG` (0x5001), `PWM_IOC_SET_DUTY` (0x5002), `PWM_IOC_ENABLE` (0x5003), `PWM_IOC_DISABLE` (0x5004), `PWM_IOC_GET_STATUS` (0x5005). | Hardware-Verified |
 | `adc0` | SAR ADC1 (GPIO 1..10) | `ADC_IOC_READ` (0x4101), `ADC_IOC_GET_MV` (0x4102), `ADC_IOC_SAMPLE_AVG` (0x4103). Emits channel voltages and gauges on read. | Hardware-Verified |
 | `fb0` | Monochrome Framebuffer (128x64) | `FBIO_GET_VSCREENINFO` (0x4600), `FBIO_CLEAR` (0x4601), `FBIO_FILL` (0x4602), `FBIO_INVERT` (0x4603). Direct byte read/write (1024 B). | Hardware-Verified |
@@ -1094,6 +1094,11 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
   - Expanded `ProcFs` with `/proc/<pid>/fd` (per-FD symlinks), `/proc/<pid>/maps` (live `ITEXT`, `UDATA`, and `[stack]` ranges), `/proc/<pid>/cwd`, `/proc/locks`, `/proc/coredump`, `/proc/bootstat`, and `Nice`/`Umask` fields in `/proc/<pid>/{status,stat}`.
   - Upgraded `/bin/sh` (`umask` builtin and single-line/multi-line `if/then/else/fi`, `while/do/done`, `for/in/do/done` control flow within `16,179 / 16,384 B` `ITEXT`), `nice`, `renice`, `lsof`, `init`, `rm` (`-rf`), `mkdir` (`-p -m`), `cp` (`-r -p -a`), `su`, and `test`/`[` (plus `/bin/{[,gunzip,zcat,lastb,egrep,fgrep}` symlinks).
   - Added 32 new LFS 13.1-systemd userland utilities (`journalctl`, `hostnamectl`, `timedatectl`, `localectl`, `systemd-tmpfiles`, `systemd-analyze`, `coredumpctl`, `printf`, `rmdir`, `install`, `stty`, `sha256sum`, `md5sum`, `login`, `usermod`, `groupdel`, `chpasswd`, `nologin`, `last`, `pstree`, `pidof`, `killall`, `pmap`, `pwdx`, `findmnt`, `mountpoint`, `lsblk`, `lslocks`, `uuidgen`, `ss`, RFC 1952/1951 DEFLATE `gzip`, and `awk`), verified via `cargo build --release`, `cargo check --release --features "smp pms"`, and **261 host unit tests passing with 100% success rate**.
+- **Phase 28 — A Real Hardware Watchdog**:
+  - `kernel/src/drivers/watchdog.rs` now arms the RTC watchdog (`RWDT` stage 0, `ResetSystem`, 10 s) instead of only counting feeds, so a board frozen with interrupts masked is reset by hardware and recovers on its own; a reset from it is reported as `RTC Watchdog Reset` on the next boot.
+  - The boot sequence feeds at each step whose duration is bounded (mounts, LittleFS, each userland rewrite, SD/FAT32), and the heartbeat task feeds every 500 ms as the steady-state authority.
+  - Retiming applies to the hardware and feeds immediately; `/dev/watchdog` write and `WDT_IOC_FEED`/`WDT_IOC_SET_TIMEOUT`/`WDT_IOC_ENABLE` are now root-only, matching what this document already claimed.
+  - Added `wdt timeout <N>`, `wdt off|on` and `wdt hang` (root-only self-test: mask interrupts and spin so the timer's recovery can be observed), plus a `hardware:` field in `/dev/watchdog` and `/proc/watchdog`.
 
 ### [0.1.0] - 2026-08-06
 
