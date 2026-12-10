@@ -1,11 +1,30 @@
+"""Manual SSH smoke test against a board.
+
+Nothing here is a secret: the host, the account and the password come from the
+environment, so this file can be committed without publishing a board's
+credentials (CONTRIBUTING.md section 2, SECURITY.md "Sensitive Data"). .ai is
+not merged, but tools/ is, and a password in a tracked file is a password in
+every clone of it.
+
+  ESPRESSO_SSH_HOST=10.0.0.5 ESPRESSO_SSH_USER=youareme \
+  ESPRESSO_SSH_PASSWORD=... python3 tools/test_ssh.py
+
+paramiko does not offer chacha20-poly1305@openssh.com, which this server
+requires, so a handshake may fail for that reason alone and says nothing about
+the password.
+"""
+import os
 import paramiko
 import time
 import socket
 
-HOST = "192.168.100.77"
-PORT = 22
-USER = "youareme"
-PASS = "851963Y@#"
+HOST = os.environ.get("ESPRESSO_SSH_HOST", "192.168.100.77")
+PORT = int(os.environ.get("ESPRESSO_SSH_PORT", "22"))
+USER = os.environ.get("ESPRESSO_SSH_USER", "youareme")
+PASS = os.environ.get("ESPRESSO_SSH_PASSWORD")
+
+if not PASS:
+    raise SystemExit("test_ssh.py: set ESPRESSO_SSH_PASSWORD (no default password is stored here)")
 
 print(f"Connecting to {HOST}:{PORT}...")
 

@@ -68,7 +68,7 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 - **Kernel Boot**: HAL initialization, 128 KB SRAM internal heap, VFS mounts (`/` EspFs on flash, `/tmp` and `/run` ramfs in RAM, `/mnt/lfs` LittleFs on NOR flash, `/dev` devfs, `/proc` procfs, `/sys` sysfs), and Linux From Scratch (LFS 13.1) FHS symlinks (`/var/run -> /run`, `/var/lock -> /run/lock`, `/etc/mtab -> /proc/self/mounts`).
 - **PSRAM Execution (PSRAM-Exec)**: 8 MB PSRAM carve-up with 1 MB reserved for code execution on the instruction bus (`0x42800000`). Boot selftest verifies instruction execution in PSRAM returning code 42.
 - **Preemptive Multitasking & Deterministic Scheduling**: Scheduler driven by SYSTIMER at 100 Hz, 50 ms quantum, and Model B in-ISR context switching. By default, the scheduler operates on Core 0 (ProCpu), ensuring deterministic, jitter-free timing for `esp-wifi` MAC/PHY interrupts and avoiding cross-core bus contention. Opt-in dual-core SMP dispatching is available via `--features smp`. Automatic reparenting of orphan processes to PID 1 (`init-sup`) and non-blocking zombie reaping with `waitpid` (`WNOHANG`), preventing PSRAM-Exec slot leaks.
-- **Dynamic Userland ELFs**: Suite of **210 ELF binaries** (plus canonical `/bin` symlinks `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) executing from PSRAM with `argv` support, 32-slot pool, build-time `PT_LOAD` + `SHF_ALLOC` ELF compaction (`51.69%` of the 4 MB `factory` partition), and load-time relocation without requiring Position Independent Code (PIC).
+- **Dynamic Userland ELFs**: Suite of **210 ELF binaries** (plus canonical `/bin` symlinks `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) executing from PSRAM with `argv` support, 16-slot pool, build-time `PT_LOAD` + `SHF_ALLOC` ELF compaction (`51.69%` of the 4 MB `factory` partition), and load-time relocation without requiring Position Independent Code (PIC).
 - **Wi-Fi + TCP/IP Stack**: Station (STA) mode, DHCP client, and active TCP/IP stack (`smoltcp`). Runtime Wi-Fi scan, connect, and disconnect. Credential persistence in flash NVS sector 0 (`0x0000_9000`).
 - **Hardened SSH-2.0 Server**: Server supporting curve25519-sha256, ssh-ed25519, and chacha20-poly1305@openssh.com.
   - **Persistent Host Key**: Unique Ed25519 host key generated via hardware TRNG on first boot and persisted to NVS flash sector 1 (`0x0000_A000`, `ESHK` format).
@@ -100,7 +100,7 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 - **I2C (`/dev/i2c0`) & SPI (`/dev/spi0`)**: Master drivers and `ioctl` interface implemented and verified on open bus.
 - **Light Sleep**: Removed (`power sleep` no longer exists). esp-hal's `rtc.sleep_light()` hangs the CPU on this hardware/HAL generation; `power deep-sleep` and `power reboot` cover the same use cases without that risk.
 - **Dual-Core Execution (SMP — `--features smp`)**: The physical ESP32-S3 SoC contains two Xtensa LX7 cores (ProCpu and AppCpu). By default, EspressoOS executes in uniprocessor mode on ProCpu to guarantee real-time Wi-Fi responsiveness and eliminate spinlock bus contention across shared peripherals. Dual-core execution is fully implemented and can be compiled in with `cargo run --release --features smp`.
-- **Hardware Memory Protection (PMS — `--features pms`)**: Baseline memory isolation (32-slot PSRAM-Exec execution pools, stack watermarking with canary bounds checking, and syscall argument validation) is active by default. The ESP32-S3 hardware Peripheral & Memory Protection Unit (PMS) is feature-gated to avoid cross-world permission traps during zero-copy DMA transfers; enabling `--features pms` activates DRAM0/IRAM0 violation monitors and enables `pms world1` W^X execution enforcement.
+- **Hardware Memory Protection (PMS — `--features pms`)**: Baseline memory isolation (16-slot PSRAM-Exec execution pools, stack watermarking with canary bounds checking, and syscall argument validation) is active by default. The ESP32-S3 hardware Peripheral & Memory Protection Unit (PMS) is feature-gated to avoid cross-world permission traps during zero-copy DMA transfers; enabling `--features pms` activates DRAM0/IRAM0 violation monitors and enables `pms world1` W^X execution enforcement.
 - **littlefs**: Persistent hierarchical NOR flash filesystem in `kernel/src/fs/littlefs/mod.rs` backed by the 60 KB auxiliary NOR flash region (`0x0001_1000..0x0002_0000`, `ELFS` header + IEEE CRC32 integrity verification) and mounted at `/mnt/lfs`.
 
 ---
@@ -142,13 +142,13 @@ Memory layout defined in `kernel/src/prelude.rs` (`layout`).
 - **PSRAM Executable Slot Pool** (`kernel/src/mm/psram_exec.rs`): Reserved 1 MB region split into:
   - 512 KB text region (mapped on instruction bus at `0x42800000`).
   - 512 KB data region (addressed at `0x3c170000`).
-  - Assigned as 32 independent slots of 16 KB each. Managed via lock-free atomic bitmasks (`AtomicU32`).
+  - Assigned as 16 independent slots of 32 KB each (32 KB ITEXT + 32 KB UDATA per slot). Managed via lock-free atomic bitmasks (`AtomicU32`).
   - Code is written through data alias and executed through instruction bus alias, maintaining cache coherence via `Cache_WriteBack_All` and `Cache_Invalidate_ICache_All`.
 - **Memory Model & Architecture (NOMMU)**:
   - Operates on a single flat physical address space without MMU virtual paging.
   - Task stacks are dynamically allocated from the kernel heap and monitored for stack overflow via the hardware `ASSIST_DEBUG` peripheral (`core_0_sp_min` and `core_0_sp_max` registers).
   - Task stacks are painted with `0xDEADBEEF` at creation; `stack_high_water()` monitors peak stack usage, requiring at least a 25% free margin.
-  - **PSRAM-Exec Slot Isolation**: 32 independent slots of 16 KB in PSRAM enforce execution boundaries for userland ELF binaries.
+  - **PSRAM-Exec Slot Isolation**: 16 independent slots of 32 KB in PSRAM enforce execution boundaries for userland ELF binaries.
   - **Syscall Pointer Validation**: The `validate_user(ptr, len)` routine validates every pointer crossing the syscall boundary, guaranteeing user processes can only read and write within their designated stack range or their process PSRAM data slot.
 - **Hardware PMS (Experimental)** (`kernel/src/mm/mpu.rs`):
   - Optional feature gated under `--features pms` for experimenting with Permission Management System / World Controller privilege separation.
@@ -328,7 +328,7 @@ The system integrates identity management and user authentication for the SSH se
 - **Password Authentication (`/etc/passwd`)**:
   - On SSH password login request, the server attempts to resolve `/etc/passwd` via VFS (`vfs::mount::resolve("/etc/passwd")`).
   - Matches the user in constant time (`ct_eq`). Empty password fields, shadow placeholders (`x`), disabled markers (`*`), and locked account prefixes (`!`) are unconditionally rejected before any comparison. If the stored field starts with `$pbkdf2-sha256$i=`, it parses iterations and salt, recomputes the PBKDF2-HMAC-SHA256 digest, and verifies in constant time. If it starts with legacy `$s5$`, it falls back to verify `SHA-256(salt || password)`. If un-prefixed, it compares against plaintext in constant time.
-  - When `/etc/passwd` contains configured accounts, it strictly governs authentication; compiled bootstrap credentials are completely disabled. On unconfigured systems without `/etc/passwd`, bootstrap credentials (`youareme` / `851963Y@#`) allow initial provisioning.
+  - When `/etc/passwd` contains configured accounts, it strictly governs authentication; compiled bootstrap credentials are completely disabled. On unconfigured systems without `/etc/passwd`, the compiled bootstrap credentials in `kernel/src/drivers/ssh/config.rs` allow initial provisioning; change them before connecting the board to an untrusted network.
 - **Cryptographic Key Hygiene & Zeroize**:
   - Symmetric session ciphers (`Aead` in `drivers/ssh/crypt.rs`) implement `zeroize::Zeroize` and wipe key material (`k1`, `k2`) upon drop. Intermediate key derivation arrays (`c_key`, `d_key`) are wiped immediately after handshake completion.
 - **Connection Security & Resource Bounds**:
@@ -422,7 +422,7 @@ The following feature flags are available in `kernel/Cargo.toml`:
 | :--- | :--- | :--- |
 | `syscall-trap` | **Enabled** | Enables CPU trap handling for system calls via `syscall` instruction (EXCCAUSE=1). |
 | `smp` | *Disabled* | Enables dual-core execution on ProCpu and AppCpu. *Disabled by default* to guarantee deterministic, jitter-free real-time servicing of the Wi-Fi PHY/MAC interrupt handlers in `esp-wifi` and eliminate spinlock bus contention across shared memory-mapped peripheral registers. |
-| `pms` | *Disabled* | Enables hardware Peripheral & Memory Protection Unit (PMS) monitor and World-1 sandboxing. *Disabled by default* because baseline software memory protection (32 PSRAM-Exec execution slots and stack canary guards) is always active, while strict hardware World-1 traps would restrict unbuffered zero-copy DMA access used by peripheral drivers. |
+| `pms` | *Disabled* | Enables hardware Peripheral & Memory Protection Unit (PMS) monitor and World-1 sandboxing. *Disabled by default* because baseline software memory protection (16 PSRAM-Exec execution slots and stack canary guards) is always active, while strict hardware World-1 traps would restrict unbuffered zero-copy DMA access used by peripheral drivers. |
 | `diag-ble-sync` | *Disabled* | Diagnostic feature for synchronous BLE execution. |
 | `diag-32k-stack` | *Disabled* | Increases default task stack size to 32 KB for diagnostic testing. |
 
@@ -726,7 +726,7 @@ EspressoOS:~$ wifi connect "My Home Net" "password"
 EspressoOS:~$ free
             total         used         free
 heap      7471104       171312      7299792
-slots          32            0           32
+slots          16            0           16
 ```
 
 ---
@@ -795,7 +795,7 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
   - 1 MB reserved for userland execution pool (`psram_exec`):
     - Executable text mapping on instruction bus: `0x42800000` (512 KB).
     - Data mapping on data bus: `0x3c170000` (512 KB).
-    - 32 slots of 16 KB.
+    - 16 slots of 32 KB.
 
 ---
 

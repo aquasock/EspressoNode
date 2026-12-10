@@ -26,7 +26,6 @@ __pycache__/
 # Notas temporales de superpowers
 docs/superpowers/
 .docs/
-docs/
 # Logs de build transitorios
 *.log
 

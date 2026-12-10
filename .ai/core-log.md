@@ -166,3 +166,38 @@ Take the kernel panic `curl` triggers in smoltcp's socket set next, since it sti
 - User Test: PASS
 
 ---
+
+## 6 COMMIT Unreleased 2026-12-10T00:16:53-07:00
+
+#### Coming From:
+
+Unreleased e7915cf
+
+#### Purpose:
+
+Bring the parts of this repository that upstream's contribution and security policies govern into line with them, without touching the slot geometry or the project's own control folder.
+
+#### Outcome:
+
+An audit against `CONTRIBUTING.md` and `SECURITY.md` found both files byte-identical to `upstream/main` and `upstream/develop`, and found the mechanically checkable rules already satisfied: no `std` or `getrandom`, pinned `esp-hal 0.23.1` with `esp-wifi 0.12.0`, `smoltcp 0.12.0` and `espflash 3.3.0` in use, the `0..=49` syscall ABI with `validate_user` on the boundary, no tracked build artefacts, and all four section-8 checks passing, with CI green on every commit since `30c4bc9`. Two classes of defect did not hold. The first was documentation that described the upstream board rather than this one: six prose claims in `README.md` said the PSRAM-Exec pool was 32 slots of 16 KB and a seventh place, the `free` sample output, printed `slots 32`, while `kernel/src/mm/psram_exec.rs` is `SLOT_SIZE = 32 KB` and `SLOT_COUNT = 16`, which the board itself confirms by printing `psram_exec_slots_total 16` in `/proc/zoneinfo` and `slots 16 4 12` from `free`; all seven now say 16 slots of 32 KB, and the historical changelog entry at the 0.1.0 release that says 32 slots of 16 KB, like the phase notes that mention 16 KB budgets, was left alone because it records what was true then. The second was credential hygiene, and it was a real leak rather than a formality: a plaintext board password was in `README.md`, `tools/test_ssh.py` and `tools/askpass.bat`, and `tools/` is merged even though `.ai` is not. `tools/test_ssh.py` now takes host, port, user and password from the environment and refuses to run without a password, `tools/askpass.bat` echoes `%ESPRESSO_SSH_PASSWORD%` the way `tools/askpass.sh` already echoed the shell variable, and the two PowerShell helpers that point `SSH_ASKPASS` at it now stop with a message when the variable is empty instead of failing at the prompt; the README section that quoted the compiled bootstrap account now points at `kernel/src/drivers/ssh/config.rs` and warns that it must be changed before the board reaches an untrusted network. `.gitignore` no longer ignores `docs/`, which `CONTRIBUTING.md` sections 2 and 12 tell contributors to write into, while `docs/superpowers/` and `.docs/` stay ignored as scratch space. Build PASS and the image rebuilt to sha256 `f036b653ae51faa7e94c7ebe855406f958f6db9af87e2a26eb88f3c7550ae255`, byte-identical to the image on the board, which is the evidence that only documentation and tooling changed; 263 of 263 host tests pass and the new `test_ssh.py` guard was exercised, and no hardware behaviour changed, which is why deployment and the operator's hardware test do not apply to this cycle. Deliberately not changed: `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs` still holds the compiled bootstrap credential, because replacing it changes first-boot login for a board with no `/etc/passwd` and that is the operator's decision rather than a conformance edit; and the real SSID recorded in entry 3 stays as written, because the operator directed that nothing in `.ai` be altered to conform, `.ai` is never merged, and rewriting a committed entry would contradict the immutability rule in `core-syntax.md`. Not verified: the two PowerShell helpers were not executed, since this bench has no PowerShell, and `tools/test_ssh.py` still cannot complete a handshake against this server because paramiko does not offer `chacha20-poly1305@openssh.com`, which predates this cycle. Also left open from the audit: we push directly to `main` rather than branching from `develop` and opening a pull request, because `.ai/core.md` requires work on `main`, and commit subjects do not use the `type(scope):` form, which the policy only encourages. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 5 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds six entries, and confirmed the reference is untouched at 28 ids in the same order with no duplicates.
+
+#### Next Steps:
+
+Ask the operator to decide the two open conformance items that were left alone on purpose: whether `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs` should be replaced, feature-gated, or kept, and whether tracking `kernel/src/wifi_credentials.rs` should end in favour of a build step that generates it from the `.example` file. Everything else in the audit that remains is behavioural rather than documentary, so the kernel panic `curl` triggers in smoltcp's socket set is still the next engineering cycle, followed by the UDP `write` failure behind `nslookup` and the lost ICMP replies behind `ping`. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the SSH `exec` banner, prompt and echo and the missing exit-status, the single SSH socket that a port probe occupies, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .gitignore
+- README.md
+- tools/askpass.bat
+- tools/run_ssh.ps1
+- tools/run_ssh_diagnostic.ps1
+- tools/test_ssh.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: N/A
+- User Test: N/A
+
+---
