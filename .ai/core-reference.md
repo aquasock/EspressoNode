@@ -1,0 +1,514 @@
+# ESPRESSONODE TECHNICAL REFERENCE
+
+> **Project:** EspressoNode
+> **Purpose:** The authoritative lookup for externally defined facts this project depends on: the board's wiring and fitted parts, the ESP32-S3's memory and flash as fitted, the ESP-IDF and esp-hal contracts the kernel leans on, the FAT32 and SSH standards it implements, and the behaviour of the toolchain that builds it.
+> **Authority:** Per `.ai/core.md`, consult this file before looking anything up online, and open the record behind any hardware fact before acting on it. A record is authoritative to the extent of its `status` and cited `sources`. When a better or newer source is found online, add or revise a record and notify the user.
+
+This file records what an outside source (a datasheet, vendor manual, external repository, or measurement on this bench) says, plus observations that confirm or refute it. It does not record project history, build results, or discussion; those belong in `core-log.md`. It does not record project design choices unless an external fact forces them.
+
+The schema is inherited from the Tang family's reference format. This project has no FPGA and no companion MCU: the ESP32-S3 is both, and the upstream kernel is a Rust `no_std` unikernel rather than the C firmware the schema was written around. `DEVICE` therefore names a fitted peripheral rather than silicon.
+
+---
+
+## 1. AI operating rules
+
+```yaml
+schema_version: 1
+
+record_kinds:
+  - BOARD      # the Arduino Nano ESP32 as wired: pins, harnesses, console, recovery
+  - SOC        # ESP32-S3 memory, flash and the userland exec region as fitted
+  - FLASH      # partition layout, where each filesystem lives, and its limits
+  - DEVICE     # a fitted part: the SSD1351 panel, the carrier microSD
+  - PROTOCOL   # a wire or on-disk contract: FAT32, SSH transport
+  - EXTERNAL   # behaviour owned by a dependency: esp-hal, esp-wifi, esp-println
+  - TOOLCHAIN  # cargo, the esp Rust toolchain, espflash, esptool
+
+statuses:
+  VERIFIED:   "Primary source cited AND confirmed on this project's hardware or tools."
+  SOURCED:    "Primary source cited; not yet confirmed on this project's hardware or tools."
+  INFERRED:   "Derived from secondary sources, reverse inspection, or consistent observation; no primary source. Flag before relying on it."
+
+rules:
+  - "One fact or one tightly coupled fact group per record."
+  - "Every record cites at least one source with enough detail to re-check it: repository path plus symbol, file and line, register name, datasheet revision, or tool version."
+  - "Separate what the source says (statement) from what it means for this project (consequence)."
+  - "Diagnostic or implementation limits chosen by this project are never recorded as standard or device limits. A transfer ceiling this firmware chose is not a FAT32 or SD limit."
+  - "A record holds what is true now. When a fact changes or proves wrong, edit the record in place: revise statement and consequence, update verified_date and sources, and end verification with 'Revised <date> (core-log entry N): <what changed>'. Git and core-log.md keep the history; this file does not."
+  - "Before acting on a record, check that the code paths and symbols it cites still exist; fix the record in the same cycle if they do not."
+  - "Never reuse a record_id. When a record is folded into another, or split, move its id to the retired-id table in section 8 with the record that now holds its facts, after checking that every fact still true has been carried across."
+  - "An INFERRED record must say how it was inferred, in verification."
+  - "A fact that came from measurement on this bench is a source: cite the log entry and the tool that produced it."
+```
+
+---
+
+## 2. Topic catalog
+
+```yaml
+- topic_id: BRD
+  name: "Arduino Nano ESP32 as wired"
+  description: "The carrier's harness map, the display and microSD wiring, the native USB console, and the I2C devices fitted."
+
+- topic_id: SOC
+  name: "ESP32-S3"
+  description: "Flash and PSRAM as fitted, the SRAM heap, and the PSRAM exec region userland runs from."
+
+- topic_id: FLS
+  name: "Partitions and where each filesystem lives"
+  description: "The partition table, the read-only espfs image at root, littlefs, and the size limit of the tmpfs."
+
+- topic_id: DEV
+  name: "Fitted peripherals"
+  description: "The SSD1351 panel and the carrier microSD: their limits, their bus sharing, and the protocol details that bite."
+
+- topic_id: FS
+  name: "FAT32"
+  description: "The on-disk structures the kernel parses: BPB, FAT chain, directory entries and long names."
+
+- topic_id: SSH
+  name: "SSH transport"
+  description: "The connection-protocol contract the server implements, and the terminal disciplines that must not be applied to binary channel data."
+
+- topic_id: TOL
+  name: "Toolchain"
+  description: "cargo and the esp Rust toolchain, espflash, esptool, and the build and flash recipe."
+
+- topic_id: API
+  name: "Kernel-facing contracts"
+  description: "Behaviour of esp-hal and esp-wifi, and of this kernel's own primitives, that the scheduler has to respect."
+```
+
+---
+
+## 3. Active routing
+
+| Question | Read |
+|---|---|
+| Which GPIO is the panel's select, and why does it matter | `BRD-002`, `DEV-001` |
+| Which pin selects the SD card on this unit | `BRD-003` |
+| Why can the panel and card share SPI | `BRD-002`, `BRD-003` |
+| Why does `espflash` refuse to flash the board | `BRD-004`, `TOL-001` |
+| How much PSRAM and flash is there, and how is it carved up | `SOC-001`, `SOC-002`, `FLS-001` |
+| Why does exec fail after many processes | `SOC-002` |
+| How large a file can be written to `/tmp` | `FLS-002` |
+| What capacity does the card report, and how is it derived | `DEV-002` |
+| Why does a single-sector read work while a sequence fails | `DEV-003`, `DEV-004` |
+| What cluster size and partition type does this card have | `DEV-005` |
+| How is a cluster chain walked | `FS-001`, `FS-003` |
+| How is a long filename stored | `FS-002` |
+| Why does bulk output stall at a channel boundary | `SSH-001` |
+| Why does a binary stream arrive with extra bytes | `SSH-002` |
+| How is the image built and flashed | `TOL-001`, `TOL-002` |
+| Why is a newly written userland binary not present on the board | `TOL-003` |
+| Why does holding a lock disable interrupts | `API-001` |
+| Why does the scheduler see a frame on no task's stack | `API-002` |
+
+---
+
+## 4. Fast lookup index
+
+One line per live record, in the order of section 5. Retired ids are in section 8.
+
+```yaml
+BRD-001: "Nano ESP32 pins are numbered twice, Arduino-style D0..D13/A0..A7 and ESP32-style GPIO numbers; an esp-hal build must use GPIO numbers, and the I2C pair at GPIO 11/12 is A4/A5 only in the ESP32-style block"
+BRD-002: "The fitted panel is a 128x128 SSD1351 on SCL GPIO48, DIN GPIO38, CS GPIO18, DC GPIO17 and RST GPIO10, 4-wire SPI with no MISO, sharing clock and data with the microSD; its select and reset float unless driven, which let card traffic clock into it as pixel snow until 2026-12-09"
+BRD-003: "The carrier microSD is SPI-only and shares SCLK GPIO48 and MOSI GPIO38 with the panel, MISO is GPIO47 alone, and card select is not a fixed pin but one of three solder jumpers, with SJ1 at D4/GPIO7 bridged on this unit; DAT1, DAT2 and CD are unconnected"
+BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG, not UART0: espflash cannot connect over it while esptool can, and console input arrives on the JTAG serial endpoint"
+BRD-005: "I2C on GPIO 11/12 carries the fitted sensor stack at 0x10, 0x1c, 0x44 and 0x47, with LIS3MDL answering WHO_AM_I 0x3d and a BMP581 at chip id 0x50"
+SOC-001: "The board has 16 MB of flash and 8 MB of octal PSRAM, and the kernel runs from a 128 KB SRAM heap because PSRAM is reserved for userland"
+SOC-002: "Userland executes from a 1 MB PSRAM region at 0x3c220000 carved into 16 slots of 32 KB, and a slot is consumed per process, so enough concurrent processes exhaust it and further exec fails"
+FLS-001: "The app image is written at 0x20000 into a 4 MB factory slot described by partitions.csv, which is what esptool write_flash must be pointed at"
+FLS-002: "Root is a read-only image in flash, littlefs is at /mnt/lfs, and /tmp is a ramfs that truncates a stream at 2097152 bytes rather than growing"
+DEV-001: "The SSD1351 has no MISO line, no readable ID and an unreadable GRAM, so it cannot be probed in software and a dark panel is indistinguishable from a miswired one without driving it"
+DEV-002: "The card reports SDHC/SDXC with 249999360 sectors of 512 bytes, which is 122070 MiB, and on SDHC a read command takes a sector number rather than a byte address"
+DEV-003: "A register read's data token can arrive inside the eight clock bytes that follow a command frame, so a fixed reply window followed by a token search throws it away; one generous window scanned positionally is required"
+DEV-004: "SPI mode leaves CRC checking off, so a failed transfer is only detectable as a start token that never arrives, which is why a sector read is retried"
+DEV-005: "The card's volume is FAT32 with partition type 0x0c at LBA 2048, 512-byte sectors, 64 sectors per cluster so 32768 bytes per cluster, and the label TINYNODE"
+FS-001: "A FAT32 BPB carries the sector size, sectors per cluster, reserved sector count, FAT count, root cluster and FAT size, and every cluster number is read against those rather than assumed"
+FS-002: "Each long-filename entry holds 13 UCS-2 code units, is sequence-numbered, and the entries are stored in reverse order immediately before the 8.3 entry they belong to"
+FS-003: "A FAT entry's next cluster is the low 28 bits of the 32-bit word, with the top four bits reserved, and the end of a chain is any value at or above 0x0FFFFFF8"
+SSH-001: "SSH channels are window-controlled: the peer advertises a window and the sender must stop when it reaches zero until a WINDOW_ADJUST arrives, so a server that ignores the adjust while producing bulk output stalls permanently"
+SSH-002: "ONLCR is a terminal output discipline, not part of the SSH channel protocol, and applying it to channel data rewrites every 0x0a as CRLF and corrupts any binary stream"
+TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
+TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
+TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
+API-001: "This kernel's Mutex disables interrupts for the whole lifetime of the guard, so any code path that blocks, sleeps or waits on another task while holding one deadlocks with interrupts off"
+API-002: "esp-wifi executes parts of itself on heap-allocated stacks that this scheduler does not own, so a timer tick landing there produces a hardware frame whose stack pointer belongs to no task"
+```
+
+---
+
+## 5. Records
+
+Records are grouped in the order of the topic catalog, and numbered within each topic.
+
+```yaml
+- record_id: BRD-001
+  kind: BOARD
+  topic_id: BRD
+  title: "Nano ESP32 pins are numbered twice, and this build must use GPIO numbers"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The Arduino Nano ESP32's variant header defines the board's pins twice under BOARD_HAS_PIN_REMAP: an Arduino-style block where D0..D13 are 0..13 and A0..A7 are 17..24, and an ESP32-style block where D0 is 44, D1 is 43, D2..D7 are 5..10, D8..D13 are 17/18/21/38/47/48 and A0..A7 are 1..14. Both blocks describe the same physical pads and differ only in the number an API call must pass."
+  consequence: "EspressoOS is a Rust esp-hal build and names GPIO numbers directly, so kernel/src/main.rs passes GPIO11 and GPIO12 for I2C0 and GPIO48, GPIO38 and GPIO47 for SPI2. The cross-check that identifies the applicable block is the I2C pair: GPIO 11 and 12 are A4 and A5 only in the ESP32-style block, and the sensors answering on that pair confirms it. Getting the block wrong selects a different physical pin silently."
+  sources:
+    - "Arduino Nano ESP32 variant header: the BOARD_HAS_PIN_REMAP Arduino-style and ESP32-style blocks"
+    - "kernel/src/main.rs: drivers::i2c::init(peripherals.I2C0, peripherals.GPIO11, peripherals.GPIO12) and drivers::spi::init(peripherals.SPI2, peripherals.GPIO48, peripherals.GPIO38, peripherals.GPIO47)"
+    - "TinyNode .ai/core-reference.md BRD-006, retained in .ai/archived_logs/tinynode-inherited-ai-2026-12-09-210226.tar.gz"
+  verification: "Confirmed on this board on 2026-12-09: an I2C scan on GPIO 11/12 enumerated four devices and the SPI bus on GPIO 48/38/47 read the microSD's MBR, which only those pads can do. The panel's documented pins 48, 38, 18, 17 and 10 are D13, D11, D9, D8 and D7 only in the ESP32-style block, which is a second independent confirmation (BRD-002)."
+
+- record_id: BRD-002
+  kind: BOARD
+  topic_id: BRD
+  title: "The fitted panel is a 128x128 SSD1351 on GPIO 48/38/18/17/10 and its select floats unless driven"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The display is a Waveshare 1.5 inch RGB OLED built on the SSD1351 controller: 128 by 128 pixels, 65K colour, 4-wire SPI, self-illuminating with no backlight pin, and with no MISO line. Five signals are wired: SCL on GPIO 48, DIN on GPIO 38, CS on GPIO 18, DC on GPIO 17 and RST on GPIO 10. Clock and data are shared with the carrier's microSD by design, and the sharing is safe only because the panel has no MISO and the card's select is held high unless asserted."
+  consequence: "The panel's chip select is the only thing keeping card traffic out of the display, so leaving it floating means every sector the card reads is clocked into the panel as data. EspressoOS had no panel driver and never configured GPIO 18 or GPIO 10, so both floated; on 2026-12-09 the kernel was changed to drive CS high and RST low at boot, in that order, before the panel could see bus state coming out of reset. The panel stays dark until it grows a driver, which is intended, and because it cannot be probed in software (DEV-001) the operator's eye is the only test."
+  sources:
+    - "ASX00061 carrier schematic sheets 1 and 2: panel and microSD nets, the U2/U3 push-pull buffers on SCLK and MOSI, and the J2/J3 headers"
+    - "Waveshare 1.5inch RGB OLED Module wiki: SSD1351, 128x128, 65K colour, 4-wire SPI as shipped, and no backlight"
+    - "kernel/src/main.rs: PANEL_CS_GPIO 18 and PANEL_RST_GPIO 10, configured as outputs with CS high and RST low before the SD card is brought up"
+    - "TinyNode .ai/core-reference.md BRD-007, retained in .ai/archived_logs/tinynode-inherited-ai-2026-12-09-210226.tar.gz"
+  verification: "The wiring is independently confirmed by TinyDesk having driven this same panel at 8 MHz through these pins. The defect and its fix were observed on this bench on 2026-12-09: with the pins unconfigured, sustained SD reads produced what the operator described as pixel snow, and the operator reported the snow gone after the CS/RST fix was flashed. That is a direct cause-and-effect confirmation on the hardware rather than an inference from the schematic."
+
+- record_id: BRD-003
+  kind: BOARD
+  topic_id: BRD
+  title: "The carrier microSD shares clock and data with the panel and its select is a solder jumper on GPIO 7"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The carrier's microSD socket is SPI-only and shares SCLK at GPIO 48 and MOSI at GPIO 38 with the panel, both passing through the carrier's push-pull translator. MISO returns on GPIO 47 and is card-only. Card select is not a fixed pin: it is one of three solder jumpers, SJ1 routing D4 at GPIO 7, SJ2 routing D3 at GPIO 6 and SJ3 routing D2 at GPIO 5, onto a single node that also enables the translator and is pulled up, so an unbridged jumper leaves the card deselected. DAT1, DAT2 and card-detect are unconnected, so 1-bit SPI is the only mode available."
+  consequence: "kernel/src/drivers/sd.rs is built for exactly one configuration: SD_CS_PIN 7, the jumper bridged on this unit. A different unit with SJ2 or SJ3 bridged would enumerate on GPIO 6 or 5 and fail here, so the constant has to be checked against the board rather than assumed. Because select is the only separator, the SD driver asserts only its own CS and every transaction goes through spi::with_bus, which releases the bus between operations so the panel can interleave safely once it has a driver."
+  sources:
+    - "ASX00061 carrier schematic sheet 2: microSD J9 with CS, MOSI, SCLK and MISO, the SJ1/SJ2/SJ3 jumper block, R1 pull-up and U1 buffer enable"
+    - "kernel/src/drivers/sd.rs: const SD_CS_PIN: u8 = 7"
+    - "kernel/src/drivers/spi.rs: xfer() and with_bus()"
+  verification: "Confirmed on this board: with CS on GPIO 7 the card answers with OCR c0ff8000, an MBR signature aa55 at LBA 0 and the volume label TINYNODE (DEV-002, DEV-005). Chasing candidate pins without deselecting the others produced a false hit on GPIO 6 during bring-up, which is recorded here because it shows the jumper is the only thing that distinguishes the three."
+
+- record_id: BRD-004
+  kind: BOARD
+  topic_id: BRD
+  title: "The console is native USB Serial/JTAG, which esptool can drive and espflash cannot"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The board exposes the ESP32-S3's native USB Serial/JTAG peripheral rather than a USB-UART bridge. Console input therefore arrives on that peripheral's endpoint, not on UART0's FIFO, and the host sees a CDC device that disappears and reappears when the chip resets."
+  consequence: "The kernel was patched to read the JTAG serial endpoint: kernel/src/drivers/uart.rs reads EP1 at 0x6003_8000 and enables it with bit 2 of EP1_CONF, because the stock upstream driver read only UART0 and the board appeared to ignore the keyboard. Flashing follows from the same fact: espflash cannot connect over this port at all, so the recipe is espflash save-image followed by esptool write_flash (TOL-001). Opening the serial port with DTR or RTS asserted resets or holds the chip, so probes must lower both."
+  sources:
+    - "kernel/src/drivers/uart.rs: the EP1 read at 0x6003_8000 and the EP1_CONF bit 2 write"
+    - "Espressif ESP32-S3 TRM: USB Serial/JTAG controller registers EP1 and EP1_CONF"
+    - "espflash, measured on this bench 2026-12-09"
+  verification: "Confirmed on this bench: esptool at 460800 reads the MAC and writes the app image, espflash fails to connect over the same port, and the shell responds to typed commands only after the EP1 read was added. Opening the port with pyserial and asserting rts/dtr was observed to reset the board; lowering both before reading leaves it running, which is what uptime probes rely on."
+
+- record_id: BRD-005
+  kind: BOARD
+  topic_id: BRD
+  title: "The I2C bus carries four devices at 0x10, 0x1c, 0x44 and 0x47"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "On I2C at GPIO 11 and 12 the fitted stack answers at 0x10, 0x1c, 0x44 and 0x47. The magnetometer at 0x1c identifies as an LIS3MDL with WHO_AM_I 0x3d, and the pressure sensor at 0x47 reports chip id 0x50, which is a BMP581."
+  consequence: "No sensor driver exists in this project yet; the devices are reachable but nothing polls them. The addresses are recorded so a future driver does not have to re-discover them, and so a wiring fault is distinguishable from a software fault: an empty scan means the harness or the pins, not the driver."
+  sources:
+    - "Measurement on this bench 2026-12-09: i2c scan, and WHO_AM_I and chip-id reads through the kernel's i2c driver"
+    - "ST LIS3MDL datasheet: WHO_AM_I register 0x0F fixed value 0x3d"
+    - "Bosch BMP581 datasheet: chip id register 0x01 fixed value 0x50"
+  verification: "Enumerated and identified on this board on 2026-12-09 with the kernel's own scanner after the I2C remap to GPIO 11/12. This is a bus-level confirmation only: no measurement of either sensor's data has been made in this project."
+
+- record_id: SOC-001
+  kind: SOC
+  topic_id: SOC
+  title: "16 MB flash, 8 MB octal PSRAM, and a 128 KB SRAM heap"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The fitted ESP32-S3 has 16 MB of flash and 8 MB of octal PSRAM. The kernel keeps its own allocations on a 128 KB internal SRAM heap and adds the PSRAM to the heap as a separate region above it."
+  consequence: "SRAM is the scarce resource and PSRAM is the plentiful one, which is the opposite of what a naive port assumes. Every unbounded buffer in the kernel is therefore a risk: the SSH transmit queue was an ordinary Vec and a session that outran the link grew it until an allocation failed, killing the connection. It is now capped at 16 KiB, which converts the growth into backpressure rather than a heap failure."
+  sources:
+    - "Measurement on this board 2026-12-09: boot log '[kernel] PSRAM added to heap: 7340032 bytes @ 0x3c320000 (1MB reserved for Userland @ 0x3c220000)' and '[kernel] Memory: 128 KB SRAM heap + 8 MB Octal PSRAM'"
+    - "kernel/src/main.rs and kernel/src/mm/heap.rs: the SRAM heap and the PSRAM addition"
+    - "kernel/src/drivers/ssh/mod.rs: const MAX_TX_BUFFER_SIZE: usize = 16 * 1024"
+  verification: "Read from this board's own boot log and checked against /proc/meminfo, which reports MemFree around 7171088 bytes because PSRAM dominates the total. The SRAM figure is the kernel's heap as it configures it, not a datasheet limit, and is recorded as fitted rather than as silicon."
+
+- record_id: SOC-002
+  kind: SOC
+  topic_id: SOC
+  title: "Userland runs from 16 PSRAM slots of 32 KB and a slot is spent per process"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "Userland images execute from a 1 MB PSRAM region reserved at 0x3c220000, divided into 16 slots of 32768 bytes. The split is arithmetic rather than arbitrary: the region divides evenly into 32 slots of 16 KB, 16 of 32 KB or 8 of 64 KB, and 32 KB was chosen as the balance between per-process headroom and concurrency."
+  consequence: "A slot is allocated per process, not per binary, so concurrency is the constraint: twelve backgrounded `sh -c 'sleep N'` drove the free count to ten and further execs failed with 'Error executing: /bin/cat'. An agent or user seeing unexplained exec failures should read /proc/zoneinfo before suspecting the binary. The stride is visible as 0x8000 in /proc/<pid>/maps."
+  sources:
+    - "kernel/build.rs and kernel/src/mm/psram_exec.rs: SLOT_SIZE 32 KB and SLOT_COUNT 16"
+    - "kernel/src/fs/procfs.rs: /proc/zoneinfo printing the slot constants rather than a literal"
+    - "Measurement on this board 2026-12-09: twelve concurrent `sh -c 'sleep 8'` reduced free slots to ten and the next exec failed"
+  verification: "Confirmed on hardware: /proc/zoneinfo reported SlotsTotal 16, /proc/<pid>/maps showed a 0x8000 stride, and the exec failure above was reproduced deliberately. The 24-slot variant considered during design was arithmetically impossible for a 1 MB region and was rejected on that basis."
+
+- record_id: FLS-001
+  kind: FLASH
+  topic_id: FLS
+  title: "The app image lives at 0x20000 in a 4 MB factory slot"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "partitions.csv lays out 16 MB of flash with the application in a factory slot of 4 MB starting at offset 0x20000, followed by the data partitions."
+  consequence: "esptool write_flash must be pointed at 0x20000 with the image produced by espflash save-image; writing at 0x0 writes over the bootloader and partition table and bricks the boot until the full image is restored. Flash size must be passed as 16mb when saving, because the tool otherwise assumes the default and produces an image that does not cover the part."
+  sources:
+    - "partitions.csv in this repository"
+    - "espflash save-image --chip esp32s3 --flash-size 16mb -T partitions.csv"
+  verification: "Exercised repeatedly on this bench on 2026-12-09: images written at 0x20000 boot and report 'Hash of data verified'. The board has been reflashed through this path more than twenty times in this session with no partition damage."
+
+- record_id: FLS-002
+  kind: FLASH
+  topic_id: FLS
+  title: "Root is a read-only flash image, littlefs is at /mnt/lfs, and /tmp truncates at 2 MiB"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The VFS mounts an espfs image read-only at root, littlefs at /mnt/lfs, ramfs at /tmp, /run and /mnt, procfs and sysfs, and devfs, with the FAT32 card at /mnt/sd when one is fitted. A stream written to a /tmp file stops at exactly 2097152 bytes."
+  consequence: "A test that writes a large file to /tmp silently measures the ramfs ceiling rather than the storage path, which is a false negative waiting to happen: the write stops early, the hash still matches because the bytes written were correct, and only the size reveals the truncation. Bulk test output belongs on the card, and a size check belongs beside every digest check."
+  sources:
+    - "Measurement on this bench 2026-12-09: `sdbench /mnt/sd/blk64k.bin 4096 100 stream > /tmp/hundred.bin` produced exactly 2097152 bytes"
+    - "boot log: 'VFS: mounted devfs, espfs (/), littlefs (/mnt/lfs), ramfs (/tmp, /run, /mnt), procfs, sysfs'"
+  verification: "Confirmed by measurement, not by reading the mount table: a 100-copy stream that should have produced 6553600 bytes produced exactly 2097152 and hashed correctly for the 32 copies it contained, which matched an independently computed hash of 32 copies."
+
+- record_id: DEV-001
+  kind: DEVICE
+  topic_id: DEV
+  title: "The SSD1351 cannot be probed: no MISO, no readable id, unreadable GRAM"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The SSD1351 has no MISO line on this module and exposes no register that reports an identity that can be read back over 4-wire SPI; its GRAM cannot be read either."
+  consequence: "A panel fault and a wiring fault are indistinguishable to software, so the only test is to drive it and look. This is why the panel's select floating for lack of a driver was invisible until the card started clocking into it: nothing could detect the panel was listening. Any future driver must keep the framebuffer in PSRAM because the glass cannot be read back, and any self test must be judged by a human."
+  sources:
+    - "Waveshare 1.5inch RGB OLED Module wiki: module pinout has no MISO and the display is write-only"
+    - "Solomon Systech SSD1351 datasheet: GRAM read is not available over this module's 4-wire SPI configuration"
+  verification: "Confirmed by absence on this bench: the panel produced a correct picture when TinyDesk drove these pins, and produced pixel snow when another driver clocked the shared bus with CS floating, with no software-visible difference between the two states other than the operator's eye."
+
+- record_id: DEV-002
+  kind: DEVICE
+  topic_id: DEV
+  title: "The card is SDHC with 249999360 sectors, and a read takes a sector number"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The fitted card reports itself high-capacity with 249999360 sectors of 512 bytes, which is 122070 MiB, derived from its CSD at boot. On an SDHC or SDXC card CMD17 and CMD18 take a sector number as their argument rather than a byte address; on an SDSC card they take a byte address."
+  consequence: "kernel/src/drivers/sd.rs keeps the addressing mode as state from enumeration rather than re-deriving it per call, because the failure is invisible on LBA 0 -- address zero is zero in both modes -- and only appears on a later read. Capacity comes from the CSD rather than the OCR, and a card that will not surrender its CSD reports zero sectors, which is the safer failure: a filesystem that trusted a wrong capacity would mount a truncated volume."
+  sources:
+    - "SD Physical Layer Simplified Specification: CMD17 READ_SINGLE_BLOCK argument is a byte address on SDSC and a sector number on SDHC/SDXC"
+    - "kernel/src/drivers/sd.rs: address() applying the geometry's high_capacity flag, and the CSD parse in read_reg_block"
+    - "Measurement on this bench 2026-12-09: '[sd] card ready: SDHC/SDXC, 249999360 sectors of 512 B (122070 MiB)'"
+  verification: "Confirmed on this board: the boot line's capacity agrees with the figure the host reported for the same card with df before it was moved, which is an independent measurement rather than the driver agreeing with itself."
+
+- record_id: DEV-003
+  kind: DEVICE
+  topic_id: DEV
+  title: "A CSD data token can arrive inside the eight slack bytes after the command"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "In SPI mode every command is followed by eight clock bytes before the response, and a register read's start token and data can begin inside that window rather than after it."
+  consequence: "A parser that reads a fixed reply window and then searches afterwards for a start token has already consumed and discarded the token, which presents as R1 being correct while the data never appears. kernel/src/drivers/sd.rs reads one generous 40-byte window and scans it positionally for R1, then the token, then the data. The same shape is required for any future register read on this card, including CMD9 for the CSD and CMD10 for the CID."
+  sources:
+    - "SD Physical Layer Simplified Specification: SPI mode command frame, NCR and the response/start-token timing"
+    - "kernel/src/drivers/sd.rs: read_reg_block and its positional scan of a single window"
+  verification: "Found and fixed on this bench: CMD9 answered R1=0 with the token never located until the parser was changed to one window with a positional scan, after which the CSD decoded and the capacity matched the host's independent figure (DEV-002)."
+
+- record_id: DEV-004
+  kind: DEVICE
+  topic_id: DEV
+  title: "SPI mode leaves CRC off, so a lost transfer is only visible as a missing start token"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "Cards enter and remain in SPI mode with CRC checking disabled by default, so a transfer that is corrupted on the wire is not detected by the protocol. What is detectable is a transfer that never produced a valid start token."
+  consequence: "The only defence available at the driver level is to notice the absence of the token and ask again, so kernel/src/drivers/sd.rs retries a sector read three times; that took the error rate from intermittent to repeatable on this bench. This is an implementation choice, not a standard limit, and it does not make reads safe against silent corruption: integrity has to be checked above the driver, which is why the test tools hash every byte they read rather than counting bytes."
+  sources:
+    - "SD Physical Layer Simplified Specification: SPI mode CMD59 CRC_ON_OFF and the default with CRC disabled"
+    - "kernel/src/drivers/sd.rs: the three-attempt loop in read_block"
+  verification: "Observed on this bench: before the retry loop, a 64 KiB read in small chunks failed somewhere past 40 KiB on most runs and completed on some, at a different offset each time, while a single-sector read always succeeded. The retry loop made the behaviour repeatable. A later and unrelated fault produced a similar symptom, so the lesson is that this symptom alone does not identify the cause."
+
+- record_id: DEV-005
+  kind: DEVICE
+  topic_id: DEV
+  title: "The volume is FAT32 with type 0x0c, 32768-byte clusters and the label TINYNODE"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The card's MBR carries the 0x55aa signature and one FAT32 partition of type 0x0c starting at LBA 2048. Its BPB declares 512-byte sectors and 64 sectors per cluster, so 32768 bytes per cluster, 3905252 clusters, and the volume label TINYNODE."
+  consequence: "kernel/src/fs/fat32.rs discovers the partition from the MBR rather than assuming LBA 2048, and takes sector size, cluster size, reserved sectors, FAT count and root cluster from the BPB, so a reformatted card with different geometry still mounts. The volume is mounted read-only and write_at returns NotSupported deliberately: FAT has no journal, the card holds the operator's data, and there is no failed-write case that leaves the volume trustworthy."
+  sources:
+    - "Microsoft FAT32 file system specification: partition type 0x0c, BPB field offsets and cluster arithmetic"
+    - "kernel/src/fs/fat32.rs: the MBR scan, the BPB parse and write_at returning NotSupported"
+    - "Measurement on this bench 2026-12-09: '[fat32] volume at LBA 2048, 512 B/sector x 64 = 32768 B/cluster, 3905252 clusters, label \"TINYNODE\", type FAT32'"
+  verification: "Confirmed on this board: the mount line above, `ls /mnt/sd` listing the expected four entries, and sha256 of three files matching the digests recorded on the host before the card was fitted. The volume label and geometry also agree with what the host reported for the same card with blkid and df."
+
+- record_id: FS-001
+  kind: PROTOCOL
+  topic_id: FS
+  title: "FAT32 cluster and FAT arithmetic comes from the BPB"
+  status: SOURCED
+  verified_date: 2026-12-09
+  statement: "The FAT32 BPB gives bytes per sector, sectors per cluster, reserved sector count, number of FATs, sectors per FAT, root cluster and the total sector count. A cluster number maps to a data offset as (cluster - 2) times sectors-per-cluster, added to the first data sector, which is the reserved run plus the FATs plus the root directory run."
+  consequence: "Every one of those values is read at mount time rather than assumed, because a card formatted elsewhere will differ. Clusters are numbered from 2, so 0 and 1 are reserved and are not data, which is the classic off-by-two in this filesystem. The kernel keeps the computed first-data-sector as state so the arithmetic is done once."
+  sources:
+    - "Microsoft FAT32 file system specification, sections on the BPB and on FAT32 cluster numbering"
+    - "kernel/src/fs/fat32.rs: Fat32Inner's BPB fields and the cluster-to-offset computation"
+  verification: "Not yet independently confirmed on this project's hardware beyond the volume mounting and reading correctly, which is a coarse check: a wrong first-data-sector would be caught, a subtle error in a rarely used path would not. It is SOURCED rather than VERIFIED because no test has compared a computed offset against a known-good free-cluster map."
+
+- record_id: FS-002
+  kind: PROTOCOL
+  topic_id: FS
+  title: "A long filename is 13 UCS-2 code units per entry, stored in reverse order"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "Long filenames are stored in entries that each carry 13 UCS-2 code units, split across three fields of 5, 6 and 2 characters. The entries carry a sequence number and are stored in reverse order immediately before the 8.3 entry they belong to, and a sequence number with the top bit set marks the last fragment."
+  consequence: "Reading them in file order gives the name backwards, which is the mistake to avoid: kernel/src/fs/fat32.rs collects the fragments and assembles them in reverse. A name that fits 8.3 is stored only in the short entry, whose case is carried in a flag byte rather than in the characters, so the short name must be rendered honouring that flag or a file appears in the wrong case."
+  sources:
+    - "Microsoft FAT32 file system specification, section on long filename entries and their ordering"
+    - "kernel/src/fs/fat32.rs: the LFN assembly and the 8.3 rendering that honours the NT lowercase bits"
+  verification: "Confirmed on this bench: the card's `telemetry` directory and `sample.csv` file are long-form names and both resolve and read correctly, with sha256 matching the host digest. A mis-ordered or mis-cased assembly would have failed to open the path at all."
+
+- record_id: FS-003
+  kind: PROTOCOL
+  topic_id: FS
+  title: "A FAT entry's next cluster is the low 28 bits, and 0x0FFFFFF8 ends the chain"
+  status: SOURCED
+  verified_date: 2026-12-09
+  statement: "Each FAT entry is 32 bits but only the low 28 carry the next cluster; the top four bits are reserved and must be masked off. A chain ends at any value at or above 0x0FFFFFF8, and 0x0FFFFFF7 marks a bad cluster rather than a link."
+  consequence: "Failing to mask yields cluster numbers in the billions, which read as an out-of-range offset or as an apparently endless chain. kernel/src/fs/fat32.rs masks to 28 bits and treats the reserved range as end-of-chain, and walks with a bound so a loop in a corrupt FAT terminates instead of hanging the kernel."
+  sources:
+    - "Microsoft FAT32 file system specification, section on FAT entry values and end-of-chain markers"
+    - "kernel/src/fs/fat32.rs: the 28-bit mask and the chain walk"
+  verification: "SOURCED only: the card's files are contiguous enough that a multi-cluster walk has been exercised on the 64 KiB file but not on a deliberately fragmented one, so a mis-mask that happened to work on this card would not have been caught. A fragmentation test is the confirmation this record is waiting for."
+
+- record_id: SSH-001
+  kind: PROTOCOL
+  topic_id: SSH
+  title: "SSH channels are window-controlled and a sender must stop at zero"
+  status: SOURCED
+  verified_date: 2026-12-09
+  statement: "An SSH channel is opened with an initial window size in bytes. The sender may transmit up to that window and must stop when it reaches zero, resuming only when a CHANNEL_WINDOW_ADJUST message adds to it."
+  consequence: "A server that produces bulk output has to account for the window and for window adjusts, or it will transmit past what the peer will accept and stall. kernel/src/drivers/ssh/mod.rs tracks send_window, subtracts what it sends and adds what a WINDOW_ADJUST grants, and caps a single packet at the peer's maximum packet size minus framing. This is a contract the peer enforces, so the failure mode of getting it wrong is a silent stall rather than an error."
+  sources:
+    - "RFC 4254, section 5.2: channel window adjustment and the initial window"
+    - "kernel/src/drivers/ssh/mod.rs: pump_shell_output and the SSH_MSG_CHANNEL_WINDOW_ADJUST handler"
+  verification: "The implementation follows the RFC and transfers complete, but the specific failure of ignoring a window adjust has not been reproduced here, so the record stays SOURCED. An open stall that is under investigation affects bulk transfers and is recorded in the log; it is not yet attributed to this mechanism and this record must not be cited as its cause."
+
+- record_id: SSH-002
+  kind: PROTOCOL
+  topic_id: SSH
+  title: "ONLCR belongs to a terminal, and applying it to channel data corrupts binaries"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "ONLCR is a termios output flag that maps a newline to carriage-return plus newline as data leaves a terminal. It is a property of a terminal device, not of the SSH connection protocol, which transports opaque bytes on a channel."
+  consequence: "The session console applied ONLCR to everything written to it, including a file being streamed to the client, so every 0x0a arrived as 0x0d 0x0a and a binary transfer was corrupted while text looked perfect. The kernel now exposes TC_RAW, an ioctl on the session console that turns output post-processing off for a caller emitting bytes and back on afterwards; the terminal behaviour is unchanged for shells. Any future program that writes binary to a session must set it, and a receiver must verify a digest rather than eyeball the data."
+  sources:
+    - "POSIX termios: ONLCR in c_oflag"
+    - "kernel/src/session.rs: the raw flag, the onlcr_chunks bypass in write, and the TC_RAW ioctl on SessionConsole"
+    - "userland/libc/src/lib.rs: set_raw and TC_RAW 0x7001"
+  verification: "Confirmed by measurement on this bench: a 64 KiB file with a byte pattern arrived with an extra 0x0d before every 0x0a, and the pattern could not be located in the received stream at all. After TC_RAW the same transfer hashed to 4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2, matching the host."
+
+- record_id: TOL-001
+  kind: TOOLCHAIN
+  topic_id: TOL
+  title: "Build with cargo, save a full image with espflash, flash it at 0x20000 with esptool"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The kernel and its embedded userland build with cargo against the esp Rust toolchain. The resulting ELF is converted to a full flash image by espflash save-image with the chip, flash size and partition table named, and written by esptool at 0x20000."
+  consequence: "espflash cannot connect to this board's native USB port (BRD-004), so it is used only as an image builder and never as the flasher. The recipe is: set PATH to the esp toolchain and RUSTC to ~/esp-rust/esp-os/bin/rustc, run cargo build --release at the repository root, run espflash save-image --chip esp32s3 --flash-size 16mb -T partitions.csv on target/xtensa-esp32s3-none-elf/release/kernel, then esptool --chip esp32s3 -p <port> -b 460800 --before default_reset --after hard_reset write_flash 0x20000 <image>. The serial port number changes across resets, so it must be globbed rather than assumed. A hung board is recovered with esptool read_mac, which resets it."
+  sources:
+    - "espflash and esptool, as installed on this bench"
+    - "Cargo.toml, rust-toolchain.toml, espflash.toml and partitions.csv in this repository"
+  verification: "Exercised on this bench through the whole session: every image described in the log was built and flashed this way, the app wrote at 0x20000 with esptool reporting a verified hash, and the recipe rebuilt successfully after the tree was moved to a new path."
+
+- record_id: TOL-002
+  kind: TOOLCHAIN
+  topic_id: TOL
+  title: "The esp toolchain's rust-src is pruned and needs a full copy"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The esp Rust toolchain ships a pruned rust-src that cannot build a component which needs the standard library."
+  consequence: "The build is pointed at a toolchain home at ~/esp-rust/esp-os assembled as a hardlink copy with a full nightly-2026-06-30 rust-src in place, and RUSTC is set to that directory's rustc. A fresh machine needs this directory built before anything here compiles; it is a property of the toolchain distribution, not of this project, and it is recorded so the setup is repeatable rather than remembered."
+  sources:
+    - "esp Rust toolchain installation on this bench, and the rust-src directory it ships"
+    - "~/esp-rust/esp-os on this bench: the hardlink copy with the full nightly rust-src"
+  verification: "Confirmed by the build failing against the stock toolchain and succeeding against the copy, reproducibly, including after the repository was moved to a new path. The directory lives outside the repository and is therefore not backed up by it."
+
+- record_id: TOL-003
+  kind: TOOLCHAIN
+  topic_id: TOL
+  title: "A userland binary must be listed in APPS in kernel/build.rs"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "The kernel's build script reads an APPS list of names, rebuilds each corresponding source file under userland/apps/src/bin, patches its relocations and embeds it into the espfs image that becomes the root filesystem."
+  consequence: "Writing a new program is not enough: if its name is absent from APPS, the binary is never built or embedded, and the board reports the command as unknown with nothing on the host to suggest why. The build script forces the source's modification time to make cargo rebuild it, so an edit to an already-listed program does take effect. A program also has to fit the per-process slot budget (SOC-002) to run, which is a separate and much larger constraint."
+  sources:
+    - "kernel/build.rs: the APPS list and the relocation patching that embeds each binary"
+  verification: "Confirmed on this bench: sdread and sdbench were written, added to APPS, and became runnable; sdbench was silently absent until it was added, despite compiling cleanly on its own."
+
+- record_id: API-001
+  kind: EXTERNAL
+  topic_id: API
+  title: "This kernel's Mutex disables interrupts for the guard's lifetime"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "kernel/src/arch/xtensa/sync.rs implements a Mutex whose lock disables interrupts and whose drop restores the previous interrupt state, so a guard is held with interrupts off for as long as it lives."
+  consequence: "Nothing that blocks, sleeps, or waits on another task may run under one of these guards, because the task that would wake it cannot run while interrupts are off. It also means a pending timer tick is delivered the moment a guard is released, so a switch can be requested from inside a deeply nested call that thought it was alone. This is the mechanism behind the rule that read and write release the fd table guard before touching an inode, and behind the SPI bus being held across a whole transaction rather than per byte."
+  sources:
+    - "kernel/src/arch/xtensa/sync.rs: Mutex, CriticalSection and interrupts::disable"
+    - "kernel/src/vfs/mod.rs: the comment recording that read and write release the fd guard before calling read_at and write_at"
+  verification: "Read from the implementation and confirmed by behaviour: a five-minute stall with the console dead is the signature of a task waiting under a guard, and the one console wedge observed in this session was produced by nesting a syscall from inside another syscall, which is the same hazard from the other direction."
+
+- record_id: API-002
+  kind: EXTERNAL
+  topic_id: API
+  title: "esp-wifi runs on heap stacks this scheduler does not own"
+  status: VERIFIED
+  verified_date: 2026-12-09
+  statement: "esp-wifi executes parts of its own code on stacks it allocates, not on the stack of the task that called into it, so a timer tick arriving inside that code produces a hardware frame whose stack pointer lies outside every task stack this scheduler knows about."
+  consequence: "A scheduler that saves the frame of the current task without checking where that frame lives will store a foreign stack pointer into a process's saved context, after which the process resumes with its context on somebody else's buffer. kernel/src/scheduler/mod.rs therefore refuses to switch when the frame's stack pointer is not inside the running task's stack, and counts the refusals in /proc/stat. Two hypotheses about this were tested and disproved and must not be revived without new evidence: that the current-task variable goes stale, which the sched_repaired counter refutes at zero, and that a resumed task inherits an elevated PS.INTLEVEL, which measurement refutes because every switch enters at level 3."
+  sources:
+    - "kernel/src/scheduler/mod.rs: the stack-ownership check in preempt_switch and the sched_deferred counter"
+    - "Measurement on this bench 2026-12-09: '[sched] foreign stack: cur 14 (/bin/sdbench) user true SP 3fca0c80 PC 4037a307' with 0x4037a307 resolving through addr2line to esp_wifi::common_adapter::semphr_take"
+  verification: "Confirmed by addr2line against this project's own kernel ELF: the program counter of the offending frame resolves into esp_wifi, and its stack pointer lies in the DRAM heap rather than in any task stack printed at the same moment. The two disproved hypotheses are recorded because both were acted on before the counters refuted them."
+```
+
+---
+
+## 6. Record template
+
+```yaml
+- record_id: <TOPIC>-<NNN>
+  kind: BOARD | SOC | FLASH | DEVICE | PROTOCOL | EXTERNAL | TOOLCHAIN
+  topic_id: <TOPIC>
+  title: "Short noun phrase"
+  status: VERIFIED | SOURCED | INFERRED
+  verified_date: YYYY-MM-DD
+  statement: "What the source says, with exact values and units"
+  consequence: "What it means for this project, or where it is implemented"
+  sources:
+    - "Document or repository, revision/path/symbol, or datasheet name and revision"
+  verification: "How and when it was confirmed, or why it is not yet confirmed; then any 'Revised <date> (core-log entry N): ...' notes"
+```
+
+---
+
+## 7. Maintenance boundary
+
+- Keep external facts, their sources, and their verification status here.
+- Facts shared with the upstream EspressoOS project or with TinyNode belong to those projects' references, not this file. TinyNode's reference is archived in `.ai/archived_logs/` and remains live in the TinyNode repository; cite it rather than copying it record by record.
+- Keep build results, failures, rationale, and chronology in `core-log.md`; cite a log entry number in `verification` instead of repeating it. An image's size and hash are log material, not reference material.
+- Do not add speculative records for topics that have not been looked up. An unanswered question stays out of this file until a source answers it.
+- Keep this file current rather than historical: when a record's source is replaced by a newer document or tool version, or its fact changes, revise the record in place and let git and `core-log.md` carry the history (section 1).
+- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-001, FS-003 and SSH-001 are the current three.
+- A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
+
+```yaml
+last_reviewed: 2026-12-09
+```
+
+---
+
+## 8. Retired record ids
+
+These ids are no longer records. Each one's facts that are still true were carried into the record named, so code, documents and log entries that cite a retired id should be read as citing that record. The full text is in git history.
+
+| Retired id | Now in | What it said |
+|---|---|---|
+| None. | | |
+
+---
