@@ -265,3 +265,37 @@ Make sockets block, because it is what actually blocks `ping`, `curl` and `nsloo
 - User Test: NOT RUN
 
 ---
+## 9 COMMIT Unreleased 2026-12-10T07:08:40-07:00
+
+#### Coming From:
+
+Unreleased 191891e
+
+#### Purpose:
+
+Replace the fabricated `/proc/net/arp`, `/proc/net/route` and `/proc/net/dev` output and the invented `ifconfig` counters with values this kernel actually observes, because they had been reporting a network the board is not on and actively distorted the diagnosis of the link.
+
+#### Outcome:
+
+Four files that answered with literal strings now report live state, and the fact that made this necessary is recorded as `API-007`: smoltcp publishes `ip_addrs()`, `routes()` and `routes_mut()` with a public `Route` carrying `cidr` and `via_router`, but its `neighbor_cache` is private with no accessor at any visibility, so an ARP table cannot be mirrored from the stack and is instead learned from the wire. The new `kernel/src/drivers/netinfo.rs` parses ARP frames inside `QueuedDevice::ingest` and holds a bounded table of 16 entries, with senders collected into a local array and committed only after the esp-wifi receive token is consumed, so no kernel `Mutex` is ever taken while a blob token is alive and the `API-003` deadlock cannot be reintroduced through diagnostics. Frame counters are incremented on that same path, which is the only one every frame takes in either direction, and `clear` counts the frames it drops. The net task publishes the address, prefix and route list from the live interface once a second in the existing diag sample, outside `NET_SOCKETS`, so a procfs reader never waits on the socket guard and a DHCP change is reflected without a reboot. `/proc/net/arp` and `/proc/net/route` now carry real values instead of a literal `192.168.1.x`, `/proc/net/dev` reports the observed counters in place of a fabricated megabyte, and `/dev/wlan0` gained `mac`, `prefix` and the four counter fields plus `dropped_frames` for userland to read; `ifconfig` prints the radio's own MAC and a netmask and broadcast derived from the prefix the stack holds, so a column cannot disagree with the address beside it, and an absent value prints as `-` rather than a plausible number. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the kernel after the IPv4-only arms were given explicit `#[allow(unreachable_patterns)]` so they still compile if IPv6 is enabled, `cargo check --release --features "smp pms"` clean, and 263 of 263 host tests. The image is 2215184 bytes with sha256 `6f316c0ea6e7083006f4c52bd9facba6e979a13fc073f21424d5b92bb4626edc`, written at 0x20000 with esptool reporting `Hash of data verified`. On the board `/proc/net/route` printed `10.10.0.0/24` connected and a default via `10.10.0.1`, `/proc/net/arp` held `10.10.0.1` at `e8:9f:80:1c:58:f1` which is the same gateway MAC the host reports, and after the host pinged the board it learned `10.10.0.42` at `10:98:19:2b:2b:79`, the host interface's own MAC derived from its `fe80::1298:19ff:fe2b:2b79` link-local address, which are two independent cross-checks rather than the board agreeing with itself. `ifconfig` reported `inet 10.10.0.37` with netmask `255.255.255.0`, broadcast `10.10.0.255` and `ether 20:6e:f1:31:67:5c`, the real efuse MAC that the earlier hardcoded `a0:76:4e:82:3a:10` had been hiding; `/proc/net/dev` agreed with it because both read one source. `wifi status` and `ip addr` still parse the extended snapshot correctly, `curl` still returns without the panic fixed in entry 8, and the earlier console regression holds at 3 of 3 runs and 300 of 300 `sdbench` passes. Not verified by this cycle: the counters and the neighbour table are exercised only by ordinary traffic and by a host ping, so their behaviour at the 16-entry bound and across a link drop that calls `clear` is reasoned from the code and not yet measured, and the `192.168.1.x` strings were never the cause of the host being unable to reach the board, only an obstruction to seeing that cause. Still open and unchanged: sockets never block, so `ping` and `curl` fail by construction even now that the link is up, and the intermittent loss of reachability that a replug clears is still unattributed. The operator tested the board and reported PASS. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 8 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds nine entries, and confirmed the reference gained exactly one record, `API-007`, with its fast-lookup line, one routing row, no retired id reused, and its index still listing the same ids in the same order.
+
+#### Next Steps:
+
+Make sockets block, which is now the only thing standing between the board and working network tools: `vfs::read` must honour `SO_RCVTIMEO` and `FIONBIO` instead of making a single `read_at` attempt, which needs a wait primitive that does not nest a syscall, the hazard `API-001` records, and it deserves its own plan. With `/proc/net/arp`, `/proc/net/route` and `/proc/net/dev` now truthful, the intermittent loss of reachability is measurable rather than guessed: when it drops, record the uptime, whether a `curl` from the board populates the host's neighbour entry, and whether the board's own table still holds the gateway, because those three separate a silent radio from a silent stack. Two decisions remain queued for the operator rather than an agent: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step that generates it from the `.example` file. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the SSH `exec` banner, prompt and echo and the missing exit-status, the single SSH socket that a port probe occupies, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, the three records in the reference fast-lookup index that section 4 omits, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/netinfo.rs
+- kernel/src/drivers/wifi.rs
+- kernel/src/drivers/wifi_queue.rs
+- kernel/src/fs/procfs.rs
+- userland/apps/src/bin/ifconfig.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

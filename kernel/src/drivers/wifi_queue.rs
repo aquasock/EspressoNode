@@ -58,13 +58,30 @@ impl QueuedDevice {
     /// accept a transmit.
     pub fn ingest<D: Device>(&mut self, dev: &mut D, now: Instant) -> usize {
         let mut n = 0;
+        // ARP senders are collected here and committed after the loop: taking a
+        // kernel Mutex while an esp-wifi receive token is alive would block the
+        // blob's own bookkeeping (core-reference API-003).
+        let mut learned: [Option<([u8; 4], [u8; 6])>; 4] = [None; 4];
+        let mut learned_len = 0;
         while self.rx.len() < RX_DEPTH {
             let frame = match dev.receive(now) {
                 Some((rx, _tx)) => phy::RxToken::consume(rx, |buf| buf.to_vec()),
                 None => break,
             };
+            // The token is gone by the time this line runs, so only atomics and
+            // a local array are touched here.
+            crate::drivers::netinfo::count_rx(frame.len());
+            if learned_len < learned.len() {
+                if let Some(pair) = crate::drivers::netinfo::parse_arp(&frame) {
+                    learned[learned_len] = Some(pair);
+                    learned_len += 1;
+                }
+            }
             self.rx.push_back(frame);
             n += 1;
+        }
+        for entry in learned.iter().flatten() {
+            crate::drivers::netinfo::learn_neighbor(entry.0, entry.1);
         }
         n
     }
@@ -85,6 +102,7 @@ impl QueuedDevice {
                 None => break,
             };
             phy::TxToken::consume(tok, frame.len(), |buf| buf.copy_from_slice(&frame));
+            crate::drivers::netinfo::count_tx(frame.len());
             n += 1;
         }
         n
@@ -92,6 +110,7 @@ impl QueuedDevice {
 
     /// Drops anything queued, for when the link has gone and the frames with it.
     pub fn clear(&mut self) {
+        crate::drivers::netinfo::count_dropped(self.rx.len() + self.tx.len());
         self.rx.clear();
         self.tx.clear();
     }

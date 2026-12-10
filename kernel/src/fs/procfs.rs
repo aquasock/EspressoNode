@@ -1163,29 +1163,10 @@ type         : rng\n"
                 }
                 out
             }
-            ProcFsFile::NetArp => {
-                alloc::format!(
-                    "IP address       HW type     Flags       HW address            Mask     Device\n\
-192.168.1.1      0x1         0x2         00:50:56:c0:00:08     *        wlan0\n\
-192.168.1.100    0x1         0x2         c0:49:ef:12:34:56     *        wlan0\n"
-                )
-            }
-            ProcFsFile::NetDev => {
-                alloc::format!(
-                    "Inter-|   Receive                                                |  Transmit\n\
- face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
-    lo:       0       0    0    0    0     0          0         0        0       0    0    0    0     0       0          0\n\
- wlan0: 1048576    4096    0    0    0     0          0         0  1048576    4096    0    0    0     0       0          0\n"
-                )
-            }
+            ProcFsFile::NetArp => crate::drivers::netinfo::render_arp(),
+            ProcFsFile::NetDev => crate::drivers::netinfo::render_dev(),
             ProcFsFile::NetDiag => crate::drivers::netdiag::render(),
-            ProcFsFile::NetRoute => {
-                alloc::format!(
-                    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
-wlan0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n\
-wlan0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
-                )
-            }
+            ProcFsFile::NetRoute => crate::drivers::netinfo::render_route(),
             ProcFsFile::LoadAvg => {
                 let pt = crate::scheduler::process::PROCESS_TABLE.lock();
                 let total_procs = pt.table.len();

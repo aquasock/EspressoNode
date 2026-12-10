@@ -240,6 +240,26 @@ fn wlan_snapshot() -> String {
         _ => "error",
     };
     let mut out = alloc::format!("state: {}\nssid: {}\nip: {}\nscan: {}\n", st, ssid, ip, scan);
+    // Facts ifconfig and ip need and used to invent: the radio's own MAC, the
+    // address prefix as the stack holds it, and the frame counters kept by
+    // QueuedDevice. Absent values print as `-` rather than as a plausible
+    // number, so a missing fact cannot be mistaken for a measured one.
+    let mac = match crate::drivers::netinfo::mac() {
+        Some(m) => alloc::format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        ),
+        None => String::from("-"),
+    };
+    let prefix = match crate::drivers::netinfo::ipv4() {
+        Some((_, len)) => alloc::format!("{}", len),
+        None => String::from("-"),
+    };
+    let (rx_frames, rx_bytes, tx_frames, tx_bytes, dropped) = crate::drivers::netinfo::counters();
+    out.push_str(&alloc::format!(
+        "mac: {}\nprefix: {}\nrx_frames: {}\nrx_bytes: {}\ntx_frames: {}\ntx_bytes: {}\ndropped_frames: {}\n",
+        mac, prefix, rx_frames, rx_bytes, tx_frames, tx_bytes, dropped
+    ));
     if ss == SCAN_DONE {
         for ap in scan_results() {
             out.push_str(&alloc::format!(
@@ -577,6 +597,7 @@ pub fn net_task(_arg: usize) {
     }
 
     let mac = device.mac_address();
+    crate::drivers::netinfo::set_mac(mac);
     let mut if_cfg = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress::from_bytes(&mac)));
 
     if_cfg.random_seed = uptime_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -931,6 +952,52 @@ pub fn net_task(_arg: usize) {
             next_diag_sample = uptime_ms().saturating_add(1_000);
             let connected = matches!(controller.is_connected(), Ok(true));
             crate::drivers::netdiag::sample_link(connected);
+            // Publish what /proc/net/route reports, straight from the live
+            // interface: the address and prefix from its CIDR list, and every
+            // route it actually holds. Read here, outside NET_SOCKETS, so a
+            // procfs reader never waits on the socket guard.
+            let mut published: Vec<([u8; 4], u8, Option<[u8; 4]>)> = Vec::new();
+            let mut own_ipv4: Option<([u8; 4], u8)> = None;
+            // smoltcp is built without proto-ipv6 here, so the Ipv4 alternatives
+            // below are irrefutable and the others unreachable; both are kept so
+            // this still compiles unchanged if IPv6 is ever enabled.
+            for cidr in iface.ip_addrs() {
+                #[allow(unreachable_patterns)]
+                let v4 = match cidr {
+                    smoltcp::wire::IpCidr::Ipv4(v4) => Some(v4),
+                    _ => None,
+                };
+                if let Some(v4) = v4 {
+                    if own_ipv4.is_none() {
+                        own_ipv4 = Some((v4.address().octets(), v4.prefix_len()));
+                    }
+                }
+            }
+            iface.routes_mut().update(|routes| {
+                for route in routes.iter() {
+                    #[allow(unreachable_patterns)]
+                    let v4 = match route.cidr {
+                        smoltcp::wire::IpCidr::Ipv4(v4) => Some(v4),
+                        _ => None,
+                    };
+                    let v4 = match v4 {
+                        Some(v4) => v4,
+                        None => continue,
+                    };
+                    let dest = v4.address().octets();
+                    let prefix_len = v4.prefix_len();
+                    #[allow(unreachable_patterns)]
+                    let gateway = match route.via_router {
+                        smoltcp::wire::IpAddress::Ipv4(gw) => Some(gw.octets()),
+                        _ => None,
+                    };
+                    if published.len() < 8 {
+                        published.push((dest, prefix_len, gateway));
+                    }
+                }
+            });
+            crate::drivers::netinfo::set_ipv4(own_ipv4);
+            crate::drivers::netinfo::set_routes(&published);
         }
 
         scheduler::yield_now();

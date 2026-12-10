@@ -107,6 +107,7 @@ rules:
 | How does a frozen board recover without a human pressing reset | `API-004`, `API-001` |
 | Why does a lock report itself re-entered after an interrupt | `API-005`, `API-001`, `API-003` |
 | Why does a closed socket panic the net task | `API-006` |
+| How do I read the real ARP and route tables | `API-007` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 
 ---
@@ -145,6 +146,7 @@ API-003: "esp-wifi waits for a contended blob mutex or semaphore by spinning on 
 API-004: "esp-hal leaves SWD, RWDT and both TIMG watchdogs disabled at init, and its Rwdt handle needs no LPWR peripheral, so this kernel arms the RTC watchdog itself at stage 0 with a reset-system action and the ROM reports that reset as 0x10"
 API-005: "A Mutex guard masks interrupts at PS.INTLEVEL 15 for its whole lifetime, so restoring a previously captured PS while the guard is live re-enables the level-2 and level-3 interrupts it was masking; on this board those are esp-wifi's, and its switcher can then abandon the frame with the lock held"
 API-006: "A smoltcp SocketHandle is an index into the socket set, not an identity: SocketSet::add reuses the first free slot, and get, get_mut and remove all panic when the slot is empty, so a handle kept past its socket's removal is either a dangling index or -- after reuse -- a different socket entirely"
+API-007: "smoltcp publishes its address list and route table through ip_addrs, routes and routes_mut with a public Route, but its neighbour cache is private with no accessor, so a real ARP table has to be learned from the ARP frames passing through QueuedDevice rather than mirrored from the stack"
 ```
 
 ---
@@ -555,6 +557,22 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/vfs/socket.rs: SocketInode::drop, which calls remove and is the only slot release"
     - "Measurement on this bench 2026-12-10 (core-log entry 8)"
   verification: "Reproduced on hardware before the fix and exercised after it: `curl 93.184.215.14` and `curl 10.10.0.42 8099` each panicked at smoltcp socket_set.rs:116 with 'handle does not refer to a valid socket', because sys_connect enqueues the connect and returns WouldBlock without waiting, the client closes the fd on that negative return, and SocketInode::drop removes the slot before the net task drains the queue. After the fix both commands return to the shell on two separate boots, and ten sequential failed connects left tcp=1 unchanged with no panic, so no slot was leaked by the abandoned commands. The aliasing half of the statement is read from add's slot scan and has not been provoked on hardware, since it requires a new socket to claim the slot between the close and the drain."
+
+- record_id: API-007
+  kind: EXTERNAL
+  topic_id: API
+  title: "smoltcp exposes its route table and address list but not its neighbour cache"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "InterfaceInner publishes ip_addrs() returning the CIDR list, routes() and routes_mut() exposing Routes::update, and Route is a public struct carrying cidr, via_router and the two expiry fields. Its neighbour cache is a private field with no accessor of any kind, at any visibility: the only neighbour queries available are private helpers, so a caller cannot enumerate what the stack has resolved. IpCidr is an alias of Cidr, whose address() and prefix_len() are public, and Ipv4Cidr::address() returns a concrete Ipv4Addr rather than the generic Address."
+  consequence: "A real ARP table cannot be mirrored from the stack, so kernel/src/drivers/netinfo.rs learns neighbours by parsing the ARP frames that pass through QueuedDevice instead. That has a property worth relying on: an entry means a host really did announce itself, so an empty table is evidence that nothing was heard -- which is exactly the question asked of /proc/net/arp while a link is suspect. The distinction must be documented wherever the file is read, because the table is an observation of the wire and not the stack's own cache: it can hold a host the stack has since aged out, and it will not show a neighbour the stack resolved from a frame this kernel never observed. Routes and addresses are published straight from the interface, so those two files do mirror the stack."
+  sources:
+    - "smoltcp 0.12.0 src/iface/interface/mod.rs: ip_addrs, routes, routes_mut public; neighbor_cache private with no accessor"
+    - "smoltcp 0.12.0 src/iface/route.rs: Route's public cidr and via_router fields, and Routes::update"
+    - "smoltcp 0.12.0 src/wire/ip.rs and src/wire/mod.rs: Cidr aliased as IpCidr, address() and prefix_len() public, Ipv4Cidr::address returning Ipv4Addr"
+    - "kernel/src/drivers/netinfo.rs: parse_arp and learn_neighbor, fed from QueuedDevice::ingest"
+    - "Measurement on this bench 2026-12-10 (core-log entry 9)"
+  verification: "Confirmed on hardware: after the change `/proc/net/arp` held `10.10.0.1` at `e8:9f:80:1c:58:f1`, the same gateway MAC the host reports for that address, and it then learned `10.10.0.42` at `10:98:19:2b:2b:79`, which is the host interface's own MAC derived from its `fe80::1298:19ff:fe2b:2b79` link-local address. Two independent cross-checks rather than the board agreeing with itself. `/proc/net/route` reported `10.10.0.0/24` connected and a default via `10.10.0.1`, matching the address the board holds, where it had previously printed a literal `192.168.1.x` on a network the board is not on."
 ```
 
 ---
