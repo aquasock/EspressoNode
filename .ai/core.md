@@ -32,7 +32,7 @@ Read this core.md file first. Treat core.md is the primary project-level source 
 
 ## Build Environment
 
-- The GitHub repository for this project is: https://github.com/aquasock/Escapement.git
+- The GitHub repository for this project is: https://github.com/aquasock/EspressoNode.git
 
 - open source whenever possible.
 
@@ -86,7 +86,7 @@ Read this core.md file first. Treat core.md is the primary project-level source 
 
 5. The user will test the changes and report their results.
 
-6. Gather any necessary data from the T Watch Ultra.
+6. Gather any necessary data from the Arduino Nano ESP32.
 
 7. Update core-log.md, then commit and push the repository.
 
