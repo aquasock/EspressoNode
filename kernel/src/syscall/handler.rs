@@ -818,6 +818,7 @@ fn sys_socket(args: &[usize]) -> isize {
         None => return KError::IoError.as_errno(),
     };
 
+    let mut udp_local_port: Option<u16> = None;
     let handle = if is_icmp {
         let rx_meta = alloc::vec![smoltcp::socket::icmp::PacketMetadata::EMPTY; 8];
         let rx_data = alloc::vec![0; 2048];
@@ -835,7 +836,18 @@ fn sys_socket(args: &[usize]) -> isize {
         let tx_data = alloc::vec![0; 2048];
         let rx_buf = smoltcp::socket::udp::PacketBuffer::new(rx_meta, rx_data);
         let tx_buf = smoltcp::socket::udp::PacketBuffer::new(tx_meta, tx_data);
-        let socket = smoltcp::socket::udp::Socket::new(rx_buf, tx_buf);
+        let mut socket = smoltcp::socket::udp::Socket::new(rx_buf, tx_buf);
+        // A UDP socket must be bound to a local port before it can send:
+        // smoltcp's send() rejects a packet with SendError::Unaddressable while
+        // the socket's own endpoint port is still 0, and write_at then falls
+        // through to WouldBlock. That is why every nslookup send failed. The
+        // caller is not required to call bind(), so pick an ephemeral port here,
+        // in the same range the net task uses for a TCP connect.
+        let local = 49152u16
+            .wrapping_add((crate::arch::xtensa::timer::uptime_ms() % 16384) as u16);
+        if socket.bind(local).is_ok() {
+            udp_local_port = Some(local);
+        }
         sockets.add(socket)
     } else {
         let rx_buf = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 4096]);
@@ -850,8 +862,9 @@ fn sys_socket(args: &[usize]) -> isize {
         is_udp,
         is_icmp,
         remote_endpoint: crate::arch::xtensa::sync::Mutex::new(None),
-        local_port: crate::arch::xtensa::sync::Mutex::new(None),
+        local_port: crate::arch::xtensa::sync::Mutex::new(udp_local_port),
         recv_timeout_ms: core::sync::atomic::AtomicU32::new(0),
+        recv_deadline_ms: core::sync::atomic::AtomicU32::new(0),
         non_blocking: core::sync::atomic::AtomicBool::new(false),
     });
 
@@ -905,32 +918,47 @@ fn sys_connect(args: &[usize]) -> isize {
         return 0;
     }
 
-    let cmd = crate::drivers::wifi::NetCmd::Connect {
-        // The net task upgrades this to decide whether the socket still exists;
-        // a closed fd must not leave it dereferencing a recycled handle.
-        inode: alloc::sync::Arc::downgrade(&inode),
-        ip: ip_bytes,
-        port,
-    };
-    crate::drivers::wifi::NET_CMD_QUEUE.lock().push(cmd);
-
-    let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
-    if let Some(sockets) = guard.as_mut() {
-        let sock = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
-        match sock.state() {
-            smoltcp::socket::tcp::State::Established => 0,
-            smoltcp::socket::tcp::State::Closed => {
-                if sock.remote_endpoint().is_some() {
-                    KError::IoError.as_errno()
-                } else {
-                    KError::WouldBlock.as_errno()
-                }
+    // Report progress and decide whether this is the first attempt under one
+    // lock, and queue the connect only on that first attempt. A caller that
+    // retries while the handshake is in flight must not enqueue it again: each
+    // extra entry would target a socket already in SYN-SENT, and the queue would
+    // grow for as long as the caller kept waiting.
+    let (state, has_remote) = {
+        let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
+        match guard.as_mut() {
+            Some(sockets) => {
+                let sock = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
+                (sock.state(), sock.remote_endpoint().is_some())
             }
-            smoltcp::socket::tcp::State::SynSent => KError::WouldBlock.as_errno(),
-            _ => KError::IoError.as_errno(),
+            None => return KError::IoError.as_errno(),
         }
-    } else {
-        KError::IoError.as_errno()
+    };
+
+    use smoltcp::socket::tcp::State as TcpState;
+    match state {
+        // Established before this call: nothing to wait for.
+        TcpState::Established => 0,
+        // Handshake in flight. The caller retries until the net task moves it on.
+        TcpState::SynSent | TcpState::SynReceived => KError::WouldBlock.as_errno(),
+        TcpState::Closed => {
+            if has_remote {
+                // Closed after a tuple was installed: the attempt failed.
+                KError::IoError.as_errno()
+            } else {
+                // A fresh socket. Queue the connect and tell the caller to wait.
+                let cmd = crate::drivers::wifi::NetCmd::Connect {
+                    // The net task upgrades this to decide whether the socket
+                    // still exists; a closed fd must not leave it dereferencing
+                    // a recycled handle.
+                    inode: alloc::sync::Arc::downgrade(&inode),
+                    ip: ip_bytes,
+                    port,
+                };
+                crate::drivers::wifi::NET_CMD_QUEUE.lock().push(cmd);
+                KError::WouldBlock.as_errno()
+            }
+        }
+        _ => KError::IoError.as_errno(),
     }
 }
 

@@ -13,6 +13,13 @@ pub struct SocketInode {
     pub remote_endpoint: KMutex<Option<smoltcp::wire::IpEndpoint>>,
     pub local_port: KMutex<Option<u16>>,
     pub recv_timeout_ms: core::sync::atomic::AtomicU32,
+    /// Wall-clock deadline for the current receive wait, or 0 when no wait is
+    /// in progress. Set on the first attempt that finds no data and cleared
+    /// when data arrives or the deadline expires, which is what makes
+    /// `SO_RCVTIMEO` mean something: previously the timeout was compared
+    /// against an elapsed time measured inside a single call that always read
+    /// zero, so it could never fire.
+    pub recv_deadline_ms: core::sync::atomic::AtomicU32,
     pub non_blocking: core::sync::atomic::AtomicBool,
 }
 
@@ -133,6 +140,7 @@ impl Inode for SocketInode {
             remote_endpoint: KMutex::new(None),
             local_port: KMutex::new(Some(local_port)),
             recv_timeout_ms: core::sync::atomic::AtomicU32::new(0),
+            recv_deadline_ms: core::sync::atomic::AtomicU32::new(0),
             non_blocking: core::sync::atomic::AtomicBool::new(false),
         });
         Ok(accepted_inode)
@@ -141,7 +149,6 @@ impl Inode for SocketInode {
     fn read_at(&self, _off: u64, buf: &mut [u8]) -> KResult<usize> {
         let handle = *self.handle.lock();
         let timeout_ms = self.recv_timeout_ms.load(core::sync::atomic::Ordering::Relaxed);
-        let start_ms = crate::arch::xtensa::timer::uptime_ms();
 
         let mut guard = crate::drivers::wifi::NET_SOCKETS.lock();
         if let Some(sockets) = guard.as_mut() {
@@ -149,6 +156,7 @@ impl Inode for SocketInode {
                 let sock = sockets.get_mut::<smoltcp::socket::icmp::Socket>(handle);
                 if sock.can_recv() {
                     if let Ok((n, _remote_ip)) = sock.recv_slice(buf) {
+                        self.recv_deadline_ms.store(0, core::sync::atomic::Ordering::Relaxed);
                         return Ok(n);
                     }
                 }
@@ -156,6 +164,7 @@ impl Inode for SocketInode {
                 let sock = sockets.get_mut::<smoltcp::socket::udp::Socket>(handle);
                 if sock.can_recv() {
                     if let Ok((n, _remote_ep)) = sock.recv_slice(buf) {
+                        self.recv_deadline_ms.store(0, core::sync::atomic::Ordering::Relaxed);
                         return Ok(n);
                     }
                 }
@@ -163,6 +172,7 @@ impl Inode for SocketInode {
                 let sock = sockets.get_mut::<smoltcp::socket::tcp::Socket>(handle);
                 if sock.can_recv() {
                     if let Ok(n) = sock.recv_slice(buf) {
+                        self.recv_deadline_ms.store(0, core::sync::atomic::Ordering::Relaxed);
                         return Ok(n);
                     }
                 }
@@ -173,9 +183,22 @@ impl Inode for SocketInode {
         }
         drop(guard);
 
+        // No data yet. With a timeout configured, the first such attempt starts
+        // the clock and every later one is measured against it, so a caller that
+        // retries eventually gets Timeout instead of waiting forever.
         if timeout_ms > 0 {
-            let elapsed = crate::arch::xtensa::timer::uptime_ms().saturating_sub(start_ms);
-            if elapsed >= timeout_ms as u64 {
+            let now = crate::arch::xtensa::timer::uptime_ms() as u32;
+            let deadline = self
+                .recv_deadline_ms
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if deadline == 0 {
+                self.recv_deadline_ms.store(
+                    now.saturating_add(timeout_ms),
+                    core::sync::atomic::Ordering::Relaxed,
+                );
+            } else if now >= deadline {
+                self.recv_deadline_ms
+                    .store(0, core::sync::atomic::Ordering::Relaxed);
                 return Err(KError::Timeout);
             }
         }

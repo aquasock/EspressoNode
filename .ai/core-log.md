@@ -299,3 +299,34 @@ Make sockets block, which is now the only thing standing between the board and w
 - User Test: PASS
 
 ---
+## 10 COMMIT Unreleased 2026-12-10T07:31:20-07:00
+
+#### Coming From:
+
+Unreleased 5d8fd2f
+
+#### Purpose:
+
+Make socket reads and connects actually wait for data, so that ping, curl and nslookup work instead of failing by construction on a single non-blocking attempt, as the first cycle toward an SFTP server for a FileZilla-class client.
+
+#### Outcome:
+
+Sockets in this kernel never blocked, and the reason they could not be given a wait inside the kernel is now recorded as `API-008`: `sys_yield` only sets `need_resched` and the switch happens in `__exception` after the handler returns, so a retry loop inside `read_at` would spin without ever yielding, and calling `yield_now` from inside a handler would re-enter dispatch, the hazard `API-001` records. The wait is therefore built in `userland/libc`, where each attempt is its own syscall that returns normally between yields, and the kernel's part is only to make that wait finite. `read` and `connect` retry while the error is `WouldBlock` and stop on a socket whose `SO_RCVTIMEO` deadline has passed or which was marked non-blocking, using a small fd-keyed table so that console and file reads take the previous single-attempt path unchanged; `connect` uses a bounded ten-second default when no timeout was set, so it cannot hang. In the kernel, `SO_RCVTIMEO` now means something: `SocketInode` gained `recv_deadline_ms`, set on the first attempt that finds no data and cleared on data or expiry, because the previous code compared the timeout against an elapsed time measured inside a single call and therefore always read zero, which is why the option could never fire. `sys_connect` reports progress and queues the connect only on the first attempt, so retries no longer enqueue duplicates for a socket already in SYN-SENT, and a socket that is `Closed` with a tuple installed is reported as a failure rather than as progress. A second defect surfaced during validation and is fixed here: `nslookup` failed because a UDP socket was never bound to a local port, and smoltcp's `send` returns `SendError::Unaddressable` while the socket's own endpoint port is zero, before it considers buffer space, so `write_at` fell through to `WouldBlock`; this is `API-009`, and `sys_socket` now binds an ephemeral port in the same range the net task uses for TCP, while a caller that binds its own port still gets the one it chose. An earlier guess that `can_send` was the gate was wrong and was corrected in the code comment before commit. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, `cargo check --release --features "smp pms"` clean, and 263 of 263 host tests. The image is 2219488 bytes with sha256 `ae9cee2d7ac6d7415c2daec8f7687cbc6d85944c6450b046aec42f93fe9ec0cb`, written at 0x20000 with a verified hash; an image built before a comment-only correction differed in digest, so the board was reflashed with the build from the committed source and every check below was repeated on it. On the board `ping 10.10.0.1` and `ping 1.1.1.1` each returned 4 of 4 replies with zero loss, against 100 percent loss for the life of the project before this cycle and a four-probe `ping` to 127.0.0.1 that finished in 0.32 s; `nslookup example.com` resolved to 172.66.147.243 and 104.20.23.154 through 8.8.8.8, where it had reported a failed send; and `curl 10.10.0.42 8099` completed an HTTP round trip, with the host listener receiving the correct GET carrying `User-Agent: EspressoOS/0.2` and curl printing the body. SSH still works and `/mnt/sd/blk64k.bin` still hashes to `4b640d85ab3ba30fd02c9fc9db4a8928f416322ad27022ea58a65aaee68a4df2`, and the earlier console regression holds at 3 of 3 runs and 300 of 300 `sdbench` passes. The operator tested the board and reported PASS. Deliberately not done in this cycle, because they are what remains of the SFTP goal: the server still offers only `chacha20-poly1305@openssh.com`, which no FileZilla-class client has, and there is still no SFTP subsystem, so a `subsystem request failed on channel 0` reply is expected. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 9 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds ten entries, and confirmed the reference gained exactly two records, `API-008` and `API-009`, each with its fast-lookup line and routing row, with no retired id reused and no existing record altered.
+
+#### Next Steps:
+
+Next is the cipher: the server advertises a single name, `chacha20-poly1305@openssh.com`, and `negotiate()` fails unless the client offers that exact string, so adding `aes128-gcm@openssh.com` and `aes256-gcm@openssh.com` is what makes a FileZilla-class client able to log in at all; AES-GCM fits the existing AEAD framing, which already declares an empty MAC list and an implicit tag, far more cleanly than `aes256-ctr` would, since that needs a separate HMAC path this code does not have. After that comes a read-only SFTP v3 subsystem, without which FileZilla still cannot browse, and then FAT32 writes, without which uploads remain impossible; the card is currently mounted read-only by design and `write_at` returns `NotSupported`. Two smaller defects remain worth a cycle each: the exec channel prepends 102 bytes of banner, prompt and echoed command to stdout, which offsets any raw stream, and a session closed and immediately reopened is refused until the socket frees, which would break a client that opens several connections. Two decisions remain queued for the operator: whether to replace or feature-gate `DEV_PASSWORD` in `kernel/src/drivers/ssh/config.rs`, and whether to stop tracking `kernel/src/wifi_credentials.rs` in favour of a build step. Still open: a non-root identity for the privilege paths, the configured SSID missing from scans, surfacing the scan count in the userland `wifi` command, the missing exit-status, FAT32 writes and the cosmetic `rw` in `/proc/mounts`, the panel driver, the three records the reference fast-lookup index omits, and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- kernel/src/syscall/handler.rs
+- kernel/src/vfs/socket.rs
+- userland/libc/src/lib.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

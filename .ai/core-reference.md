@@ -108,6 +108,8 @@ rules:
 | Why does a lock report itself re-entered after an interrupt | `API-005`, `API-001`, `API-003` |
 | Why does a closed socket panic the net task | `API-006` |
 | How do I read the real ARP and route tables | `API-007` |
+| Where must a socket wait for data | `API-008` |
+| Why does a UDP send fail when nothing was bound | `API-009` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 
 ---
@@ -147,6 +149,8 @@ API-004: "esp-hal leaves SWD, RWDT and both TIMG watchdogs disabled at init, and
 API-005: "A Mutex guard masks interrupts at PS.INTLEVEL 15 for its whole lifetime, so restoring a previously captured PS while the guard is live re-enables the level-2 and level-3 interrupts it was masking; on this board those are esp-wifi's, and its switcher can then abandon the frame with the lock held"
 API-006: "A smoltcp SocketHandle is an index into the socket set, not an identity: SocketSet::add reuses the first free slot, and get, get_mut and remove all panic when the slot is empty, so a handle kept past its socket's removal is either a dangling index or -- after reuse -- a different socket entirely"
 API-007: "smoltcp publishes its address list and route table through ip_addrs, routes and routes_mut with a public Route, but its neighbour cache is private with no accessor, so a real ARP table has to be learned from the ARP frames passing through QueuedDevice rather than mirrored from the stack"
+API-008: "A syscall handler cannot wait: sys_yield only sets need_resched and the actual switch happens at syscall exit in __exception, while calling yield_now from inside a handler would re-enter dispatch, so blocking belongs in libc where each retry is a separate syscall that returns normally"
+API-009: "smoltcp refuses to send on a UDP socket whose own endpoint port is still zero, returning SendError::Unaddressable from send() regardless of buffer space, so an unbound UDP socket cannot transmit and can_send() being true means nothing for it"
 ```
 
 ---
@@ -573,6 +577,38 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/netinfo.rs: parse_arp and learn_neighbor, fed from QueuedDevice::ingest"
     - "Measurement on this bench 2026-12-10 (core-log entry 9)"
   verification: "Confirmed on hardware: after the change `/proc/net/arp` held `10.10.0.1` at `e8:9f:80:1c:58:f1`, the same gateway MAC the host reports for that address, and it then learned `10.10.0.42` at `10:98:19:2b:2b:79`, which is the host interface's own MAC derived from its `fe80::1298:19ff:fe2b:2b79` link-local address. Two independent cross-checks rather than the board agreeing with itself. `/proc/net/route` reported `10.10.0.0/24` connected and a default via `10.10.0.1`, matching the address the board holds, where it had previously printed a literal `192.168.1.x` on a network the board is not on."
+
+- record_id: API-008
+  kind: EXTERNAL
+  topic_id: API
+  title: "A syscall handler cannot wait, so blocking reads belong in libc"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "sys_yield only calls set_need_resched and returns 0; the context switch is performed by __exception after the handler returns, when it checks need_resched and calls preempt_switch. Nothing inside a handler yields, and nothing that runs under a handler can, because the switch is deferred past the handler's return. Calling yield_now from inside a handler re-enters dispatch from within dispatch, which is the hazard the reference records as API-001."
+  consequence: "A blocking socket read therefore cannot be implemented by looping inside read_at, however convenient that would be: the loop would never yield and would spin with the CPU. The wait has to be built where each attempt is its own syscall and the dispatcher returns between them, which is why userland/libc implements it in read and connect. The kernel's part is only to make the wait finite, by turning SO_RCVTIMEO into a wall-clock deadline kept on the socket inode rather than an elapsed time measured inside one call, which always read zero and could never fire. This split is also why the change cannot alter console or file reads: only fds registered as sockets take the retrying path."
+  sources:
+    - "kernel/src/syscall/handler.rs: sys_yield setting need_resched and returning 0"
+    - "kernel/src/syscall/trap.rs: __exception checking need_resched after dispatch and calling preempt_switch"
+    - "kernel/src/scheduler/mod.rs: yield_now invoking the Yield syscall"
+    - "kernel/src/vfs/socket.rs: recv_deadline_ms and the deadline arithmetic in read_at"
+    - "userland/libc/src/lib.rs: the retry loops in read and connect"
+    - "Measurement on this bench 2026-12-10 (core-log entry 10)"
+  verification: "Confirmed on hardware. Before the change a four-probe `ping` to 127.0.0.1 finished in 0.32 s, which is the signature of a single attempt per read, and `ping 1.1.1.1` had reported 100 percent loss for the life of the project. After moving the wait into libc and giving the kernel a real deadline, `ping 10.10.0.1` and `ping 1.1.1.1` each returned 4 of 4 replies with zero loss, `nslookup example.com` resolved through 8.8.8.8, and `curl` completed an HTTP round trip against a listener on the host, all on the flashed image."
+
+- record_id: API-009
+  kind: EXTERNAL
+  topic_id: API
+  title: "An unbound smoltcp UDP socket cannot send, and can_send does not say so"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "udp::Socket::send checks its own endpoint first and returns SendError::Unaddressable while that port is still zero, before it looks at buffer space. can_send, by contrast, only reports whether the transmit buffer is not full, so it answers true for a socket that cannot transmit at all."
+  consequence: "A caller that creates a UDP socket and sends without binding gets Unaddressable, and this kernel's write_at treated that as a full or blocked buffer and fell through to WouldBlock, so the failure surfaced as a refused send rather than as an unbound socket. kernel/src/syscall/handler.rs now binds an ephemeral port when the socket is created, which is what makes `nslookup` work; a program is still free to bind its own port first, and the recorded local port is then the one it chose. The general lesson for future socket work is that can_send is not a liveness check on a UDP socket."
+  sources:
+    - "smoltcp 0.12.0 src/socket/udp.rs: send returning Unaddressable on a zero endpoint port, and can_send checking only the transmit buffer"
+    - "kernel/src/syscall/handler.rs: the ephemeral bind in sys_socket and local_port recorded on the inode"
+    - "kernel/src/vfs/socket.rs: write_at falling through to WouldBlock when send_slice fails"
+    - "Measurement on this bench 2026-12-10 (core-log entry 10)"
+  verification: "Found on hardware while validating the blocking-socket change: `nslookup example.com` printed 'failed to send query packet' even after reads blocked correctly, because the datagram was never transmitted. Reading udp.rs showed the check is on the socket's own endpoint, not on the buffer, which also corrected an earlier guess that can_send was the gate. After binding an ephemeral port at creation the same command resolved example.com through 8.8.8.8 on the flashed image."
 ```
 
 ---

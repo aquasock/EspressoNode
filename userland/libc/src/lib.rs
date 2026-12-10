@@ -99,7 +99,77 @@ pub unsafe fn syscall(
 }
 
 pub fn read(fd: i32, buf: &mut [u8]) -> isize {
-    unsafe { syscall(0, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0) }
+    if !is_blocking_fd(fd) {
+        // Console, file and other non-socket reads keep their previous
+        // behaviour: one attempt, and EAGAIN is returned to the caller.
+        return unsafe { syscall(0, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0) };
+    }
+    // A socket read blocks by retrying: each attempt is its own syscall that
+    // returns normally, so the yield between attempts never nests inside the
+    // dispatcher (the hazard core-reference API-001 records). The kernel turns
+    // SO_RCVTIMEO into a real deadline and answers Timeout once it passes,
+    // which ends this loop with a negative result.
+    let start = uptime_ms();
+    let timeout = sock_timeout_ms(fd);
+    loop {
+        let r = unsafe { syscall(0, fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0) };
+        if r != EAGAIN {
+            return r;
+        }
+        if sock_nonblocking(fd) {
+            return r;
+        }
+        if timeout > 0 && uptime_ms().wrapping_sub(start) >= timeout {
+            return r;
+        }
+        yield_now();
+    }
+}
+
+/// Error number this kernel returns for WouldBlock; the retry loops compare
+/// against it directly rather than decoding errno.
+const EAGAIN: isize = -11;
+
+/// fds known to be sockets, so `read` knows it may wait on them. A console or a
+/// file descriptor is never registered, which is what keeps this change from
+/// altering how the shell or any file-backed read behaves.
+static mut SOCK_FDS: [bool; 64] = [false; 64];
+static mut SOCK_TIMEOUT_MS: [u32; 64] = [0; 64];
+static mut SOCK_NONBLOCK: [bool; 64] = [false; 64];
+
+fn sock_slot(fd: i32) -> Option<usize> {
+    if fd < 0 || fd >= 64 {
+        None
+    } else {
+        Some(fd as usize)
+    }
+}
+
+fn is_blocking_fd(fd: i32) -> bool {
+    match sock_slot(fd) {
+        Some(i) => unsafe { SOCK_FDS[i] },
+        None => false,
+    }
+}
+
+fn sock_timeout_ms(fd: i32) -> usize {
+    match sock_slot(fd) {
+        Some(i) => unsafe { SOCK_TIMEOUT_MS[i] as usize },
+        None => 0,
+    }
+}
+
+fn sock_nonblocking(fd: i32) -> bool {
+    match sock_slot(fd) {
+        Some(i) => unsafe { SOCK_NONBLOCK[i] },
+        None => false,
+    }
+}
+
+fn mark_socket(fd: i32) {
+    if let Some(i) = sock_slot(fd) {
+        unsafe { SOCK_FDS[i] = true };
+    }
 }
 
 pub fn write(fd: i32, buf: &[u8]) -> isize {
@@ -318,7 +388,11 @@ pub struct sockaddr_in {
 }
 
 pub fn socket(domain: i32, ty: i32, protocol: i32) -> isize {
-    unsafe { syscall(18, domain as usize, ty as usize, protocol as usize, 0, 0, 0) }
+    let fd = unsafe { syscall(18, domain as usize, ty as usize, protocol as usize, 0, 0, 0) };
+    if fd >= 0 {
+        mark_socket(fd as i32);
+    }
+    fd
 }
 
 pub fn bind(fd: i32, addr: &sockaddr_in) -> isize {
@@ -335,17 +409,42 @@ pub fn accept(fd: i32, addr: &mut sockaddr_in) -> isize {
 }
 
 pub fn connect(fd: i32, addr: &sockaddr_in) -> isize {
-    unsafe { syscall(22, fd as usize, addr as *const sockaddr_in as usize, core::mem::size_of::<sockaddr_in>(), 0, 0, 0) }
+    mark_socket(fd);
+    // The kernel cannot perform the handshake itself: it queues the request for
+    // the net task and reports progress. So a blocking connect waits here, one
+    // syscall per attempt, and gives up once the socket's timeout passes. With
+    // no timeout configured it uses a bounded default rather than hanging.
+    let configured = sock_timeout_ms(fd);
+    let limit: usize = if configured > 0 { configured } else { 10_000 };
+    let start = uptime_ms();
+    loop {
+        let r = unsafe { syscall(22, fd as usize, addr as *const sockaddr_in as usize, core::mem::size_of::<sockaddr_in>(), 0, 0, 0) };
+        if r != EAGAIN {
+            return r;
+        }
+        if uptime_ms().wrapping_sub(start) >= limit {
+            return r;
+        }
+        yield_now();
+    }
 }
 
 pub const SO_RCVTIMEO: u32 = 0x1006;
 pub const FIONBIO: u32 = 0x5421;
 
 pub fn setsockopt_timeout(fd: i32, timeout_ms: u32) -> isize {
+    mark_socket(fd);
+    if let Some(i) = sock_slot(fd) {
+        unsafe { SOCK_TIMEOUT_MS[i] = timeout_ms };
+    }
     ioctl(fd, SO_RCVTIMEO, timeout_ms as usize)
 }
 
 pub fn set_nonblocking(fd: i32, nonblocking: bool) -> isize {
+    mark_socket(fd);
+    if let Some(i) = sock_slot(fd) {
+        unsafe { SOCK_NONBLOCK[i] = nonblocking };
+    }
     ioctl(fd, FIONBIO, if nonblocking { 1 } else { 0 })
 }
 
