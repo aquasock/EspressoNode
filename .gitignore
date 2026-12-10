@@ -36,3 +36,7 @@ CHANGELOG.md
 # Sistema
 .DS_Store
 Thumbs.db
+
+# Real Wi-Fi credentials: generated from the .example by kernel/build.rs when
+# absent, never tracked, because a real SSID and password must not be committed.
+kernel/src/wifi_credentials.rs

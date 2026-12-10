@@ -931,19 +931,22 @@ fn init_etc_files() {
         }
     }
 
-    // Never seed /etc/passwd. drivers/ssh/auth.rs consults it BEFORE the compiled
-    // DEV_USER/DEV_PASSWORD and returns Success on a match, so seeding it with
-    // defaults -- it used to be "root:root\nguest:guest\n" -- put two plaintext
-    // accounts on every board that changing DEV_PASSWORD did not close. And since
-    // it was only written when absent, a stale one survives a re-flash now that
-    // EspFs persists.
+    // Never seed /etc/passwd, and never remove one. drivers/ssh/auth.rs answers
+    // password logins ONLY from this file, with no compiled-in fallback, so a board
+    // without it cannot be reached over SSH at all -- which is the safe default for
+    // a fresh image, and why the console is the provisioning path.
     //
-    // A file that exists from here on is deliberate, so leave it alone and say so.
-    // Passwords in it are compared in plaintext.
+    // Seeding it was previously forbidden because the compiled credential was the
+    // fallback and a seeded file would shadow it. Now the reason is the opposite and
+    // stronger: a seeded default would be a working account on every board that
+    // nobody chose. Say what the state is, and how to fix it, without suggesting
+    // anything that would remove access.
     if vfs::mount::resolve("/etc/passwd").is_ok() {
+        println!("[kernel] SSH password login: enabled from /etc/passwd");
+    } else {
         println!(
-            "[kernel] WARNING: /etc/passwd exists and overrides the compiled SSH credential; \
-             'rm /etc/passwd' to fall back to it"
+            "[kernel] SSH password login: DISABLED, no /etc/passwd. \
+             Provision from this console with 'useradd' or 'passwd', or log in by key"
         );
     }
     if vfs::mount::resolve("/etc/authorized_keys").is_ok() {

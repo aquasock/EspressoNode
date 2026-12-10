@@ -441,7 +441,43 @@ fn compact_elf(d: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Generates `src/wifi_credentials.rs` from the committed `.example` when it is
+/// absent.
+///
+/// The real file is git-ignored and never tracked. Previously it was tracked and
+/// held placeholder values, which meant the first person to put a real SSID in it
+/// committed the password with `git add .` -- the `.example` even claimed the file
+/// was ignored when it was not. Generating it keeps a fresh clone building while
+/// making the real file impossible to commit by accident.
+fn ensure_wifi_credentials(manifest: &str) {
+    let src = PathBuf::from(manifest).join("src/wifi_credentials.rs");
+    let example = PathBuf::from(manifest).join("src/wifi_credentials.rs.example");
+    println!("cargo:rerun-if-changed=src/wifi_credentials.rs.example");
+    if src.exists() {
+        println!("cargo:rerun-if-changed=src/wifi_credentials.rs");
+        return;
+    }
+    match fs::read_to_string(&example) {
+        Ok(body) => {
+            // Kept as-is rather than filtered: the example is a compiling module,
+            // so the board builds with placeholder credentials and reports them as
+            // such at runtime instead of failing to compile.
+            if let Err(e) = fs::write(&src, body) {
+                panic!("cannot create src/wifi_credentials.rs from the example: {e}");
+            }
+            println!(
+                "cargo:warning=src/wifi_credentials.rs was missing; generated from the \
+                 .example with PLACEHOLDER credentials. Set the real SSID and password \
+                 there or, better, use 'wifi connect' which stores them in NVS."
+            );
+        }
+        Err(e) => panic!("cannot read src/wifi_credentials.rs.example: {e}"),
+    }
+}
+
 fn main() {
+    let _manifest_for_init = env::var("CARGO_MANIFEST_DIR").unwrap();
+    ensure_wifi_credentials(&_manifest_for_init);
     println!("cargo:rerun-if-changed=../userland/apps/src");
     println!("cargo:rerun-if-changed=../userland/libc/src");
     println!("cargo:rerun-if-changed=build.rs");

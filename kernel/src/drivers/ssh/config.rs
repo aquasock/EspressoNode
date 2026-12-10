@@ -3,14 +3,11 @@
 use crate::prelude::*;
 use super::base64;
 
-pub const DEV_USER: &str = "youareme";
-
-pub const DEV_PASSWORD: &[u8] = b"851963Y@#";
-
-pub const HOST_KEY_SEED: [u8; 32] = [
-    0x45, 0x73, 0x70, 0x72, 0x65, 0x73, 0x73, 0x6f, 0x4f, 0x53, 0x2d, 0x64, 0x65, 0x76, 0x2d, 0x68,
-    0x6f, 0x73, 0x74, 0x6b, 0x65, 0x79, 0x2d, 0x73, 0x65, 0x65, 0x64, 0x2d, 0x76, 0x31, 0x21, 0x21,
-];
+// No compiled-in account. This file used to carry DEV_USER and DEV_PASSWORD, a
+// working credential that shipped in the repository and on every board built
+// from it, and a fixed HOST_KEY_SEED that was declared but never used. All three
+// are gone: accounts live in /etc/passwd and are provisioned once over the serial
+// console, and the host key is generated per board and persisted (host_key_store).
 
 /// Lee las claves públicas autorizadas desde `/etc/authorized_keys` en el VFS.
 /// Soporta formato estándar OpenSSH (`ssh-ed25519 <base64-blob> [comentario]`).

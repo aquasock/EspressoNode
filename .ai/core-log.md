@@ -641,3 +641,38 @@ None.
 - User Test: NOT RUN
 
 ---
+## 21 COMMIT Unreleased 2026-12-10T13:02:55-07:00
+
+#### Coming From:
+
+Unreleased aaa3308
+
+#### Purpose:
+
+Settle the two credential decisions that had been queued since entry 6, by removing the compiled SSH bootstrap account entirely and stopping the Wi-Fi credential file from being tracked.
+
+#### Outcome:
+
+Both decided by the operator and both done, with one limitation that matters more than the change itself. `kernel/src/drivers/ssh/config.rs` no longer carries `DEV_USER` or `DEV_PASSWORD`: the compiled account was a working credential that shipped in the repository and on every board built from it, and it existed only so a board with no `/etc/passwd` was reachable straight after flashing. `check_password` now answers solely from `/etc/passwd` and returns failure when that file is absent or empty, which means a fresh image rejects every password login until an account is provisioned; the console is unaffected because it never consults `check_password`, so physical access is always enough, and `useradd`, `passwd` and `chpasswd` are all present on the board for that. A dead `HOST_KEY_SEED` constant went with them: it was declared and never referenced, and a fixed seed in source is a committed secret even when unused, since the host key is generated per board and persisted in NVS. The change is behaviourally safe on this board because `/etc/passwd` already holds the real `vash` account with a PBKDF2 hash, and it was verified on hardware that the real account still authenticates and that the old `youareme` credential is now refused. Second, `kernel/src/wifi_credentials.rs` stops being tracked: it held only placeholder values, but the `.example` claimed the copy was git-ignored when `.gitignore` had no such entry, so the first person to put a real SSID in it would have committed the password with `git add .`. It is now ignored, and `kernel/build.rs` generates it from the committed `.example` when absent, so a fresh clone still compiles; the generation path was exercised by moving the file away and rebuilding, which produced it with placeholder values and a cargo warning naming them as such. The README sentence that advertised compiled bootstrap credentials now describes the actual rule, and the boot-time message that used to advise `rm /etc/passwd` to fall back to them was rewritten, because that advice would now be a lockout rather than a fallback. The limitation, and it is the point of the decision rather than a footnote: removing the literal from the tree does NOT remove it from history. `git log -S` finds it at commit `a5d0161`, which was pushed, so `youareme` with that password must be treated as disclosed and must not be reused anywhere. Nothing this cycle can undo that without rewriting history, which is destructive, changes every commit hash after it and needs a deliberate decision rather than an agent's initiative. What the change does achieve is stopping the disclosure from recurring and closing both paths by which a secret reached the repository in the first place. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, no warnings in the changed code, and 321 of 321 host tests. The image is 2267328 bytes with sha256 `68bde2ec3b0ef1c8ab26f4b047c97d2a967d4179d9cce7e23d77de0ce7151a51`, written at 0x20000 with a verified hash. On hardware, `ifconfig wlan0` still associates to the configured network as `yogurt` with an address from DHCP, because boot credentials come from NVS and the compiled fallback was never the live path; the real account logs in and runs a command; the old compiled credential is refused with permission denied; and the console soak passed 2 of 2 runs at 200 of 200 `sdbench` passes. Not verified: no attempt was made to provision a passwordless board over the console, so the recovery path described above is read from the code and the presence of the tools rather than exercised. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 20 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds twenty-one entries, and confirmed the reference is unchanged at 42 records with all 42 indexed.
+
+#### Next Steps:
+
+The disclosed credential needs an operator decision that only the operator can make: whether to rewrite history to purge that credential from `a5d0161`, which is destructive, or to treat the pair as burned and ensure it is used nowhere, which is the cheaper answer if it was never reused. Either way it should not be left implicit. Beyond that the open work is unchanged and starts with the power-cut test, which is the only remaining way to convert the ordering arguments in `FS-004` and `FS-009` from design into evidence, and it can carry the `FS-001` and `FS-003` verifications with it since `FS-003` is waiting for a deliberately fragmented file and write support now makes one possible. Then MKDIR, RMDIR and RENAME in that order, with RENAME last because FAT has no rename primitive. Two smaller defects remain worth a cycle each: the exec channel prepending 102 bytes of banner, prompt and echoed command to stdout, and a session reopened immediately after one closes being refused until the socket frees, which was seen again during this cycle's verification and may share a cause with the intermittent reachability. Still open: `Fat32::sync` returns success with a comment claiming this filesystem never writes and has no caller at all, there being no sync or fsync syscall; a non-root identity for the privilege paths; the configured SSID missing from scans; surfacing the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; the boot-sector to backup difference at offset 65; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .gitignore
+- README.md
+- kernel/build.rs
+- kernel/src/drivers/ssh/auth.rs
+- kernel/src/drivers/ssh/config.rs
+- kernel/src/main.rs
+- kernel/src/wifi_credentials.rs.example
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

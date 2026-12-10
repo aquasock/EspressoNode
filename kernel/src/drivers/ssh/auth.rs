@@ -109,6 +109,16 @@ fn verify_stored(field: &str, password: &[u8]) -> bool {
     ct_eq(password, field.as_bytes())
 }
 
+/// Password authentication, answered only from `/etc/passwd`.
+///
+/// There is deliberately no compiled-in fallback. One used to exist, so that a
+/// board with no passwd file was reachable straight after flashing; it meant a
+/// working credential lived in the repository and on every board built from it,
+/// which is a worse trade than requiring one provisioning step over the serial
+/// console, where physical access is already required to flash at all.
+///
+/// An absent or empty `/etc/passwd` therefore denies every password login. The
+/// console is unaffected: it never consults this.
 pub fn check_password(user: &str, password: &[u8]) -> AuthResult {
     let mut passwd_has_entries = false;
     if let Ok(inode) = crate::vfs::mount::resolve("/etc/passwd") {
@@ -138,18 +148,11 @@ pub fn check_password(user: &str, password: &[u8]) -> AuthResult {
         }
     }
 
-    if passwd_has_entries {
-        return AuthResult::Failure;
-    }
-
-    let user_ok = ct_eq(user.as_bytes(), config::DEV_USER.as_bytes());
-    let pass_ok = ct_eq(password, config::DEV_PASSWORD);
-
-    if user_ok && pass_ok {
-        AuthResult::Success
-    } else {
-        AuthResult::Failure
-    }
+    // No passwd file, or one with no usable entries: nothing can authenticate.
+    // `passwd_has_entries` is read rather than ignored so the compiler keeps
+    // warning if this function is ever restructured.
+    let _ = passwd_has_entries;
+    AuthResult::Failure
 }
 
 pub fn signed_blob(session_id: &[u8], user: &str, algo: &[u8], key_blob: &[u8]) -> Vec<u8> {
