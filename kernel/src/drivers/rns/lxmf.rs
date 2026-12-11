@@ -697,15 +697,19 @@ pub fn announced() -> bool {
 /// why losing the clock matters twice: the guard inside `announce()` refuses
 /// below 2020, so the timer is harmless before `sntp`.
 pub fn pump() -> Vec<Vec<u8>> {
+    // Check the clock BEFORE claiming the interval. The first version stored the
+    // next slot and then bailed on an unset clock, so the first announce after
+    // the clock was finally set waited a further full interval for nothing.
+    if super::wall_secs_pub() < 1_577_836_800 {
+        return Vec::new();
+    }
+
     let now = (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32;
     if now < NEXT_ANNOUNCE_MS.load(Ordering::Relaxed) {
         return Vec::new();
     }
     NEXT_ANNOUNCE_MS.store(now.wrapping_add(ANNOUNCE_INTERVAL_MS), Ordering::Relaxed);
 
-    if super::wall_secs_pub() < 1_577_836_800 {
-        return Vec::new();
-    }
 
     let app_data = {
         let mut e = super::msgpack::Encoder::with_capacity(48);

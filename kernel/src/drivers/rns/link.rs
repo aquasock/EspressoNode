@@ -64,6 +64,13 @@ const TYPE_DATA: u8 = 0x00;
 const TYPE_PROOF: u8 = 0x03;
 const HEADER_1: u8 = 0x00;
 const DEST_SINGLE: u8 = 0x00;
+/// Anything addressed to a link id is destination type LINK, not SINGLE.
+/// RNS's own `get_packed_flags` always uses LINK for a link packet, and its
+/// inbound proof path attaches a proof to the link only when the destination
+/// type says LINK. A proof sent as SINGLE is well formed, verifies, and is
+/// dropped on arrival, so a client shows the message as sent but never
+/// delivered -- which is exactly how this failed against Sideband.
+const DEST_LINK: u8 = 0x03;
 const CONTEXT_LRRTT: u8 = 0xFE;
 const CONTEXT_KEEPALIVE: u8 = 0xFA;
 const CONTEXT_LINKCLOSE: u8 = 0xFC;
@@ -334,8 +341,8 @@ pub fn handle_request(raw: &[u8], payload: &[u8], dest: &[u8; HASH_LEN]) -> Opti
     proof_payload.extend_from_slice(our_public.as_bytes());
     proof_payload.extend_from_slice(sig_octets);
 
-    // The proof is addressed to the link id, with destination type SINGLE.
-    let flags = (HEADER_1 << 6) | (DEST_SINGLE << 2) | TYPE_PROOF;
+    // The proof is addressed to the link id, so its destination type is LINK.
+    let flags = (HEADER_1 << 6) | (DEST_LINK << 2) | TYPE_PROOF;
     let mut pkt = Vec::with_capacity(2 + HASH_LEN + 1 + proof_payload.len());
     pkt.push(flags);
     pkt.push(0);
@@ -416,7 +423,7 @@ fn delivery_proof(raw: &[u8], link_id: &[u8; HASH_LEN]) -> Option<Vec<u8>> {
     payload.extend_from_slice(&packet_hash);
     payload.extend_from_slice(&sig);
 
-    let flags = (HEADER_1 << 6) | (DEST_SINGLE << 2) | TYPE_PROOF;
+    let flags = (HEADER_1 << 6) | (DEST_LINK << 2) | TYPE_PROOF;
     let mut pkt = Vec::with_capacity(2 + HASH_LEN + 1 + payload.len());
     pkt.push(flags);
     pkt.push(0);
@@ -489,20 +496,23 @@ pub fn handle_link_packet(
                 t.bytes_in = t.bytes_in.saturating_add(plaintext.len() as u32);
             }
             let _ = peer_sig;
-            let reply = super::lxmf::handle_link_message(&plaintext);
+            // Proof first, then the reply. A client shows the message as
+            // delivered on the proof, and queueing the reply ahead of it makes
+            // the acknowledgement wait behind application work for no reason.
+            if let Some(p) = delivery_proof(raw, dest) {
+                let mut t = LINKS.lock();
+                t.bytes_out = t.bytes_out.saturating_add(p.len() as u32);
+                drop(t);
+                super::transport::send_raw(p).ok();
+            }
 
-            // Answer the packet first so the client shows the message as
-            // delivered, then let any reply go out on its own.
-            let proof = delivery_proof(raw, dest);
-            if let Some(r) = reply {
+            if let Some(r) = super::lxmf::handle_link_message(&plaintext) {
                 let mut t = LINKS.lock();
                 t.bytes_out = t.bytes_out.saturating_add(r.len() as u32);
-                let _ = t;
-                // Queue the reply behind the proof by returning the proof and
-                // pushing the reply through the transport directly.
+                drop(t);
                 super::transport::send_raw(r).ok();
             }
-            proof
+            None
         }
 
         other => {
@@ -537,7 +547,7 @@ pub fn is_link(dest: &[u8; HASH_LEN]) -> bool {
 
 /// Sends a keepalive on a link so the peer's inactivity timer stays fed.
 fn send_keepalive(link_id: &[u8; HASH_LEN]) -> Option<Vec<u8>> {
-    let flags = (HEADER_1 << 6) | (DEST_SINGLE << 2) | TYPE_DATA;
+    let flags = (HEADER_1 << 6) | (DEST_LINK << 2) | TYPE_DATA;
     let mut pkt = Vec::with_capacity(2 + HASH_LEN + 1);
     pkt.push(flags);
     pkt.push(0);

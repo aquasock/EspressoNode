@@ -634,6 +634,12 @@ fn handle_inbound(b: &[u8], now: u32) -> Option<Vec<u8>> {
     // PROOF with the link id in the destination field, where a destination hash
     // would normally be.
     if super::link::is_link(&hdr.destination) {
+        // Proofs on a link answer packets we sent. This node does not request
+        // proofs, so they are ignored rather than fed to the payload decryptor,
+        // where they would count as decryption failures and bury real ones.
+        if hdr.packet_type == TYPE_PROOF {
+            return None;
+        }
         let payload = &b[hdr.payload_off..];
         return super::link::handle_link_packet(&hdr.destination, hdr.context, payload, b);
     }

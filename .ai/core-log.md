@@ -1332,3 +1332,39 @@ The operator should restart Sideband so it loads the current RNS configuration a
 - User Test: NOT RUN
 
 ---
+
+## 42 COMMIT Unreleased 2026-12-11T12:21:52-07:00
+
+#### Coming From:
+
+Unreleased 6d19f8b
+
+#### Purpose:
+
+Make the node findable and conversable from Sideband itself, after the operator reported that it did not appear and then that a message stalled at fifty percent.
+
+#### Outcome:
+
+Sideband now finds EspressoNode, sends it a message and the message completes, which the operator confirmed after two faults were fixed that the scripted client could not have surfaced on its own. The first was the clock: the board has no RTC, so after the operator rebooted machine and board together the node's wall clock read 1970 and it refused to announce at all, showing `announces_built: 0` and `last_error: clock unset` while every network layer was healthy. A new `kernel/src/drivers/ntp.rs` sets the clock itself over SNTP on the net task's own UDP socket once DHCP completes, retrying twelve times at ten-second intervals, and reports `clock_sntp`, `clock_sntp_attempts` and `clock_sntp_last` in `/proc/net/rns`; on hardware it applied the first attempt unattended, logging `[ntp] clock set to 1797016130 (unix)` and then announcing. That socket's first version bound to port 0 and transmitted nothing, because smoltcp refuses to send from a zero-port UDP socket, which is `API-009` repeating and which read as eight attempts with `last: none` until the counter existed to show it. The second fault was the fifty percent: a client stuck at that point is sent-but-not-delivered, and the board's counters proved the message arrived and a reply went out, so the delivery proof was the fault. RNS attaches an inbound proof to a link only inside a branch guarded by `if packet.destination_type == RNS.Destination.LINK`, and this node was stamping that field SINGLE; RNS's own `get_packed_flags` writes LINK for every link-addressed packet, so the proof was well formed, correctly signed and discarded on arrival. Link-addressed packets now use the LINK destination type, the proof is queued before the reply rather than behind it, and inbound proofs are no longer fed to the payload decryptor where they counted as decryption failures. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 396 of 396 host tests, and the image is 2381664 bytes with sha256 `75835867435396e6e10e5fa413c709b2b0a20e9f595b5bb29eb0e1fcc10da179`, written at 0x20000 with a verified hash. What this cycle does not establish is the reply: the board received two messages with `lxmf_last_content` reading `test send` and sent none, because `lxmf_replies_tx` stayed at 0 with `lxmf_last_error: no public key for sender; reply skipped`. A peer that opens a link and sends without announcing never publishes the identity key a reply must be encrypted to; the link it opened is the return path that needs no such key, and that is the next change rather than a defect in what is delivered here. One unhandled context also appears honestly in the counters, `0xfb` LINKIDENTIFY at 128 bytes, which is the client naming itself on the link and which is ignored rather than misparsed. The operator reported `pass` against Sideband after the delivery fix. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 41 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-two entries against the hundred allowed, and checked the three new reference records plus the revision to API-009, that the index and the record list agree at 67 lines each in the same order, and that no record is SOURCED.
+
+#### Next Steps:
+
+Answer over the link the peer opened, which is what makes a reply work for a client that connects and sends without announcing: the link already carries a derived key, so a reply can travel back on it with no identity lookup, and that closes the `no public key for sender` gap recorded as `RNS-012`. Sideband's LINKIDENTIFY context `0xfb` is worth handling at the same time, since it names the peer on the link and may carry what the reply needs. Then the richer exchange the operator's own reference already documents: `FIELD_COMMANDS` with Sideband's command ids for ping, echo and telemetry, `FIELD_TELEMETRY` with its sensor ids including the environment trio this board actually has on I2C at 0x47 and 0x1c, and `FIELD_ICON_APPEARANCE` kept off the compact reply because it costs about 26 bytes and is honoured from untrusted peers. Two deployment facts belong with this work rather than being rediscovered: the node's address must stay stable for Sideband's `forward_ip`, so the operator should pin a DHCP reservation, and only one process may bind port 4242, so Sideband and any scripted client cannot run together. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/ntp.rs
+- kernel/src/drivers/rns/link.rs
+- kernel/src/drivers/rns/lxmf.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/transport.rs
+- kernel/src/drivers/wifi.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

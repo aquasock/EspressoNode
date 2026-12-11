@@ -151,6 +151,9 @@ rules:
 | Why is an announce payload sometimes 148 and sometimes 189 octets | `RNS-008` |
 | Can a msgpack crate be linked into this kernel | `RNS-009` |
 | What app data does an LXMF delivery announce carry | `RNS-010` |
+| Why does a sent message sit at 50 percent and never arrive | `RNS-011` |
+| Can the node reply to a peer that never announced | `RNS-012` |
+| Why is a Reticulum node silent after a power cycle | `RNS-013` |
 
 ---
 
@@ -223,6 +226,9 @@ RNS-007: "An LXMF message is destination hash, source hash, a 64-octet Ed25519 s
 RNS-008: "An announce payload is 148 octets in its simplest form, 180 with a ratchet, and 189 with a ratchet plus nine octets of app data; a ratchet inserts 32 octets before the signature and app data appends after it, and the signature covers both, so a validator that assumes 148 and signs only the first four fields rejects every announce from an LXMF router"
 RNS-009: "No msgpack crate links into this kernel: rmp pulls num-traits with a default std feature that Cargo feature unification will not let a dependent disable, rmp-serde and lxmf-wire pull serde_json, and the failure is a literal `extern crate std` in num-traits, so the codec is written here in drivers/rns/msgpack.rs"
 RNS-010: "An LXMF delivery announce carries a three-element msgpack array of display name, stamp cost and a supported-functionality list, where the name is a bin rather than a str, a nil stamp cost means none is required, and SF_COMPRESSION is 0x00; a client renders element 0 as the contact name and reads element 1 through stamp_cost_from_app_data, which tolerates an absent or empty blob"
+RNS-011: "Any packet addressed to a link id carries destination type LINK (0x03) in the flags byte, never SINGLE: RNS writes LINK for every link-addressed packet and its inbound proof path attaches a proof to the link only when the destination type says LINK, so a proof sent as SINGLE is well formed, verifies, and is dropped, leaving the sender stuck at sent-but-not-delivered"
+RNS-012: "A reply to an LXMF message needs the sender's identity public key, and the only place a peer publishes one is its announce, so a peer that opens a link and sends without announcing is readable and unanswerable from a stored key; the link it opened is the alternative return path"
+RNS-013: "This board has no RTC, so every wall-clock value after a power cycle is derived from an offset that starts at zero and reads 1970 until something sets it, which makes a Reticulum node silent because it refuses to announce with a timestamp it knows is wrong"
 ```
 
 ---
@@ -974,7 +980,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/syscall/handler.rs: the ephemeral bind in sys_socket and local_port recorded on the inode"
     - "kernel/src/vfs/socket.rs: write_at falling through to WouldBlock when send_slice fails"
     - "Measurement on this bench 2026-12-10 (core-log entry 10)"
-  verification: "Found on hardware while validating the blocking-socket change: `nslookup example.com` printed 'failed to send query packet' even after reads blocked correctly, because the datagram was never transmitted. Reading udp.rs showed the check is on the socket's own endpoint, not on the buffer, which also corrected an earlier guess that can_send was the gate. After binding an ephemeral port at creation the same command resolved example.com through 8.8.8.8 on the flashed image."
+  verification: "Revised 2026-12-11 (core-log entry 42): the same hazard was hit again by a new SNTP socket bound to port 0, where every request vanished with `clock_sntp_last: none` and eight attempts recorded, which is what the counter had to be added to see. Binding an explicit port fixed it. Found on hardware while validating the blocking-socket change: `nslookup example.com` printed 'failed to send query packet' even after reads blocked correctly, because the datagram was never transmitted. Reading udp.rs showed the check is on the socket's own endpoint, not on the buffer, which also corrected an earlier guess that can_send was the gate. After binding an ephemeral port at creation the same command resolved example.com through 8.8.8.8 on the flashed image."
 
 - record_id: API-011
   kind: EXTERNAL
@@ -1173,6 +1179,51 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/rns/lxmf.rs: DISPLAY_NAME, announce and pump"
     - "Measurement on this bench 2026-12-11 (core-log entry 41)"
   verification: "Confirmed by capture and by the reference parser. The board's announce app data captured on the wire was 93c40c457370726573736f4e6f6465c09100, which RNS's umsgpack decodes to [b'EspressoNode', None, [0]] and LXMF.stamp_cost_from_app_data answers None for. A test client that registers LXMF''s own LXMFDeliveryAnnounceHandler -- the class Sideband uses, filtered on lxmf.delivery -- received the announce and reported that exact blob, which is the same code path a graphical client runs. The board reaches the delivery destination in RNS storage afterwards, recalled by its address with identity hash 08eb8e85dfa718aa5aaaa45d0be6577d. tools/tests/rns_tests.py pins the encoding octet by octet, including that the name is a bin rather than a str and that the stamp cost is nil."
+
+- record_id: RNS-011
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "Link-addressed packets use destination type LINK, and a proof sent as SINGLE is dropped"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "The destination type lives in bits 2 and 3 of the flags octet: 0x00 SINGLE, 0x01 GROUP, 0x02 PLAIN, 0x03 LINK. RNS's own get_packed_flags writes LINK for any packet whose destination is a link, and its inbound proof handler attaches a proof to the originating link only inside a branch guarded by `if packet.destination_type == RNS.Destination.LINK`. A delivery proof addressed to a link id but stamped SINGLE therefore parses, carries the right link id and verifies, and is discarded for want of that branch."
+  consequence: "kernel/src/drivers/rns/link.rs stamps DEST_LINK on every link-addressed packet: the delivery proof, the link-request proof and the keepalive. The omission produced exactly the symptom the operator reported: a client showing a message as sent but not delivered, with the board's own counters proving the message had arrived and a reply had gone out. The general rule is that a link id in the destination field implies destination type LINK, and that a field RNS branches on cannot be treated as cosmetic."
+  sources:
+    - "RNS 1.5.7 Packet.py: get_packed_flags, which ORs RNS.Destination.LINK into bits 2 and 3 for a link destination"
+    - "RNS 1.5.7 Transport.py: the PROOF branch, where `if packet.destination_type == RNS.Destination.LINK` is what attaches the proof to active_links_map"
+    - "kernel/src/drivers/rns/link.rs: DEST_LINK, delivery_proof, send_keepalive and handle_request"
+    - "Measurement on this bench 2026-12-11 (core-log entry 42)"
+  verification: "Confirmed by the operator against Sideband: before the change a message reached the board and was answered while the client stayed at 50 percent sent-but-not-delivered, and after it the message completed. The diagnosis was by reading RNS's dispatch against the board's counters, because Sideband held port 4242 and a scripted client could not reproduce the fault; the operator's test is the acceptance evidence, and it is recorded as such."
+
+- record_id: RNS-012
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A reply needs the sender's announced public key, which a link-only peer never publishes"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "An LXMF message names its source by destination address, not by identity, and encrypting a reply to that peer requires its 64-octet identity public key. A Reticulum announce is the only message that carries one. A peer that opens a link to this node and sends a message without ever announcing therefore produces a message this node can read and verify but cannot encrypt an answer to, because there is no key on file."
+  consequence: "kernel/src/drivers/rns/lxmf.rs answers only when a key was heard, and otherwise records `no public key for sender; reply skipped` rather than failing silently or sending to a wrong address. That is honest but incomplete for a graphical client, which may connect and send in one gesture without announcing first. The available return path is the link the peer opened: a reply could travel back over that link, where the link's own derived key does the encryption and no identity key is needed. That is the next change rather than a defect in what is here."
+  sources:
+    - "LXMF 1.2.1 LXMessage.py: the message source is a destination address"
+    - "RNS 1.5.7 Identity.py: decrypt and encrypt, both keyed on the identity rather than the destination"
+    - "kernel/src/drivers/rns/lxmf.rs: finish_message's peer_pubkey lookup and the skip path"
+    - "Measurement on this bench 2026-12-11 (core-log entry 42)"
+  verification: "Observed on hardware: after a Sideband session in which the operator confirmed delivery, /proc/net/rns read lxmf_messages_rx 2 with lxmf_last_content `test send` and lxmf_replies_tx 0, and the reason was recorded as `no public key for sender; reply skipped`. Delivery itself is not in question -- the operator saw the message complete -- so this is the reply path only, and it is recorded as a known limitation with the link-based fix named rather than left to be rediscovered."
+
+- record_id: RNS-013
+  kind: BOARD
+  topic_id: BRD
+  title: "The board has no RTC, so the clock must be set before a node can announce"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "The fitted board carries no battery-backed clock. The kernel's wall clock is the boot-time counter plus an offset that starts at zero, so immediately after a power cycle `date` reports 1970 and `SYSTEM_TIME_OFFSET_US` holds nothing until `settimeofday` runs. A Reticulum announce embeds a unix timestamp, and this project refuses to publish one it knows to be wrong."
+  consequence: "Without a clock the node is silent: `/proc/net/rns` shows `announces_built: 0` and `last_error: clock unset`, and a client cannot discover it no matter how the network is configured. That is exactly what happened after the operator rebooted the machine and the board together, and it looked like a network fault. The kernel now acquires the clock itself over SNTP as soon as DHCP completes, retrying twelve times at ten-second intervals, and reports `clock_sntp`, `clock_sntp_attempts` and `clock_sntp_last` in /proc/net/rns so the state is visible rather than inferred. A board that is expected to work unattended also needs the SNTP server reachable, which is an address rather than a name because this kernel has no resolver in the net path."
+  sources:
+    - "kernel/src/arch/xtensa/timer.rs: SYSTEM_TIME_OFFSET_US and uptime_ms"
+    - "kernel/src/syscall/handler.rs: sys_settimeofday, which stores the offset"
+    - "kernel/src/drivers/ntp.rs: SERVER, service, apply_pending and render"
+    - "Measurement on this bench 2026-12-11 (core-log entry 42)"
+  verification: "Confirmed on hardware in both directions. After a reboot with no clock, /proc/net/rns read `announces_built: 0`, `last_error: clock unset`; the same board after the SNTP client landed set its own clock unattended, reporting `[ntp] clock set to 1797016130 (unix)` and then `announces_tx: 1`, `lxmf_announced: true`, `clock_sntp: synced`, `attempts: 1`, `last: applied`. The first attempt failed for a separate reason worth recording: the socket was bound to port 0 and smoltcp refuses to send from a zero-port UDP socket (API-009), which read as `attempts: 8`, `last: none`."
 
 ```
 

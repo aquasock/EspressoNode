@@ -660,6 +660,31 @@ pub fn net_task(_arg: usize) {
     }
     let rns_handle = sockets_set.add(rns_sock);
 
+    // SNTP needs its own socket: a UDP socket only receives on its bound port,
+    // and answers to port 123 would never reach the Reticulum socket.
+    let mut ntp_sock = udp::Socket::new(
+        udp::PacketBuffer::new(
+            alloc::vec![udp::PacketMetadata::EMPTY; 2],
+            alloc::vec![0u8; 128],
+        ),
+        udp::PacketBuffer::new(
+            alloc::vec![udp::PacketMetadata::EMPTY; 2],
+            alloc::vec![0u8; 128],
+        ),
+    );
+    // An explicit port, not 0. smoltcp's udp `send` rejects a socket whose own
+    // endpoint port is still zero with SendError::Unaddressable, so binding to
+    // port 0 makes every request fail silently -- the socket looks fine and
+    // nothing is ever transmitted (core-reference API-009).
+    let ntp_bind = smoltcp::wire::IpListenEndpoint {
+        addr: None,
+        port: 49171,
+    };
+    if let Err(e) = ntp_sock.bind(ntp_bind) {
+        println!("[ntp] ERROR bind: {:?}", e);
+    }
+    let ntp_handle = sockets_set.add(ntp_sock);
+
     let mut hw_rng = HwRng::new(rng);
     let host_key = HostKey::load_or_generate(&mut hw_rng);
     crate::drivers::ssh::announce_host_key(&host_key);
@@ -971,6 +996,11 @@ pub fn net_task(_arg: usize) {
                 crate::drivers::rns::transport::service_socket(
                     sockets.get_mut::<udp::Socket>(rns_handle),
                 );
+                // Clock acquisition: sockets only, in here. Applying the result
+                // happens outside the guard.
+                if have_ip {
+                    crate::drivers::ntp::service(sockets.get_mut::<udp::Socket>(ntp_handle));
+                }
             }
 
             // Segunda pasada de poll para transmitir inmediatamente cualquier eco o datos
@@ -983,6 +1013,7 @@ pub fn net_task(_arg: usize) {
         // Reticulum transport, outside every lock. Queues its output, which the
         // next iteration's `service_socket` puts on the wire.
         if associated && have_ip {
+            crate::drivers::ntp::apply_pending();
             crate::drivers::rns::transport::pump();
         }
 
@@ -1005,6 +1036,7 @@ pub fn net_task(_arg: usize) {
                     // El enlace acaba de subir: pedir un DHCP fresco.
                     associated = true;
                     dhcp_reset_pending = true;
+                    crate::drivers::ntp::on_link_up();
                 }
             } else {
                 if associated {
