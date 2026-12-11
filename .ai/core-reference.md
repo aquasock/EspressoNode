@@ -40,6 +40,7 @@ rules:
   - "An INFERRED record must say how it was inferred, in verification."
   - "A fact that came from measurement on this bench is a source: cite the log entry and the tool that produced it."
   - "Verify on-disk state from a tool that reads the disk, never through a host driver that caches: `statvfs` and `df` on a mounted card report the kernel's own accounting, so a filesystem that never writes a field looks correct while the field is stale. This cost two cycles on the FSInfo count (FS-007, FS-008)."
+  - "This bench has two host interfaces on the same /24 -- wired `enp4s0` at 10.10.0.42 and wireless `wlp5s0` at 10.10.0.30 -- and the board reaches the network over the wireless one. A limited broadcast to 255.255.255.255 leaves by the wired interface and never reaches the board, so a Reticulum test that relies on broadcast silently delivers nothing; send unicast to the board's address, or to its subnet broadcast on the right interface. ICMP sometimes works across the pair by accident, so ping succeeding is not evidence that a broadcast arrived."
   - "A host mount also REPAIRS on-disk state behind your back: Linux's vfat driver rewrites the FSInfo free count and restores the clean-shutdown flag on unmount, so a mount/unmount cycle can silently fix a defect and leave the next measurement looking like a success. Treat a correction seen only after the volume was mounted on a host as unattributed -- it may be the host's, not the firmware's -- and test write paths with the card in the device under test and the host's hands off it."
 ```
 
@@ -144,6 +145,8 @@ rules:
 | Why does the build fail inside the userland step with a rust-src error | `TOL-006` |
 | How is a Reticulum path request addressed | `RNS-004` |
 | Why did a double lock reboot the board | `API-012` |
+| How does a Reticulum link handshake and proof work | `RNS-005` |
+| How are link packets encrypted | `RNS-006` |
 
 ---
 
@@ -210,6 +213,8 @@ RNS-003: "A Reticulum single-destination announce is 167 bytes: a 2-byte header 
 TOL-006: "kernel/build.rs shells out to `cargo` for each userland binary, so the esp toolchain's own cargo must come first on PATH; if the rustup shim resolves instead the nested build fails to load the pruned rust-src and reports a missing rust-src manifest for std, which reads as a dependency problem rather than a PATH one"
 RNS-004: "A path request is addressed to the PLAIN destination rnstransport.path.request, whose address is the full hash of the name hash with no identity hash appended, so it differs from every single destination in this project; a client payload is the wanted hash then a 16-octet tag, and a transport node inserts its own identity hash between them"
 API-012: "This kernel's Mutex is not reentrant: locking it while a guard is alive panics with 'Kernel Mutex deadlock detected', and with the RTC watchdog armed that panic reboots the board, so an expression that names the same lock twice -- `L.lock().f = L.lock().f + 1` -- is a reset rather than a compile error"
+RNS-005: "A Reticulum link begins with a LINKREQUEST carrying the initiator's ephemeral X25519 and Ed25519 public keys and three signalling octets encoding MTU and mode; the link id is the truncated hash of the packet's hashable part with those signalling octets stripped, both sides derive a 64-octet key by HKDF-SHA256 salted with the link id, and the responder proves the destination identity with an Ed25519 signature over the link id, its own ephemeral public key, its signing public key and the signalling octets, returned in a PROOF packet whose LRPROOF context addresses the link id rather than the destination hash"
+RNS-006: "A Reticulum link packet is a Token: AES-256-CBC with PKCS7 padding, then an HMAC-SHA256 over the 16-octet IV and the ciphertext, with the 64-octet derived key split so the first 32 octets sign and the second 32 encrypt; there is no version or timestamp field, unlike the Fernet variant it derives from, and keepalive, LRPROOF, resource-proof and cache-request packets are the exceptions that travel unencrypted"
 ```
 
 ---
@@ -1067,6 +1072,38 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/rns/transport.rs: the corrected lock sites, and the note at the top of the module"
     - "Measurement on this bench 2026-12-11 (core-log entry 38)"
   verification: "Found by measurement, not by reading: with the double locks in place the board reported rx_datagrams 0 and announces_rx 0 after twenty-eight datagrams had provably been sent to its address, and the serial device re-enumerated as /dev/ttyACM1 rather than /dev/ttyACM0, which is the signature of a reset rather than of a quiet network. After taking one guard per update, the same traffic produced rx_datagrams 28, announces_rx 14, announces_bad 0 and a learned path, with no reset."
+
+- record_id: RNS-005
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A link handshake computes the link id before the keys, and the proof signs four fields"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "An initiator opens a link with a LINKREQUEST packet to the destination, whose payload is its ephemeral X25519 public key (32), its ephemeral Ed25519 public key (32) and three signalling octets. The signalling value packs the link MTU in 21 bits with the three-bit mode shifted above it, written big-endian without the leading octet, so MTU 500 in AES-256-CBC mode is 0x2001f4. The link id is SHA-256 of the packet's hashable part -- the flags byte with the header type cleared, then the hops onward -- with the signalling octets stripped, truncated to 16. Both sides then derive a 64-octet key with HKDF-SHA256 over the X25519 shared secret, salted with the link id and with no info. The responder proves the destination identity with an Ed25519 signature over link id, its own ephemeral public key, its signing public key and the signalling octets, and returns signature, its ephemeral public key and the signalling octets in a PROOF packet with context LRPROOF. That proof packet addresses the link id, not the destination hash, with destination type SINGLE."
+  consequence: "kernel/src/drivers/rns/link.rs computes the link id and the key the same way, and its proof is addressed to the link id. Two mistakes this makes possible are worth naming. Addressing the proof to the destination hash produces a packet the initiator never matches, and the failure looks like a dropped packet rather than a wrong field. Using the destination's X25519 key instead of a fresh ephemeral one breaks forward secrecy and also changes the derived key on one side only, so the proof verifies and every later packet fails to decrypt -- a failure that appears a step later than the mistake. The signalling octets must be stripped before hashing or the two sides compute different link ids, which is the same silent mismatch."
+  sources:
+    - "RNS 1.5.7 Link.py: __init__ request_data, link_id_from_lr_packet, handshake, prove, signalling_bytes and mode_from_lp_packet"
+    - "RNS 1.5.7 Packet.py: get_hashable_part, and the LRPROOF branch of pack that writes the link id into the destination field"
+    - "RNS 1.5.7 Cryptography/HKDF.py: hkdf taking the salt as the HMAC key over the shared secret"
+    - "kernel/src/drivers/rns/link.rs: handle_request, link_id_for, signalling_bytes and token_decrypt"
+    - "Measurement on this bench 2026-12-11 (core-log entry 39)"
+  verification: "Confirmed by interoperability on hardware. An RNS 1.5.7 initiator on the host established a link to the board's destination and reported status ACTIVE with an RTT of 0.28 s and MTU 500, which cannot happen unless the proof signature verified over the fields as stated. The board's own counters agree: link_requests_rx 3, link_requests_bad 0, link_proofs_tx 3 and link_decrypt_fail 0, with a live row reading `mtu 500`. The host held the link for over 45 seconds and it stayed ACTIVE, then closed and the board's links_live returned to 0. tools/tests/rns_tests.py pins the signalling encoding at two MTUs and the link-id derivation against a fixed packet, including that the signalling octets are excluded and that clearing the header-type bits does not change the id."
+
+- record_id: RNS-006
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A link packet is AES-256-CBC with PKCS7 and an HMAC-SHA256 tag"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "Once a link is established, each packet is carried in a Token: a 16-octet random IV, the plaintext encrypted with AES-256-CBC under PKCS7 padding, and an HMAC-SHA256 over the IV and ciphertext appended as a 32-octet tag. The 64-octet derived key is split so the first 32 octets key the HMAC and the second 32 key AES. The construction is Fernet with the version and timestamp fields removed, which Reticulum strips to save overhead and to avoid leaking initiator metadata. The tag must be verified before decrypting, and PKCS7 always appends a full block, so a block-aligned or empty payload still produces ciphertext."
+  consequence: "kernel/src/drivers/rns/link.rs implements this in token_encrypt and token_decrypt, and it is a different cipher family from the SSH layer above it: SSH here negotiates chacha20-poly1305 or AES-GCM, both AEAD with an implicit tag, while a Reticulum link is CBC plus a separate HMAC. The order matters in one direction only -- verify the tag first, then decrypt -- and doing it the other way exposes a padding oracle. Four contexts travel unencrypted and must not be passed to the token: keepalive, LRPROOF, resource proof and cache request. A keepalive in particular carries no payload, so treating it as a token would fail the tag check and, if that failure were counted as a link error, would tear down a healthy link on its own timer."
+  sources:
+    - "RNS 1.5.7 Cryptography/Token.py: encrypt and decrypt, the 32/32 key split, and the Fernet derivation with version and timestamp removed"
+    - "RNS 1.5.7 Packet.py: the pack branches that leave KEEPALIVE, LRPROOF, resource proof and cache request unencrypted"
+    - "RNS 1.5.7 Link.py: encrypt and decrypt delegating to Token over the derived key"
+    - "kernel/src/drivers/rns/link.rs: token_encrypt, token_decrypt, and the keepalive and link-close branches in handle_link_packet"
+    - "Measurement on this bench 2026-12-11 (core-log entry 39)"
+  verification: "Confirmed in the decrypt direction on hardware and in the encrypt direction against the reference. The board decrypted the initiator's LRRTT packet after every link, nine octets of msgpack float64 for the reported RTT, with link_decrypt_fail reading 0 across three links, which requires the HMAC to verify and the CBC padding to unpad correctly. The encrypt direction was checked against Python's own cryptography primitives in tools/tests/rns_tests.py, which builds a token with the documented layout, verifies the tag, decrypts it and recovers the plaintext, and asserts that a flipped tag byte fails. What this does not establish: the board has not yet sent an encrypted packet, because nothing on its side speaks application data over a link until the LXMF cycle; every packet it emits on a link so far is a proof or a keepalive, both unencrypted."
 
 ```
 

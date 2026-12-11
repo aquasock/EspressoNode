@@ -18,6 +18,7 @@
 //! en lugar de usar una marca de tiempo cero, que corrompería el orden de
 //! frescura. `PACKET_HOPS`/frescura se construyen sobre segundos unix.
 
+pub mod link;
 pub mod transport;
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -138,6 +139,13 @@ fn save_key(key: &[u8; ID_KEY_LEN]) -> KResult<()> {
 /// configuración, así que un segundo handle no puede violar exclusividad; se
 /// toma con `steal` porque `peripherals.RNG` ya lo consume `wifi`. Mismo
 /// criterio que `arch::xtensa::timer` con `SYSTIMER`.
+/// The node's 64-octet private key (X25519 static secret then Ed25519 signing
+/// key), copied out so a caller can work with it without holding the lock. The
+/// link layer needs the signing half to prove the destination identity.
+pub(super) fn identity_key() -> Option<[u8; ID_KEY_LEN]> {
+    *IDENTITY.lock()
+}
+
 pub(super) fn hw_rng() -> HwRng {
     let periph = unsafe { esp_hal::peripherals::RNG::steal() };
     HwRng::new(esp_hal::rng::Rng::new(periph))
@@ -354,6 +362,7 @@ pub fn render() -> String {
     drop(st);
 
     out.push_str(&transport::render_stats());
+    out.push_str(&link::render());
     out.push_str("paths:\n");
     out.push_str(&transport::render_paths());
 

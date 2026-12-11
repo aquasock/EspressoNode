@@ -913,7 +913,9 @@ dependencies = [
 name = "espressoos-kernel"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "aes-gcm",
+ "cbc",
  "chacha20",
  "ed25519-dalek",
  "embedded-hal 1.0.0",
@@ -926,6 +928,8 @@ dependencies = [
  "esp-storage",
  "esp-wifi",
  "fugit",
+ "hkdf",
+ "hmac",
  "nb 1.1.0",
  "poly1305",
  "rand_core",

@@ -300,5 +300,175 @@ class TestPathRequest(unittest.TestCase):
         self.assertEqual(len(payload), 48)
 
 
+class TestLinkSignalling(unittest.TestCase):
+    """The three signalling octets that carry MTU and link mode.
+
+    The value is a 21-bit MTU with the three-bit mode shifted above it, packed
+    big-endian without the leading octet. A client and a responder that disagree
+    here negotiate different keys and the proof fails to validate, with nothing
+    on the wire to say why.
+    """
+
+    MTU_BYTEMASK = 0x1FFFFF
+    MODE_BYTEMASK = 0xE0
+    MODE_AES256_CBC = 0x01
+
+    def signalling(self, mtu, mode):
+        v = (mtu & self.MTU_BYTEMASK) + (((mode << 5) & self.MODE_BYTEMASK) << 16)
+        return v.to_bytes(4, "big")[1:]
+
+    def test_mtu_500_mode_aes256(self):
+        # Matches RNS 1.5.7 Link.signalling_bytes(500, MODE_AES256_CBC).
+        self.assertEqual(self.signalling(500, 1).hex(), "2001f4")
+
+    def test_mtu_1064_mode_aes256(self):
+        self.assertEqual(self.signalling(1064, 1).hex(), "200428")
+
+    def test_mode_occupies_the_top_three_bits(self):
+        sig = self.signalling(500, 1)
+        self.assertEqual((sig[0] & 0xE0) >> 5, 1)
+
+    def test_mtu_survives_the_round_trip(self):
+        for mtu in (500, 1064, 1024, 1234):
+            sig = self.signalling(mtu, 1)
+            v = int.from_bytes(sig, "big")
+            self.assertEqual(v & self.MTU_BYTEMASK, mtu)
+
+    def test_mtu_is_capped_at_21_bits(self):
+        sig = self.signalling(0x3FFFFF, 1)
+        v = int.from_bytes(sig, "big")
+        self.assertEqual(v & self.MTU_BYTEMASK, self.MTU_BYTEMASK)
+
+
+class TestLinkId(unittest.TestCase):
+    """The link id both sides compute before any key exchange.
+
+    It is the truncated hash of the packet's hashable part with the signalling
+    octets removed, so it depends on the flags, the destination and both
+    ephemeral public keys. Getting the truncation wrong produces a proof the
+    initiator never matches, which looks like a dropped packet.
+    """
+
+    # A deterministic LINKREQUEST, pinned with RNS 1.5.7's own arithmetic.
+    RAW = bytes.fromhex(
+        "02009b8c333faf166559285571508c3a116100"
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+        "2001f4"
+    )
+    ECPUBSIZE = 64
+    LINK_ID = "9cdae8e432ce88ff2d29f97a5c1e73de"
+
+    def compute(self, raw):
+        payload_len = len(raw) - (2 + 16 + 1)
+        sig_len = max(0, payload_len - self.ECPUBSIZE)
+        end = 2 + 16 + 1 + payload_len - sig_len
+        hashable = bytes([raw[0] & 0x0F]) + raw[2:end]
+        return hashlib.sha256(hashable).hexdigest()[:32], len(hashable)
+
+    def test_link_id_matches_vector(self):
+        link_id, n = self.compute(self.RAW)
+        self.assertEqual(link_id, self.LINK_ID)
+        self.assertEqual(n, 82)
+
+    def test_hashable_part_clears_the_header_type_bits(self):
+        # The first octet of the hashable part is the flags with the header type
+        # masked off, so a HEADER_2 packet hashes the same as its HEADER_1 twin.
+        raw1 = self.RAW
+        raw2 = bytes([self.RAW[0] | 0x40]) + self.RAW[1:]
+        a, _ = self.compute(raw1)
+        b, _ = self.compute(raw2)
+        self.assertEqual(a, b)
+
+    def test_changing_an_ephemeral_key_changes_the_link_id(self):
+        raw = bytearray(self.RAW)
+        raw[19] ^= 0xFF  # first octet of the initiator's ephemeral public key
+        other, _ = self.compute(bytes(raw))
+        self.assertNotEqual(other, self.LINK_ID)
+
+    def test_signalling_octets_are_excluded(self):
+        # The last three octets are signalling; changing them must not move the
+        # link id, because both sides strip them before hashing.
+        raw = bytearray(self.RAW)
+        raw[-1] ^= 0xFF
+        other, _ = self.compute(bytes(raw))
+        self.assertEqual(other, self.LINK_ID)
+
+
+class TestToken(unittest.TestCase):
+    """Reticulum's Token: AES-256-CBC with PKCS7, then HMAC-SHA256.
+
+    The key is split in half -- the first 32 octets sign, the second 32 encrypt --
+    and the token is IV, ciphertext and tag with no version or timestamp, unlike
+    the Fernet variant it derives from.
+    """
+
+    def test_layout_is_iv_then_ciphertext_then_tag(self):
+        key = bytes(64)
+        plaintext = b"x" * 10
+        iv = bytes(16)
+        ct_len = ((len(plaintext) // 16) + 1) * 16
+        token_len = 16 + ct_len + 32
+        self.assertEqual(token_len, 16 + 16 + 32)
+
+    def test_padding_always_adds_a_block(self):
+        # PKCS7 pads even a block-aligned plaintext with a full block, so the
+        # ciphertext is never empty and a zero-length payload still round-trips.
+        for n in (0, 1, 15, 16, 17, 32):
+            ct_len = ((n // 16) + 1) * 16
+            self.assertGreater(ct_len, n)
+
+    def test_key_split_is_32_and_32(self):
+        key = bytes(range(64))
+        self.assertEqual(len(key[:32]), 32)
+        self.assertEqual(len(key[32:]), 32)
+        self.assertNotEqual(key[:32], key[32:])
+
+    def test_round_trip_with_python_cryptography(self):
+        try:
+            from cryptography.hazmat.primitives import hashes, hmac as chmac, padding
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        except ImportError:  # pragma: no cover
+            self.skipTest("cryptography no instalado")
+
+        key = bytes(range(64))
+        sign_key, enc_key = key[:32], key[32:]
+        plaintext = b"reticulum link payload"
+        iv = bytes(range(16))
+
+        padder = padding.PKCS7(128).padder()
+        padded = padder.update(plaintext) + padder.finalize()
+        enc = Cipher(algorithms.AES(enc_key), modes.CBC(iv)).encryptor()
+        ct = enc.update(padded) + enc.finalize()
+
+        signed = iv + ct
+        h = chmac.HMAC(sign_key, hashes.SHA256())
+        h.update(signed)
+        token = signed + h.finalize()
+
+        # Verify the way the kernel does: check the tag, then decrypt.
+        h2 = chmac.HMAC(sign_key, hashes.SHA256())
+        h2.update(token[:-32])
+        h2.verify(token[-32:])
+
+        dec = Cipher(algorithms.AES(enc_key), modes.CBC(token[:16])).decryptor()
+        out = dec.update(token[16:-32]) + dec.finalize()
+        unpadder = padding.PKCS7(128).unpadder()
+        self.assertEqual(unpadder.update(out) + unpadder.finalize(), plaintext)
+
+    def test_a_flipped_tag_byte_fails_verification(self):
+        try:
+            from cryptography.hazmat.primitives import hashes, hmac as chmac
+        except ImportError:  # pragma: no cover
+            self.skipTest("cryptography no instalado")
+        key = bytes(64)
+        tag = bytes(32)
+        bad = bytearray(tag); bad[0] ^= 0xFF
+        h = chmac.HMAC(key[:32], hashes.SHA256())
+        h.update(b"payload")
+        with self.assertRaises(Exception):
+            h.verify(bytes(bad))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1228,3 +1228,37 @@ Cycle 3 is the Link layer, without which Sideband cannot deliver a message at al
 - User Test: NOT RUN
 
 ---
+
+## 39 COMMIT Unreleased 2026-12-11T08:44:09-07:00
+
+#### Coming From:
+
+Unreleased 3a1c65e
+
+#### Purpose:
+
+Establish Reticulum links, which is the layer Sideband delivers a message over, since LXMF defaults to DIRECT delivery and DIRECT travels over a link rather than in a single packet.
+
+#### Outcome:
+
+Cycle 3 of the four toward Sideband is complete and a real RNS 1.5.7 initiator establishes a link to the board and holds it. The new `kernel/src/drivers/rns/link.rs` answers a `LINKREQUEST` with a fresh X25519 ephemeral, derives the 64-octet link key with HKDF-SHA256 salted by the link id, and returns a `PROOF`/`LRPROOF` packet addressed to the link id carrying an Ed25519 signature over the link id, its ephemeral public key, the destination identity's signing public key and the signalling octets; after that it decrypts link traffic with Reticulum's Token, which is AES-256-CBC and PKCS7 under an HMAC-SHA256 tag over the IV and ciphertext, a different cipher family from the AEAD ciphers the SSH layer above it negotiates. The transport routes anything addressed to a live link id into the link layer before the packet-type dispatch, because a link carries `DATA` and `PROOF` with the link id where a destination hash would normally be. Links are bounded at four and expire after four keepalive intervals without traffic, and the board sends its own keepalive on the same schedule so a client's inactivity timer stays fed. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 375 of 375 host tests including fourteen new ones covering the signalling encoding, the link-id derivation and the Token construction, and the image is 2353696 bytes with sha256 `7ee570f3e5770b2315fd24f6b0e884ed450d95aab6832de8a84c1dd9b219346f`, written at 0x20000 with a verified hash. On hardware the host's RNS 1.5.7 reported `LINK ESTABLISHED rtt=0.28 mtu=500` and status ACTIVE, held that link for more than forty-five seconds without it dropping, and closed it cleanly with the board's `links_live` returning to 0; the board's own counters are the independent half of the evidence, reading `link_requests_rx: 3`, `link_requests_bad: 0`, `link_proofs_tx: 3`, `link_decrypt_fail: 0`, and a live row of `link b060e98b4afe0a4889016d69a9d53a6d mtu 500 age 12s rx 1 tx 1` sampled while the link was open. The nine-octet inbound payload that the board decrypted on each link is the initiator's msgpack-encoded RTT report, which is why `link_bytes_in` reads 27 across three links, and it is the proof that the HMAC verified and the CBC padding unpadded rather than an assertion that they would. Two things were resolved on the bench rather than in code and are recorded because they cost time: the host has two interfaces on the same /24 and a limited broadcast to 255.255.255.255 leaves by the wired one and never reaches the board, so the link test forwards unicast to the board's address, and ICMP succeeding across that pair is not evidence a broadcast arrived; and the console tool now lowers DTR before reading, because asserting it resets the chip and loses the wall clock that the announce path depends on. What this cycle does not establish is the encrypt direction on hardware: the board has not yet sent an encrypted packet, because its only outbound packets on a link so far are the proof and the keepalive, both of which travel unencrypted; the Token encrypt path is checked against Python's own primitives in the host suite and will be exercised for real when LXMF replies. The operator has not tested this cycle directly and the acceptance evidence is the interop above, so User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 38 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds thirty-nine entries against the hundred allowed, and checked the two new reference records, that the index and the record list agree at 60 lines each in the same order with no duplicate id, and that no record is SOURCED.
+
+#### Next Steps:
+
+Cycle 4 is LXMF itself, which is the last step before a message reaches Sideband from a person: the msgpack codec written by hand because every msgpack crate in the ecosystem either pulls std through `serde_json` and `rmp-serde` or depends on `num-traits` with a default `std` feature that Cargo feature unification will not let a dependent disable, then the message envelope of destination hash, source hash, signature and a packed payload of timestamp, title, content and fields, then an `lxmf.delivery` destination announced after its display name is set, and finally an OPPORTUNISTIC reply, which is the delivery method to prefer for answers because a short reply fits one packet and needs no link back to a client that may have announced once and gone quiet. The acceptance test is Sideband itself showing the node by name and a text message answered. Two behaviours to carry into it: a chat client's text arrives in the content with no command field present, so a node that answers only commands ignores everything typed at it, and a delivery proof must go out when the message is accepted rather than when an application acts on it, or the client shows it as undelivered. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, the compiled credential in history at `a5d0161` still awaits the operator's decision, and the workflow text in `.ai/core.md` still names a T Watch Ultra and numbers two steps 7.
+
+#### Files Modified:
+
+- kernel/Cargo.toml
+- kernel/src/drivers/rns/link.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/transport.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

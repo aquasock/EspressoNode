@@ -174,6 +174,17 @@ rand_core     = { version = "0.6",  default-features = false }
 # `announce()` devuelve `RnsError::TimeSourceUnavailable`.
 reticulum-rs-core = { version = "0.17.0", default-features = false, features = ["alloc"] }
 
+# --- Link Reticulum (drivers::rns::link): AES-CBC + HMAC sobre el enlace ------
+# Un enlace de Reticulum no usa los cifradores de SSH: su token es AES-256-CBC
+# con PKCS7 y un HMAC-SHA256 sobre el IV y el texto cifrado (RNS Token, una
+# variante de Fernet sin versión ni marca de tiempo). Estas cuatro crates ya
+# estaban en el árbol por `reticulum-rs-core`; se declaran aquí para usarlas
+# directamente y fijarlas a la misma versión que ya resuelve el lock.
+aes  = { version = "0.8",  default-features = false }
+cbc  = { version = "0.1",  default-features = false, features = ["alloc"] }
+hmac = { version = "0.12", default-features = false }
+hkdf = { version = "0.12", default-features = false }
+
 # ----------------------------------------------------------------------------
 # NO añadidas a propósito (evitar dependencias sin usar o que romperían el build):
 #

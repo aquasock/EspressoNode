@@ -81,6 +81,8 @@ const ANNOUNCE_SEEN_LEN: usize = 32;
 
 // Reticulum packet constants (RNS/Packet.py).
 const TYPE_DATA: u8 = 0x00;
+const TYPE_LINKREQUEST: u8 = 0x02;
+const TYPE_PROOF: u8 = 0x03;
 const TYPE_ANNOUNCE: u8 = 0x01;
 const HEADER_1: u8 = 0x00;
 const HEADER_2: u8 = 0x01;
@@ -470,7 +472,14 @@ pub fn pump() {
     };
 
     for datagram in inbound {
-        handle_inbound(&datagram, now);
+        if let Some(reply) = handle_inbound(&datagram, now) {
+            super::link::note_tx(reply.len());
+            queue_tx(reply);
+        }
+    }
+
+    for pkt in super::link::pump() {
+        queue_tx(pkt);
     }
 
     // Periodic announce, but only once the identity exists.
@@ -487,15 +496,26 @@ pub fn pump() {
     }
 }
 
-fn handle_inbound(b: &[u8], now: u32) {
+/// Parses one datagram and acts on it. Returns a packet to queue, if the
+/// handling produced one -- a link proof, for instance.
+fn handle_inbound(b: &[u8], now: u32) -> Option<Vec<u8>> {
     let hdr = match parse_header(b) {
         Some(h) => h,
         None => {
             let mut st = STATE.lock();
             st.announces_bad = st.announces_bad.saturating_add(1);
-            return;
+            return None;
         }
     };
+
+    // Anything addressed to a live link id is link traffic, whatever its packet
+    // type. Checked before the type dispatch because a link carries DATA and
+    // PROOF with the link id in the destination field, where a destination hash
+    // would normally be.
+    if super::link::is_link(&hdr.destination) {
+        let payload = &b[hdr.payload_off..];
+        return super::link::handle_link_packet(&hdr.destination, hdr.context, payload);
+    }
 
     match hdr.packet_type {
         TYPE_ANNOUNCE => {
@@ -510,7 +530,7 @@ fn handle_inbound(b: &[u8], now: u32) {
                     let mut st = STATE.lock();
                     st.announces_bad = st.announces_bad.saturating_add(1);
                     st.last_error = Some(alloc::string::String::from(why));
-                    return;
+                    return None;
                 }
             };
 
@@ -519,7 +539,7 @@ fn handle_inbound(b: &[u8], now: u32) {
             let mut phv = [0u8; HASH_LEN];
             phv.copy_from_slice(ph);
             if announce_is_duplicate(phv, now) {
-                return;
+                return None;
             }
 
             {
@@ -534,12 +554,29 @@ fn handle_inbound(b: &[u8], now: u32) {
             if hdr.destination == pr_dest && hdr.dest_type == DEST_PLAIN {
                 handle_path_request(b, &hdr, now);
             }
-            // Application data on our own destination is the Link cycle's job;
-            // counted so the absence is visible rather than silent.
+        }
+
+        TYPE_LINKREQUEST => {
+            // A link request names a destination, not a link id, so it reaches
+            // here rather than the link branch above.
+            if hdr.destination == own_destination() {
+                let payload = &b[hdr.payload_off..];
+                return super::link::handle_request(b, payload, &hdr.destination);
+            }
+        }
+
+        TYPE_PROOF => {
+            // A proof to one of our own outstanding requests. This node does not
+            // initiate links yet, so it is counted and ignored rather than
+            // mistaken for an error.
+            let mut st = STATE.lock();
+            st.last_error = Some(alloc::string::String::from("proof for an unknown request"));
         }
 
         _ => {}
     }
+
+    None
 }
 
 fn handle_path_request(b: &[u8], hdr: &Header, _now: u32) {
