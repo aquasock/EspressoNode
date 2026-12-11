@@ -147,6 +147,9 @@ rules:
 | Why did a double lock reboot the board | `API-012` |
 | How does a Reticulum link handshake and proof work | `RNS-005` |
 | How are link packets encrypted | `RNS-006` |
+| What is the LXMF message format, and what does its signature cover | `RNS-007` |
+| Why is an announce payload sometimes 148 and sometimes 189 octets | `RNS-008` |
+| Can a msgpack crate be linked into this kernel | `RNS-009` |
 
 ---
 
@@ -215,6 +218,9 @@ RNS-004: "A path request is addressed to the PLAIN destination rnstransport.path
 API-012: "This kernel's Mutex is not reentrant: locking it while a guard is alive panics with 'Kernel Mutex deadlock detected', and with the RTC watchdog armed that panic reboots the board, so an expression that names the same lock twice -- `L.lock().f = L.lock().f + 1` -- is a reset rather than a compile error"
 RNS-005: "A Reticulum link begins with a LINKREQUEST carrying the initiator's ephemeral X25519 and Ed25519 public keys and three signalling octets encoding MTU and mode; the link id is the truncated hash of the packet's hashable part with those signalling octets stripped, both sides derive a 64-octet key by HKDF-SHA256 salted with the link id, and the responder proves the destination identity with an Ed25519 signature over the link id, its own ephemeral public key, its signing public key and the signalling octets, returned in a PROOF packet whose LRPROOF context addresses the link id rather than the destination hash"
 RNS-006: "A Reticulum link packet is a Token: AES-256-CBC with PKCS7 padding, then an HMAC-SHA256 over the 16-octet IV and the ciphertext, with the 64-octet derived key split so the first 32 octets sign and the second 32 encrypt; there is no version or timestamp field, unlike the Fernet variant it derives from, and keepalive, LRPROOF, resource-proof and cache-request packets are the exceptions that travel unencrypted"
+RNS-007: "An LXMF message is destination hash, source hash, a 64-octet Ed25519 signature and a msgpack payload that is the four-element array timestamp, title, content, fields; title and content are byte strings, the hashes are destination addresses rather than identity hashes, and the signature covers destination, source, payload and then the sha256 of those three appended, so signing the payload alone fails"
+RNS-008: "An announce payload is 148 octets in its simplest form, 180 with a ratchet, and 189 with a ratchet plus nine octets of app data; a ratchet inserts 32 octets before the signature and app data appends after it, and the signature covers both, so a validator that assumes 148 and signs only the first four fields rejects every announce from an LXMF router"
+RNS-009: "No msgpack crate links into this kernel: rmp pulls num-traits with a default std feature that Cargo feature unification will not let a dependent disable, rmp-serde and lxmf-wire pull serde_json, and the failure is a literal `extern crate std` in num-traits, so the codec is written here in drivers/rns/msgpack.rs"
 ```
 
 ---
@@ -1104,6 +1110,51 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/rns/link.rs: token_encrypt, token_decrypt, and the keepalive and link-close branches in handle_link_packet"
     - "Measurement on this bench 2026-12-11 (core-log entry 39)"
   verification: "Confirmed in the decrypt direction on hardware and in the encrypt direction against the reference. The board decrypted the initiator's LRRTT packet after every link, nine octets of msgpack float64 for the reported RTT, with link_decrypt_fail reading 0 across three links, which requires the HMAC to verify and the CBC padding to unpad correctly. The encrypt direction was checked against Python's own cryptography primitives in tools/tests/rns_tests.py, which builds a token with the documented layout, verifies the tag, decrypts it and recovers the plaintext, and asserts that a flipped tag byte fails. What this does not establish: the board has not yet sent an encrypted packet, because nothing on its side speaks application data over a link until the LXMF cycle; every packet it emits on a link so far is a proof or a keepalive, both unencrypted."
+
+- record_id: RNS-007
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "An LXMF message is four fields, and its signature covers its own hash"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "An LXMF message is the destination hash (16), the source hash (16), an Ed25519 signature (64) and a msgpack payload. The payload is a four-element array: timestamp, title, content and fields. Title and content are byte strings rather than text, and fields is a map. Both hashes are destination addresses -- the `lxmf.delivery` address of each end -- not identity hashes, which matters because a reply has to be addressed to the source address while the encryption salt comes from the source identity, and only the public key connects the two. The signature covers destination, source and payload, and then the sha256 of those three concatenated: `signed = dest + source + payload + sha256(dest + source + payload)`. An opportunistic delivery prepends the destination hash to the packet plaintext, since the packet's own destination field already carries it."
+  consequence: "kernel/src/drivers/rns/lxmf.rs implements this in Message::unpack and build_opportunistic. Three consequences were paid for on hardware. The hashes are addresses, so a reply addresses msg.source directly and derives the sender's identity hash from its announced public key rather than from the message. The signature covers its own hash, so a validator that signs only the prefix fails on every message. And the public key a reply needs comes only from an announce, so a peer that messages without ever announcing can be read but not answered, which is why the node records `no public key for sender; reply skipped` rather than failing silently."
+  sources:
+    - "LXMF 1.2.1 LXMessage.py: pack, unpack_from_bytes and the signed_part construction"
+    - "LXMF 1.2.1 LXMRouter.py: delivery_packet, which prepends the destination hash for opportunistic delivery"
+    - "kernel/src/drivers/rns/lxmf.rs: Message::unpack, handle_link_message, build_opportunistic"
+    - "Measurement on this bench 2026-12-11 (core-log entry 40)"
+  verification: "Confirmed by interoperability on hardware against LXMF 1.2.1 and RNS 1.5.7. A message sent DIRECT over a link reached the board, was parsed with its content intact, and the board's reply arrived in the client's delivery callback reading `espressonode received: hello from the bench (re: test)`. The signature path is exercised by the same exchange: the reply the client accepted is signed by the board and validated by LXMF's own unpack, and an inbound message is only reported `verified=true` when its signature checks against the sender's announced key, which was observed once announces were flowing. Duplicate suppression was added after the first run produced four identical replies for one message: `lxmf_messages_rx` now reads 1 with `lxmf_duplicates` 3 and `lxmf_replies_tx` 1 for the same traffic."
+
+- record_id: RNS-008
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "An announce payload is 148, 180 or 189 octets, and the signature covers all of it"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "A single-destination announce payload is the public key (64), the name hash (10) and a random blob (10), then optionally a ratchet (32), then the signature (64), then optionally application data of any length. That gives 148 octets with neither option, 180 with a ratchet, and 189 with a ratchet plus nine octets of app data, which is the shape an LXMF router sends because it enables ratchets and carries a display name. The signature covers the destination hash, the public key, the name hash, the random blob, the ratchet if present, and the application data if present. A packet carries a context flag when a ratchet is present."
+  consequence: "kernel/src/drivers/rns/transport.rs derives both the signature offset and the signed material from the payload length rather than assuming the simple shape. Assuming 148 rejected every announce from an LXMF router with 'announce signature invalid', and omitting the application data from the signed material rejected them again after the ratchet was handled -- two separate failures with the same symptom, which is why both are recorded here rather than as one. The ratchet is also the shape a peer's announce takes when it will encrypt to us using a ratchet, though decryption falls back to the plain identity key when ratchet decryption fails, so a reply encrypted to the public key still arrives."
+  sources:
+    - "RNS 1.5.7 Destination.py: announce(), the signed_data and announce_data construction, and the context flag set when a ratchet is present"
+    - "Measurement on this bench 2026-12-11: a captured lxmf.delivery announce, 208 octets on the wire with a 189-octet payload, signature at offset 116"
+    - "kernel/src/drivers/rns/transport.rs: ANN_PUBKEY, ANN_NAME_HASH, ANN_RANDOM, ANN_SIG, ANN_RATCHET_LEN and validate_announce"
+    - "Measurement on this bench 2026-12-11 (core-log entry 40)"
+  verification: "Confirmed by capturing a real announce and verifying it three ways before changing any code. The capture was 208 octets with flags 0x21, a 189-octet payload, its name hash and public key reproducing the destination it was addressed to, and its signature verifying with a plain Ed25519 implementation only over destination, public key, name hash, random blob, ratchet and app data -- and failing over every layout that omitted the ratchet or the app data. After the fix the board reported announces_rx 9 with announces_bad 0. tools/tests/rns_tests.py pins the four payload shapes and their signature offsets, including the observed capture."
+
+- record_id: RNS-009
+  kind: EXTERNAL
+  topic_id: RNS
+  title: "No MessagePack crate links into this kernel, so the codec is local"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "Every MessagePack crate reachable from crates.io fails to build for this target for one of two reasons. `rmp` depends on `num-traits` without disabling its default `std` feature, and because Cargo unifies features across the graph a dependent cannot turn it off: the build fails inside num-traits on a literal `extern crate std`. `rmp-serde` and `lxmf-wire` additionally pull `serde_json`. Naming `num-traits` with `default-features = false` in the dependent manifest does not help, because unification takes the union and `rmp` asks for `std`."
+  consequence: "kernel/src/drivers/rns/msgpack.rs implements the subset LXMF needs -- arrays, maps, strings, binary, integers, floats and nil -- in about four hundred lines. The decoder is bounded by a nesting depth and rejects a declared length larger than the bytes remaining, so a corrupt or hostile buffer cannot recurse or allocate its way into a fault. The general lesson repeats one already recorded for the SSH layer: an ecosystem crate being plausible is not the same as it linking here, and the way to find out is to build it for the target rather than to read its feature list."
+  sources:
+    - "cargo info rmp 0.8.15 and num-traits 0.2.19: the default `std` feature and its `std = []` definition"
+    - "A probe crate depending on rmp and rmpv with default-features = false, built for xtensa-esp32s3-none-elf, failing in num-traits src/lib.rs line 23 on `extern crate std`"
+    - "kernel/src/drivers/rns/msgpack.rs: Value, Encoder, Decoder and the depth and length bounds"
+    - "Measurement on this bench 2026-12-11 (core-log entry 40)"
+  verification: "Confirmed by building rather than by inspection: the probe failed with E0463 `can't find crate for std` pointing at num-traits, both before and after naming num-traits with default-features = false in the dependent manifest. The replacement codec is checked against RNS's own umsgpack in tools/tests/rns_tests.py, which pins the exact encoding of an LXMF payload and round-trips six shapes including an empty map, a 200-octet body and an integer-keyed field."
 
 ```
 

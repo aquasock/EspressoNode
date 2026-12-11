@@ -77,6 +77,10 @@ const ANNOUNCE_INTERVAL_MS: u32 = 120_000;
 const PATH_TTL_MS: u32 = 600_000;
 
 const PATH_TABLE_LEN: usize = 32;
+/// Announcing identities whose public key is remembered. A reply is encrypted to
+/// the sender's identity key, and an announce is the only place a Reticulum peer
+/// publishes one, so the announce path is where it has to be captured.
+const PEER_KEY_LEN: usize = 16;
 const ANNOUNCE_SEEN_LEN: usize = 32;
 
 // Reticulum packet constants (RNS/Packet.py).
@@ -110,8 +114,29 @@ const EMPTY_PATH: PathEntry = PathEntry {
     valid: false,
 };
 
+/// A public key learned from an announce, keyed by the **destination** that
+/// announced it rather than by identity hash. An LXMF message names its source
+/// by destination address, so that is the key a reply has to look up; the
+/// identity hash for the HKDF salt is derived from the public key itself.
+#[derive(Clone, Copy)]
+struct PeerKey {
+    destination: [u8; HASH_LEN],
+    pubkey: [u8; 64],
+    seen_ms: u32,
+    valid: bool,
+}
+
+const EMPTY_PEER_KEY: PeerKey = PeerKey {
+    destination: [0u8; HASH_LEN],
+    pubkey: [0u8; 64],
+    seen_ms: 0,
+    valid: false,
+};
+
 struct TransportState {
     paths: [PathEntry; PATH_TABLE_LEN],
+    /// Public keys learned from announces, keyed by identity hash.
+    peer_keys: [PeerKey; PEER_KEY_LEN],
     /// Truncated announce hashes, so a flood of the same announce is not
     /// re-processed or re-broadcast.
     seen: [[u8; HASH_LEN]; ANNOUNCE_SEEN_LEN],
@@ -140,6 +165,7 @@ impl TransportState {
     const fn new() -> Self {
         Self {
             paths: [EMPTY_PATH; PATH_TABLE_LEN],
+            peer_keys: [EMPTY_PEER_KEY; PEER_KEY_LEN],
             seen: [[0u8; HASH_LEN]; ANNOUNCE_SEEN_LEN],
             seen_ms: [0; ANNOUNCE_SEEN_LEN],
             seen_next: 0,
@@ -168,6 +194,10 @@ static OUR_DEST: Mutex<[u8; HASH_LEN]> = Mutex::new([0u8; HASH_LEN]);
 
 fn now_ms() -> u32 {
     (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32
+}
+
+pub fn full_hash_pub(data: &[u8]) -> [u8; 32] {
+    full_hash(data)
 }
 
 fn full_hash(data: &[u8]) -> [u8; 32] {
@@ -271,6 +301,19 @@ pub fn service_socket(sock: &mut smoltcp::socket::udp::Socket) {
     }
 }
 
+/// Queues a packet built elsewhere. Used by the LXMF layer, which owns its own
+/// packet construction.
+pub fn send_raw(bytes: Vec<u8>) -> KResult<()> {
+    let mut st = STATE.lock();
+    if st.tx.len() < TX_DEPTH {
+        st.tx.push(bytes);
+        Ok(())
+    } else {
+        st.dropped = st.dropped.saturating_add(1);
+        Err(KError::WouldBlock)
+    }
+}
+
 fn queue_tx(bytes: Vec<u8>) {
     let mut st = STATE.lock();
     if st.tx.len() < TX_DEPTH {
@@ -344,6 +387,12 @@ const ANN_RANDOM_LEN: usize = 10;
 const ANN_SIG: usize = ANN_RANDOM + ANN_RANDOM_LEN; // 84
 const ANN_SIG_LEN: usize = 64;
 const ANN_MIN_LEN: usize = ANN_SIG + ANN_SIG_LEN; // 148
+/// A peer that has ratchets enabled inserts a 32-octet ratchet between the
+/// random blob and the signature, and signs over it. LXMF clients keep ratchets
+/// on by default, so an announce from one is 180 octets and the signature does
+/// not start at 84. Assuming it does rejects every announce from such a peer
+/// with "signature invalid", which is what happened here before this existed.
+const ANN_RATCHET_LEN: usize = 32;
 
 enum AnnErr {
     Short,
@@ -362,7 +411,25 @@ fn validate_announce(hdr: &Header, b: &[u8]) -> Result<u8, AnnErr> {
     let pubkey = &payload[ANN_PUBKEY..ANN_PUBKEY + ANN_PUBKEY_LEN];
     let name_hash = &payload[ANN_NAME_HASH..ANN_NAME_HASH + NAME_HASH_LEN];
     let random = &payload[ANN_RANDOM..ANN_RANDOM + ANN_RANDOM_LEN];
-    let sig = &payload[ANN_SIG..ANN_SIG + ANN_SIG_LEN];
+
+    // Optional ratchet shifts everything after it.
+    let has_ratchet = payload.len() >= ANN_MIN_LEN + ANN_RATCHET_LEN;
+    let (ratchet, sig_off) = if has_ratchet {
+        (
+            Some(&payload[ANN_SIG..ANN_SIG + ANN_RATCHET_LEN]),
+            ANN_SIG + ANN_RATCHET_LEN,
+        )
+    } else {
+        (None, ANN_SIG)
+    };
+    if payload.len() < sig_off + ANN_SIG_LEN {
+        return Err(AnnErr::Short);
+    }
+    let sig = &payload[sig_off..sig_off + ANN_SIG_LEN];
+    // Anything after the signature is the application data, and it is signed
+    // too. Omitting it rejects every announce that carries one -- which is every
+    // announce from an LXMF router, because the display name travels there.
+    let app_data = &payload[sig_off + ANN_SIG_LEN..];
 
     // The name hash and the identity hash must reproduce the address the packet
     // was sent to, or this is not an announce for that destination.
@@ -378,11 +445,15 @@ fn validate_announce(hdr: &Header, b: &[u8]) -> Result<u8, AnnErr> {
 
     // Signature covers destination + pubkey + name hash + random. The signing
     // key is the second half of the 64-octet public key.
-    let mut signed = Vec::with_capacity(HASH_LEN + ANN_PUBKEY_LEN + NAME_HASH_LEN + ANN_RANDOM_LEN);
+    let mut signed = Vec::with_capacity(HASH_LEN + ANN_PUBKEY_LEN + NAME_HASH_LEN + ANN_RANDOM_LEN + ANN_RATCHET_LEN);
     signed.extend_from_slice(&hdr.destination);
     signed.extend_from_slice(pubkey);
     signed.extend_from_slice(name_hash);
     signed.extend_from_slice(random);
+    if let Some(r) = ratchet {
+        signed.extend_from_slice(r);
+    }
+    signed.extend_from_slice(app_data);
 
     if !verify_ed25519(&pubkey[32..], &signed, sig) {
         return Err(AnnErr::BadSignature);
@@ -405,6 +476,52 @@ fn verify_ed25519(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     let mut s = [0u8; 64];
     s.copy_from_slice(sig);
     key.verify(msg, &Signature::from_bytes(&s)).is_ok()
+}
+
+/// Records the announcing identity's public key, derived from the announce
+/// payload that was just validated. The identity hash is the first half of the
+/// hash of the 64-octet public key, the same derivation used everywhere else.
+fn remember_peer_key(raw: &[u8], payload_off: usize, destination: &[u8; HASH_LEN], now: u32) {
+    let payload = &raw[payload_off..];
+    if payload.len() < 64 {
+        return;
+    }
+    let pubkey: [u8; 64] = match payload[..64].try_into() {
+        Ok(k) => k,
+        Err(_) => return,
+    };
+    let dest = *destination;
+
+    let mut st = STATE.lock();
+    if let Some(e) = st.peer_keys.iter_mut().find(|e| e.valid && e.destination == dest) {
+        e.pubkey = pubkey;
+        e.seen_ms = now;
+        return;
+    }
+    for e in st.peer_keys.iter_mut() {
+        if !e.valid {
+            *e = PeerKey { destination: dest, pubkey, seen_ms: now, valid: true };
+            return;
+        }
+    }
+    // Full: replace the oldest.
+    if let Some(oldest) = st.peer_keys.iter_mut().min_by_key(|e| e.seen_ms) {
+        *oldest = PeerKey { destination: dest, pubkey, seen_ms: now, valid: true };
+    }
+}
+
+/// Public key previously announced for a destination, if one was heard.
+pub fn peer_pubkey(destination: &[u8; HASH_LEN]) -> Option<[u8; 64]> {
+    let st = STATE.lock();
+    st.peer_keys
+        .iter()
+        .find(|e| e.valid && e.destination == *destination)
+        .map(|e| e.pubkey)
+}
+
+/// Number of known peer keys, for `/proc/net/rns`.
+pub fn peer_key_count() -> usize {
+    STATE.lock().peer_keys.iter().filter(|e| e.valid).count()
 }
 
 fn path_learn(dest: [u8; HASH_LEN], hops: u8, now: u32) {
@@ -514,7 +631,7 @@ fn handle_inbound(b: &[u8], now: u32) -> Option<Vec<u8>> {
     // would normally be.
     if super::link::is_link(&hdr.destination) {
         let payload = &b[hdr.payload_off..];
-        return super::link::handle_link_packet(&hdr.destination, hdr.context, payload);
+        return super::link::handle_link_packet(&hdr.destination, hdr.context, payload, b);
     }
 
     match hdr.packet_type {
@@ -546,6 +663,7 @@ fn handle_inbound(b: &[u8], now: u32) -> Option<Vec<u8>> {
                 let mut st = STATE.lock();
                 st.announces_rx = st.announces_rx.saturating_add(1);
             }
+            remember_peer_key(b, hdr.payload_off, &hdr.destination, now);
             path_learn(hdr.destination, hops, now);
         }
 
@@ -553,13 +671,21 @@ fn handle_inbound(b: &[u8], now: u32) -> Option<Vec<u8>> {
             let pr_dest = path_request_dest();
             if hdr.destination == pr_dest && hdr.dest_type == DEST_PLAIN {
                 handle_path_request(b, &hdr, now);
+            } else if hdr.dest_type == DEST_SINGLE && super::lxmf::is_our_delivery(&hdr.destination) {
+                // An opportunistic LXMF message is one DATA packet addressed to
+                // the lxmf.delivery destination, encrypted to our identity.
+                let payload = &b[hdr.payload_off..];
+                return super::lxmf::handle_opportunistic(payload);
             }
         }
 
         TYPE_LINKREQUEST => {
             // A link request names a destination, not a link id, so it reaches
             // here rather than the link branch above.
-            if hdr.destination == own_destination() {
+            // A client opens a link to whichever destination it is talking to:
+            // the node itself, or its lxmf.delivery address. Both are ours, so
+            // both must answer.
+            if hdr.destination == own_destination() || super::lxmf::is_our_delivery(&hdr.destination) {
                 let payload = &b[hdr.payload_off..];
                 return super::link::handle_request(b, payload, &hdr.destination);
             }

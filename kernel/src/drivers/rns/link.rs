@@ -203,7 +203,7 @@ fn link_id_for(raw: &[u8], payload_len: usize) -> Option<[u8; HASH_LEN]> {
 /// AES-256-CBC with PKCS7 padding, and an HMAC-SHA256 over IV and ciphertext.
 /// This is Reticulum's Token, a Fernet variant with the version and timestamp
 /// fields stripped.
-fn token_encrypt(key: &[u8; 64], plaintext: &[u8], rng: &mut impl rand_core::RngCore) -> Vec<u8> {
+pub(super) fn token_encrypt(key: &[u8; 64], plaintext: &[u8], rng: &mut impl rand_core::RngCore) -> Vec<u8> {
     use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
     use hmac::{Hmac, Mac};
 
@@ -237,7 +237,7 @@ fn token_encrypt(key: &[u8; 64], plaintext: &[u8], rng: &mut impl rand_core::Rng
     out
 }
 
-fn token_decrypt(key: &[u8; 64], token: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn token_decrypt(key: &[u8; 64], token: &[u8]) -> Option<Vec<u8>> {
     use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
     use hmac::{Hmac, Mac};
 
@@ -389,7 +389,49 @@ pub fn handle_request(raw: &[u8], payload: &[u8], dest: &[u8; HASH_LEN]) -> Opti
 
 /// Handles a packet addressed to one of our link ids. Decrypts it and acts on
 /// the context. Returns an optional reply to queue. **No kernel lock held.**
-pub fn handle_link_packet(dest: &[u8; HASH_LEN], context: u8, payload: &[u8]) -> Option<Vec<u8>> {
+/// Hashable part of a received packet: the flags byte with the header type
+/// cleared, then the hops onward. A delivery proof signs the hash of this.
+fn packet_hashable(raw: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(raw.len());
+    if raw.is_empty() {
+        return v;
+    }
+    v.push(raw[0] & 0x0F);
+    v.extend_from_slice(&raw[2..]);
+    v
+}
+
+/// A delivery proof: PROOF, context NONE, addressed to the link id, carrying the
+/// packet hash and our signature over it. Unencrypted, and it is what a client
+/// shows as "Delivered". It proves acceptance, not that anything acted on the
+/// message.
+fn delivery_proof(raw: &[u8], link_id: &[u8; HASH_LEN]) -> Option<Vec<u8>> {
+    let identity = super::identity_key()?;
+    let signing_key: [u8; 32] = identity[32..64].try_into().ok()?;
+
+    let packet_hash = super::transport::full_hash_pub(&packet_hashable(raw));
+    let sig = ed25519_sign(&signing_key, &packet_hash)?;
+
+    let mut payload = Vec::with_capacity(32 + SIG_LEN);
+    payload.extend_from_slice(&packet_hash);
+    payload.extend_from_slice(&sig);
+
+    let flags = (HEADER_1 << 6) | (DEST_SINGLE << 2) | TYPE_PROOF;
+    let mut pkt = Vec::with_capacity(2 + HASH_LEN + 1 + payload.len());
+    pkt.push(flags);
+    pkt.push(0);
+    pkt.extend_from_slice(link_id);
+    pkt.push(0x00); // context NONE
+    pkt.extend_from_slice(&payload);
+    Some(pkt)
+}
+
+pub fn handle_link_packet(
+    dest: &[u8; HASH_LEN],
+    context: u8,
+    payload: &[u8],
+    raw: &[u8],
+) -> Option<Vec<u8>> {
     let (key, peer_sig) = {
         let t = LINKS.lock();
         let entry = t
@@ -438,18 +480,39 @@ pub fn handle_link_packet(dest: &[u8; HASH_LEN], context: u8, payload: &[u8]) ->
             t.bytes_in = t.bytes_in.saturating_add(plaintext.len() as u32);
             None
         }
-        _ => {
-            // Application data on a link is LXMF's job in the next cycle. It is
-            // counted and decrypted so the channel is proven to work rather
-            // than assumed to.
+        // Application data. Over a link the decrypted payload is the whole LXMF
+        // message, destination hash included, because LXMF packs it that way for
+        // DIRECT delivery.
+        0x00 => {
+            {
+                let mut t = LINKS.lock();
+                t.bytes_in = t.bytes_in.saturating_add(plaintext.len() as u32);
+            }
+            let _ = peer_sig;
+            let reply = super::lxmf::handle_link_message(&plaintext);
+
+            // Answer the packet first so the client shows the message as
+            // delivered, then let any reply go out on its own.
+            let proof = delivery_proof(raw, dest);
+            if let Some(r) = reply {
+                let mut t = LINKS.lock();
+                t.bytes_out = t.bytes_out.saturating_add(r.len() as u32);
+                let _ = t;
+                // Queue the reply behind the proof by returning the proof and
+                // pushing the reply through the transport directly.
+                super::transport::send_raw(r).ok();
+            }
+            proof
+        }
+
+        other => {
             let mut t = LINKS.lock();
             t.bytes_in = t.bytes_in.saturating_add(plaintext.len() as u32);
             t.last_error = Some(alloc::format!(
-                "link payload context {:#04x} of {} bytes not handled yet",
-                context,
+                "link payload context {:#04x} of {} bytes not handled",
+                other,
                 plaintext.len()
             ));
-            let _ = peer_sig;
             None
         }
     }

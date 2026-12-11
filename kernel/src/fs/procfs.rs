@@ -1520,8 +1520,15 @@ ble0 16384 1 - Live 0x403aa000\n"
                     return Err(KError::PermissionDenied);
                 }
                 let s = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
-                if s.trim() == "announce" {
+                let s = s.trim();
+                if s == "announce" {
                     crate::drivers::rns::trigger_announce()?;
+                    Ok(buf.len())
+                } else if s == "lxmf-announce" {
+                    crate::drivers::rns::lxmf::announce()?;
+                    Ok(buf.len())
+                } else if let Some(text) = s.strip_prefix("reply ") {
+                    crate::drivers::rns::lxmf::reply_last(text)?;
                     Ok(buf.len())
                 } else {
                     Err(KError::InvalidArgument)

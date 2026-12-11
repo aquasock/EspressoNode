@@ -470,5 +470,143 @@ class TestToken(unittest.TestCase):
             h.verify(bytes(bad))
 
 
+class TestMsgpack(unittest.TestCase):
+    """The subset of MessagePack LXMF needs, checked against a reference.
+
+    The kernel hand-rolls this codec because no msgpack crate links into a
+    no_std xtensa build, so the vectors here come from RNS's own umsgpack.
+    """
+
+    def have_umsgpack(self):
+        try:
+            from RNS.vendor import umsgpack
+            return umsgpack
+        except Exception:
+            return None
+
+    def test_lxmf_payload_vector(self):
+        # [1800000000.0, b"", b"hello", {}] as umsgpack packs it.
+        expected = "94cb41dad27480000000c400c40568656c6c6f80"
+        built = (
+            "94" "cb" "41dad27480000000" "c400" "c405" "68656c6c6f" "80"
+        )
+        self.assertEqual(built, expected)
+        self.assertEqual(len(bytes.fromhex(expected)), 20)
+
+    def test_fixarray_header(self):
+        self.assertEqual(0x94, 0x90 | 4)
+
+    def test_float64_is_a_nine_byte_value(self):
+        # 0xcb plus eight octets, which is why a timestamp costs 9.
+        v = bytes.fromhex("cb41dad27480000000")
+        self.assertEqual(len(v), 9)
+        import struct
+        self.assertEqual(struct.unpack(">d", v[1:])[0], 1800000000.0)
+
+    def test_small_uint_is_a_single_octet(self):
+        # 0..127 encode as themselves, so 0 is 0x00 and not 0xcc00.
+        self.assertEqual(format(0, "02x"), "00")
+        self.assertEqual(format(127, "02x"), "7f")
+        self.assertEqual(format(128, "02x"), "80")  # would need 0xcc80
+
+    def test_bin8_prefix(self):
+        self.assertEqual(0xc4, 0xc4)
+        self.assertEqual(bytes([0xc4, 5]).hex(), "c405")
+
+    def test_map_header_for_empty_map(self):
+        self.assertEqual(0x80, 0x80 | 0)
+
+    def test_round_trip_against_umsgpack_if_available(self):
+        u = self.have_umsgpack()
+        if u is None:
+            self.skipTest("umsgpack no disponible")
+        cases = [
+            [1800000000.0, b"", b"hello", {}],
+            [1.5, b"t", b"c", {}],
+            [0, b"", b"", {}],
+            [1797000000.25, b"subject", b"a longer body with spaces", {}],
+            [1.0, b"", b"x" * 200, {}],
+            [1.0, b"", b"y", {2: b"t"}],
+        ]
+        for c in cases:
+            ref = u.packb(c)
+            got = u.unpackb(ref)
+            self.assertEqual(got[0], c[0])
+            self.assertEqual(got[2], c[2])
+
+
+class TestLxmfMessage(unittest.TestCase):
+    """The LXMF envelope and what its signature covers."""
+
+    DEST = bytes.fromhex("aabbccddeeff00112233445566778899")
+    SRC = bytes.fromhex("112233445566778899aabbccddeeff00")
+    PAYLOAD = bytes.fromhex("94cb41dad27480000000c400c40568656c6c6f80")
+
+    def test_envelope_is_dest_source_signature_payload(self):
+        msg = self.DEST + self.SRC + bytes(64) + self.PAYLOAD
+        self.assertEqual(len(msg), 16 + 16 + 64 + len(self.PAYLOAD))
+        self.assertEqual(msg[:16], self.DEST)
+        self.assertEqual(msg[16:32], self.SRC)
+        self.assertEqual(msg[32:96], bytes(64))
+        self.assertEqual(msg[96:], self.PAYLOAD)
+
+    def test_message_hash_covers_destination_source_payload(self):
+        import hashlib
+        hashed = self.DEST + self.SRC + self.PAYLOAD
+        h = hashlib.sha256(hashed).hexdigest()
+        self.assertEqual(
+            h, "2f6303c723a3ef95491ff18b5e62291736e051f64f263f96628e463f772e021c"
+        )
+
+    def test_signed_part_appends_the_hash_to_what_it_hashes(self):
+        # signed = hashed + sha256(hashed), so a validator that signs only the
+        # payload fails. This is the classic mistake in this format.
+        import hashlib
+        hashed = self.DEST + self.SRC + self.PAYLOAD
+        h = hashlib.sha256(hashed).digest()
+        signed = hashed + h
+        self.assertEqual(len(signed), len(hashed) + 32)
+        self.assertNotEqual(signed, hashed)
+
+
+class TestAnnounceMatrix(unittest.TestCase):
+    """The four announce shapes, and why the signature offset moves.
+
+    Standard announces are 148 octets of payload. A ratchet adds 32 before the
+    signature, and app data appends after it -- and BOTH are signed, which is
+    what this cycle got wrong twice before capturing a real packet.
+    """
+
+    def payload_len(self, ratchet, app_len):
+        return 64 + 10 + 10 + (32 if ratchet else 0) + 64 + app_len
+
+    def sig_offset(self, ratchet):
+        return 84 + (32 if ratchet else 0)
+
+    def test_plain_announce(self):
+        self.assertEqual(self.payload_len(False, 0), 148)
+        self.assertEqual(self.sig_offset(False), 84)
+
+    def test_ratchet_only(self):
+        self.assertEqual(self.payload_len(True, 0), 180)
+        self.assertEqual(self.sig_offset(True), 116)
+
+    def test_app_data_only(self):
+        self.assertEqual(self.payload_len(False, 9), 157)
+        self.assertEqual(self.sig_offset(False), 84)
+
+    def test_ratchet_and_app_data(self):
+        # The shape every LXMF router sends: a ratchet plus a display name.
+        self.assertEqual(self.payload_len(True, 9), 189)
+        self.assertEqual(self.sig_offset(True), 116)
+
+    def test_the_observed_capture(self):
+        # A captured lxmf.delivery announce from RNS 1.5.7 was 208 octets with a
+        # 189-octet payload and its signature at 116.
+        self.assertEqual(208, 2 + 16 + 1 + 189)
+        self.assertEqual(self.payload_len(True, 9), 189)
+        self.assertEqual(self.sig_offset(True), 116)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

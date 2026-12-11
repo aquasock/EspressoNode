@@ -19,6 +19,8 @@
 //! frescura. `PACKET_HOPS`/frescura se construyen sobre segundos unix.
 
 pub mod link;
+pub mod lxmf;
+pub mod msgpack;
 pub mod transport;
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -231,6 +233,7 @@ pub fn init() {
 
     *IDENTITY.lock() = Some(key);
     transport::set_own_destination(&dest_hash);
+    lxmf::init();
 
     println!(
         "[rns] dest {} ident {}",
@@ -323,6 +326,52 @@ pub fn announce_packet() -> Result<Vec<u8>, rns_core::RnsError> {
     Ok(bytes)
 }
 
+/// Builds an announce for an arbitrary app name and aspects under this node's
+/// identity. LXMF needs a second destination, `lxmf.delivery`, which shares the
+/// identity but has its own address, and that address is what a client sends to.
+pub fn announce_for(app_name: &str, aspects: &str) -> Result<Vec<u8>, rns_core::RnsError> {
+    let key = {
+        let g = IDENTITY.lock();
+        match *g {
+            Some(k) => k,
+            None => return Err(rns_core::RnsError::InvalidArgument),
+        }
+    };
+
+    let secs = refresh_clock();
+    if secs < MIN_PLAUSIBLE_EPOCH_SECS {
+        return Err(rns_core::RnsError::TimeSourceUnavailable);
+    }
+
+    let identity = PrivateIdentity::from_private_key_bytes(&key)?;
+    let mut dest = SingleInputDestination::new(identity, DestinationName::new(app_name, aspects));
+    let rng = hw_rng();
+    let packet: Packet = dest.announce(rng, None)?;
+    packet.to_bytes()
+}
+
+/// Address of a destination under this node's identity, for a given name.
+pub fn address_for(app_name: &str, aspects: &str) -> Option<[u8; 16]> {
+    let key = { *IDENTITY.lock() };
+    let key = key?;
+    let identity = PrivateIdentity::from_private_key_bytes(&key).ok()?;
+    let dest = SingleInputDestination::new(identity, DestinationName::new(app_name, aspects));
+    Some(address_bytes(&dest.desc.address_hash))
+}
+
+/// This node's 16-octet identity hash, or `None` before `init`.
+pub fn ident_hash() -> Option<[u8; 16]> {
+    use rns_core::identity::HashIdentity;
+    let key = { *IDENTITY.lock() }?;
+    let identity = rns_core::identity::PrivateIdentity::from_private_key_bytes(&key).ok()?;
+    Some(address_bytes(identity.address_hash()))
+}
+
+/// Wall-clock seconds, for callers outside this module.
+pub fn wall_secs_pub() -> u64 {
+    wall_secs()
+}
+
 /// Texto de `/proc/net/rns`. Informa lo observado y nada más: si el announce no
 /// se ha construido todavía, la última marca de tiempo es 0 y lo dice.
 pub fn render() -> String {
@@ -363,6 +412,7 @@ pub fn render() -> String {
 
     out.push_str(&transport::render_stats());
     out.push_str(&link::render());
+    out.push_str(&lxmf::render());
     out.push_str("paths:\n");
     out.push_str(&transport::render_paths());
 

@@ -1262,3 +1262,40 @@ Cycle 4 is LXMF itself, which is the last step before a message reaches Sideband
 - User Test: NOT RUN
 
 ---
+
+## 40 COMMIT Unreleased 2026-12-11T09:30:19-07:00
+
+#### Coming From:
+
+Unreleased 411ffb2
+
+#### Purpose:
+
+Speak LXMF, so that a message from a person reaches the node and is answered, which is the last step of the four toward Sideband.
+
+#### Outcome:
+
+Cycle 4 of the four is complete and an LXMF client exchanges a message with the board end to end. `kernel/src/drivers/rns/lxmf.rs` registers an `lxmf.delivery` destination under the node's identity, announces it, parses and verifies inbound messages, and answers the sender with a single opportunistic packet; `kernel/src/drivers/rns/msgpack.rs` is a hand-written MessagePack codec because no crate in the ecosystem links here, `rmp` depending on `num-traits` with a default `std` feature that Cargo feature unification will not let a dependent disable, which fails the target build inside num-traits on a literal `extern crate std`. Inbound messages arrive two ways and both are handled: DIRECT over a link, where the decrypted payload is the whole message because LXMF packs it that way, and OPPORTUNISTIC as one DATA packet to the delivery address whose plaintext starts one field later and needs the destination hash prepended. A delivery proof goes out on the received packet before any application work, since that is what a client shows as Delivered, and replies carry no command field because a chat client's text arrives in the content and a node that answered only commands would ignore everything typed at it. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 390 of 390 host tests including fifteen new ones over the msgpack codec, the LXMF envelope and the announce shapes, and the image is 2377536 bytes with sha256 `d6c0819906201d08a74fea8ac295344f3f5e2308fa655f27c9c0b88f2ab9eadc`, written at 0x20000 with a verified hash. On hardware an LXMF 1.2.1 client over RNS 1.5.7 sent `hello from the bench` DIRECT to the board's delivery destination and received back `espressonode received: hello from the bench (re: test)` in its delivery callback, with the board reporting `lxmf_messages_rx: 1`, `lxmf_duplicates: 3`, `lxmf_replies_tx: 1`, `announces_rx: 9` and `announces_bad: 0`. Four defects were found by running it and all four are recorded. The first was that a link request is addressed to whichever destination a client is talking to, so the node had to answer one addressed to `lxmf.delivery` and not only to its node address; without that the client never established a link at all, which showed as `link_requests_rx: 0` while datagrams were plainly arriving. The second and third were both in announce validation and both presented as `announce signature invalid`: an announce may carry a 32-octet ratchet before the signature, which an LXMF router sends because it enables ratchets by default, and then the application data after the signature is signed too, because an LXMF router puts its display name there; the offsets are now derived from the payload length and both optional parts are included in the signed material, after a captured 208-octet announce established the layout three ways before any code changed. The fourth was duplicate replies: the client retransmits until it sees a delivery proof, so one message produced four identical answers, and messages are now deduplicated on their LXMF message hash with the duplicate count published. Two behaviours are inherent and recorded rather than fixed: a reply needs the sender's public key and an announce is the only place a peer publishes one, so a peer that messages without announcing is readable and unanswerable, and the node answers only the opportunistic form of delivery in its own right, which is also the form it replies with. The operator has not tested this cycle from Sideband itself and the acceptance evidence is the LXMF library exchange, so User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 39 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty entries against the hundred allowed, and checked the three new reference records, that the index and the record list agree at 63 lines each in the same order with no duplicate id, and that no record is SOURCED.
+
+#### Next Steps:
+
+The remaining step toward Sideband is to run it rather than the library: the exchange proven here is LXMF 1.2.1 driven by a script, and Sideband is the same stack under a graphical front end, so the test is to open Sideband, find the node by display name and send a message from the UI. Two things worth doing alongside it. The node announces `lxmf.delivery` only when asked, so it should announce on a timer once the clock is set, the way the node destination already does, or a client that starts later will not see it. And a display name is worth setting, since the announce app data carries it and a client with no name shows only a hex address; the wording should travel in the announce rather than being left out. Beyond that, the LXMF fields registry is where a richer exchange would go: `FIELD_COMMANDS` with Sideband's command ids for ping, echo and telemetry requests, and `FIELD_TELEMETRY` with its sensor ids, both already documented in the TinyNode reference and both needing the same fingerprinting that the announce shapes needed here. What this cycle does not cover and should not be assumed: LXMF RESOURCE transfer for messages above the single-packet limit, stamps, tickets, propagation nodes and ratchets on this side, and the delivery proof has not been confirmed as the thing that stops the client retransmitting, only that duplicates are now suppressed once they arrive. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, the compiled credential in history at `a5d0161` still awaits the operator's decision, and the workflow text in `.ai/core.md` still names a T Watch Ultra and numbers two steps 7.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/link.rs
+- kernel/src/drivers/rns/lxmf.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/msgpack.rs
+- kernel/src/drivers/rns/transport.rs
+- kernel/src/fs/procfs.rs
+- tools/tests/rns_tests.py
+- userland/apps/src/bin/rns.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
