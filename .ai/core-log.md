@@ -1088,3 +1088,32 @@ The SD path has no known defect left that a user would feel. What remains is del
 - User Test: NOT RUN
 
 ---
+## 35 COMMIT Unreleased 2026-12-10T20:17:03-07:00
+
+#### Coming From:
+
+Unreleased 4337315
+
+#### Purpose:
+
+Take a full 16 MiB flash backup of the board and record that it was taken, without putting the bytes into version control.
+
+#### Outcome:
+
+The dump is complete and verified, and the decision that matters is that it stays local. A full read of 0x0 to 0x1000000 returned 16777216 bytes in 387.5 seconds at 346.4 kbit/s, written to `backups/esp32s3-flash-2026-12-10T2009.bin` with sha256 `7a9a3bbcaaa0eb901fa38f16ec4543abd15a0c8f09ad2892f7aade02c593199c`. It was checked two ways before being kept, because a dump that reads the wrong region is worse than no dump: the app region at 0x20000 compares byte for byte against the image flashed in the previous cycle, sha256 `cce69671320e3a50f800a6cd6e5e68396499ef32dcd802cfaf003e8accfe6053`, so the file contains the firmware that is actually running, and the partition table at 0x8000 parses with the expected `aa50` entry magic into the six partitions this project defines -- nvs 24 KiB, otadata 8 KiB, factory app 4096 KiB, ota_0 at 0x420000, fs 8000 KiB and coredump 64 KiB. The reason the bytes are not committed is the first partition in that list: `backups/` is excluded by .gitignore with a comment saying why, that a full dump carries the NVS partition with the Wi-Fi credentials and the persisted host key seed, which SECURITY.md forbids publishing. So the backup was made, checked and left in place, and what is committed is the record of it rather than the image; `git check-ignore` confirmed the exclusion and `git status` showed no untracked entry for it. An earlier dump from 00:42 the same day, sha256 `69bfd20d371efa53ea272ceb7fbe51955f71c0722af113b21e65a90fe582712c`, was left rather than overwritten, since a date alone does not identify a firmware state on a day with more than one, which is why the new name carries the time. That reasoning, and the two checks, are recorded as `TOL-005` because until now the only statement of the constraint was a code comment in an ignore file, which is a thin place for a security rule to live. No code changed in this cycle, so nothing was built or deployed and the image on the board is unchanged from `cce69671`. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 34 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds thirty-five entries, and confirmed the reference gained one record, `TOL-005`, taking it to 51 with all 51 indexed and none SOURCED.
+
+#### Next Steps:
+
+The outstanding work is unchanged and is now only proof and polish rather than defect. Two proofs need the power-cut rig: the deferred free queue lost mid-drain, which is designed to leave orphaned clusters and has never been observed, and the overwrite window recorded as unobserved in `FS-015`. The oldest open behaviour defect outside the card is the reconnect floor after a session closes, which is well characterised -- the socket is provably listening, ping answers and SYNs never reach it -- so the next step is to look outside it, and a second listener on port 22 is the bounded test. Two smaller things a user would feel are the 4 MHz bus rate, which is a hardware characterisation exercise with a corruption risk and now has a backup to fall back on, and the deliberate refusals on the SFTP path: APPEND, cross-directory rename, and SETSTAT or FSETSTAT. Also open: the compiled SSH credential in history at `a5d0161`, to be treated as disclosed until the operator decides on a rewrite; a non-root identity for the privilege paths; the configured SSID missing from scans; the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: NOT RUN
+
+---

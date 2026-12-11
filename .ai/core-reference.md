@@ -132,6 +132,7 @@ rules:
 | Where must a socket wait for data | `API-008` |
 | Why does a UDP send fail when nothing was bound | `API-009` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
+| Why must a full flash dump never be committed | `TOL-005` |
 
 ---
 
@@ -181,6 +182,7 @@ TOL-001: "The image is built with cargo against the esp Rust toolchain and flash
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
 TOL-004: "The ESP32-S3's built-in USB-JTAG lets openocd-esp32 and xtensa-esp32s3-elf-gdb halt a running or frozen board and backtrace it against the kernel ELF, with no external probe"
+TOL-005: "A full 16 MiB flash dump must stay out of version control because the image contains the NVS partition, which holds the Wi-Fi credentials and the persisted SSH host key seed, so committing one publishes material SECURITY.md exists to keep private; .gitignore excludes backups/ for exactly that reason, and the dump is made and verified locally instead"
 API-001: "This kernel's Mutex disables interrupts for the whole lifetime of the guard, so any code path that blocks, sleeps or waits on another task while holding one deadlocks with interrupts off"
 API-002: "esp-wifi executes parts of itself on heap-allocated stacks that this scheduler does not own, so a timer tick landing there produces a hardware frame whose stack pointer belongs to no task"
 API-003: "esp-wifi waits for a contended blob mutex or semaphore by spinning on yield_task, which raises a level-3 software interrupt; with interrupts masked the owning Wi-Fi task can never run, so the caller spins forever and the whole board freezes"
@@ -789,6 +791,21 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "openocd-esp32 v0.12.0-esp32-20240318 and its board/esp32s3-builtin.cfg, as installed on this bench"
     - "xtensa-esp32s3-elf-gdb from ~/.espressif/tools/xtensa-esp-elf-gdb, as installed on this bench"
   verification: "Exercised on this bench on 2026-12-09 (core-log entry 2): halting a board frozen during an SSH transfer returned a 24-frame backtrace from esp-wifi lock_mutex down to kernel::drivers::wifi::net_task, with symbols and line numbers from this project's ELF, and resume plus detach left the target as it was."
+
+- record_id: TOL-005
+  kind: TOOLCHAIN
+  topic_id: TOL
+  title: "A full flash dump carries credentials and must stay untracked"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "A full 16 MiB dump of this board's flash is the only complete backup of it, and it is also a copy of every secret the board holds. The NVS partition carries the Wi-Fi credentials and the host key seed that `host_key_store` persists, so an image committed to a repository publishes material that SECURITY.md and the repository's own ignore rules exist to keep private. The dump is therefore made and kept locally, and what version control records is the fact that it was taken, with its size and digest, not the bytes."
+  consequence: "Make the dump with `esptool --chip esp32s3 -p /dev/ttyACM0 -b 460800 --before default_reset --after hard_reset read_flash 0x0 0x1000000`, writing to `backups/`, which .gitignore excludes along with the comment explaining why. Sixteen megabytes takes about six minutes at this baud rate, so it is a deliberate act rather than something to do casually. Two checks are worth performing before trusting the file, and both are cheap. The app region at 0x20000 should compare byte for byte against the image last flashed, which proves the read covered the running firmware and not stale or misaligned data; and the partition table at 0x8000 should begin with the `aa50` entry magic, which proves the region parses. A dump named only by date is not enough on a day with more than one firmware state, so the name carries the time as well and earlier dumps are kept rather than overwritten."
+  sources:
+    - ".gitignore: the backups/ exclusion and its comment naming the NVS credentials and host key seed"
+    - "SECURITY.md: the rule against publishing device secrets"
+    - "partitions.csv, and the partition table parsed from the dump: nvs 0x9000, factory app 0x20000, fs 0x820000, coredump 0xff0000"
+  verification: "Performed on this bench on 2026-12-10 (core-log entry 35). A full read of 0x0 to 0x1000000 returned 16777216 bytes in 387.5 seconds at 346.4 kbit/s, and the file was checked two ways before being kept. Its app region at 0x20000 compared byte for byte against the image flashed in the same cycle, sha256 cce69671320e3a50f800a6cd6e5e68396499ef32dcd802cfaf003e8accfe6053, so the dump contains the firmware actually running; and the partition table at 0x8000 parsed with the expected `aa50` magic into the six expected entries. The dump's own sha256 is 7a9a3bbcaaa0eb901fa38f16ec4543abd15a0c8f09ad2892f7aade02c593199c. `git check-ignore` confirmed the file is excluded by the backups/ rule, and `git status` showed no untracked entry for it, so no accidental commit is likely. An earlier dump from the same day, sha256 69bfd20d371efa53ea272ceb7fbe51955f71c0722af113b21e65a90fe582712c, was left in place rather than replaced."
+
 
 - record_id: API-001
   kind: EXTERNAL
