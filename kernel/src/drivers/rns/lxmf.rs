@@ -69,6 +69,19 @@ const HEADER_1: u8 = 0x00;
 const DEST_SINGLE: u8 = 0x00;
 const CONTEXT_NONE: u8 = 0x00;
 
+/// The name a client shows for this node. It travels in the announce app data,
+/// which is signed, so a peer cannot be impersonated by claiming another name
+/// without its key.
+pub const DISPLAY_NAME: &str = "EspressoNode";
+
+/// Re-announce interval. Reticulum's own default is an hour, which is unhurried
+/// for a node that is expected to be found on a bench; this is a diagnostic
+/// cadence chosen so a client started at any moment sees the node within a
+/// couple of minutes, and it is not a protocol requirement.
+const ANNOUNCE_INTERVAL_MS: u32 = 90_000;
+
+static NEXT_ANNOUNCE_MS: AtomicU32 = AtomicU32::new(0);
+
 /// How long a reply may be. An opportunistic message must fit one packet, and
 /// Reticulum's MTU for this interface is 500 with 16 octets of header, 32 of
 /// encryption overhead and 96 of LXMF envelope, which leaves well over what a
@@ -647,7 +660,24 @@ pub fn announce() -> KResult<()> {
     if super::wall_secs_pub() < 1_577_836_800 {
         return Err(KError::WouldBlock);
     }
-    let bytes = super::announce_for(APP_NAME, ASPECTS).map_err(|_| KError::IoError)?;
+
+    // Announce app data is the three-element array
+    // `[display_name, stamp_cost, [supported_functionality]]`. A client renders
+    // element 0 as the contact name and reads element 1 as the stamp cost it
+    // must pay; omitting the whole blob leaves a peer with no name, and a
+    // client that rejects an unparseable blob would not list the node at all.
+    // SF_COMPRESSION is 0x00 in LXMF 1.2.1 and is the only flag defined.
+    let app_data = {
+        let mut e = super::msgpack::Encoder::with_capacity(48);
+        e.array_len(3);
+        e.bin(DISPLAY_NAME.as_bytes());
+        e.nil(); // stamp cost: none required
+        e.array_len(1);
+        e.uint(0x00); // SF_COMPRESSION
+        e.finish()
+    };
+
+    let bytes = super::announce_for(APP_NAME, ASPECTS, Some(&app_data)).map_err(|_| KError::IoError)?;
     super::transport::send_raw(bytes)?;
     ANNOUNCED.fetch_add(1, Ordering::Relaxed);
     println!("[lxmf] delivery destination announced");
@@ -659,11 +689,49 @@ pub fn announced() -> bool {
     ANNOUNCED.load(Ordering::Relaxed) > 0
 }
 
+/// Re-announces the delivery destination on a timer, and returns packets for the
+/// transport to queue. **No kernel lock held.**
+///
+/// Without this a node is only discoverable in the window right after someone
+/// asks it to announce, which for a client started later is never. It is also
+/// why losing the clock matters twice: the guard inside `announce()` refuses
+/// below 2020, so the timer is harmless before `sntp`.
+pub fn pump() -> Vec<Vec<u8>> {
+    let now = (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32;
+    if now < NEXT_ANNOUNCE_MS.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    NEXT_ANNOUNCE_MS.store(now.wrapping_add(ANNOUNCE_INTERVAL_MS), Ordering::Relaxed);
+
+    if super::wall_secs_pub() < 1_577_836_800 {
+        return Vec::new();
+    }
+
+    let app_data = {
+        let mut e = super::msgpack::Encoder::with_capacity(48);
+        e.array_len(3);
+        e.bin(DISPLAY_NAME.as_bytes());
+        e.nil();
+        e.array_len(1);
+        e.uint(0x00);
+        e.finish()
+    };
+
+    match super::announce_for(APP_NAME, ASPECTS, Some(&app_data)) {
+        Ok(bytes) => {
+            ANNOUNCED.fetch_add(1, Ordering::Relaxed);
+            alloc::vec![bytes]
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Message counters and the last message, for `/proc/net/rns`.
 pub fn render() -> String {
     let st = STATE.lock();
     let mut out = alloc::format!(
-        "lxmf_delivery: {}\nlxmf_announced: {}\nlxmf_messages_rx: {}\nlxmf_messages_rx_bad: {}\nlxmf_duplicates: {}\nlxmf_replies_tx: {}\n",
+        "lxmf_display_name: {}\nlxmf_delivery: {}\nlxmf_announced: {}\nlxmf_messages_rx: {}\nlxmf_messages_rx_bad: {}\nlxmf_duplicates: {}\nlxmf_replies_tx: {}\n",
+        DISPLAY_NAME,
         if st.have_delivery { hex(&st.delivery) } else { String::from("-") },
         announced(),
         st.messages_rx,

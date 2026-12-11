@@ -599,6 +599,10 @@ pub fn pump() {
         queue_tx(pkt);
     }
 
+    for pkt in super::lxmf::pump() {
+        queue_tx(pkt);
+    }
+
     // Periodic announce, but only once the identity exists.
     let ours = own_destination();
     if ours != [0u8; HASH_LEN] {

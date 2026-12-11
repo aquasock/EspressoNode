@@ -329,7 +329,11 @@ pub fn announce_packet() -> Result<Vec<u8>, rns_core::RnsError> {
 /// Builds an announce for an arbitrary app name and aspects under this node's
 /// identity. LXMF needs a second destination, `lxmf.delivery`, which shares the
 /// identity but has its own address, and that address is what a client sends to.
-pub fn announce_for(app_name: &str, aspects: &str) -> Result<Vec<u8>, rns_core::RnsError> {
+pub fn announce_for(
+    app_name: &str,
+    aspects: &str,
+    app_data: Option<&[u8]>,
+) -> Result<Vec<u8>, rns_core::RnsError> {
     let key = {
         let g = IDENTITY.lock();
         match *g {
@@ -346,7 +350,7 @@ pub fn announce_for(app_name: &str, aspects: &str) -> Result<Vec<u8>, rns_core::
     let identity = PrivateIdentity::from_private_key_bytes(&key)?;
     let mut dest = SingleInputDestination::new(identity, DestinationName::new(app_name, aspects));
     let rng = hw_rng();
-    let packet: Packet = dest.announce(rng, None)?;
+    let packet: Packet = dest.announce(rng, app_data)?;
     packet.to_bytes()
 }
 

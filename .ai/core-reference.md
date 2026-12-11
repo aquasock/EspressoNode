@@ -150,6 +150,7 @@ rules:
 | What is the LXMF message format, and what does its signature cover | `RNS-007` |
 | Why is an announce payload sometimes 148 and sometimes 189 octets | `RNS-008` |
 | Can a msgpack crate be linked into this kernel | `RNS-009` |
+| What app data does an LXMF delivery announce carry | `RNS-010` |
 
 ---
 
@@ -221,6 +222,7 @@ RNS-006: "A Reticulum link packet is a Token: AES-256-CBC with PKCS7 padding, th
 RNS-007: "An LXMF message is destination hash, source hash, a 64-octet Ed25519 signature and a msgpack payload that is the four-element array timestamp, title, content, fields; title and content are byte strings, the hashes are destination addresses rather than identity hashes, and the signature covers destination, source, payload and then the sha256 of those three appended, so signing the payload alone fails"
 RNS-008: "An announce payload is 148 octets in its simplest form, 180 with a ratchet, and 189 with a ratchet plus nine octets of app data; a ratchet inserts 32 octets before the signature and app data appends after it, and the signature covers both, so a validator that assumes 148 and signs only the first four fields rejects every announce from an LXMF router"
 RNS-009: "No msgpack crate links into this kernel: rmp pulls num-traits with a default std feature that Cargo feature unification will not let a dependent disable, rmp-serde and lxmf-wire pull serde_json, and the failure is a literal `extern crate std` in num-traits, so the codec is written here in drivers/rns/msgpack.rs"
+RNS-010: "An LXMF delivery announce carries a three-element msgpack array of display name, stamp cost and a supported-functionality list, where the name is a bin rather than a str, a nil stamp cost means none is required, and SF_COMPRESSION is 0x00; a client renders element 0 as the contact name and reads element 1 through stamp_cost_from_app_data, which tolerates an absent or empty blob"
 ```
 
 ---
@@ -1155,6 +1157,22 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/rns/msgpack.rs: Value, Encoder, Decoder and the depth and length bounds"
     - "Measurement on this bench 2026-12-11 (core-log entry 40)"
   verification: "Confirmed by building rather than by inspection: the probe failed with E0463 `can't find crate for std` pointing at num-traits, both before and after naming num-traits with default-features = false in the dependent manifest. The replacement codec is checked against RNS's own umsgpack in tools/tests/rns_tests.py, which pins the exact encoding of an LXMF payload and round-trips six shapes including an empty map, a 200-octet body and an integer-keyed field."
+
+- record_id: RNS-010
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "An LXMF delivery announce carries display name, stamp cost and functionality"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "An LXMF delivery destination announces with application data that is a three-element msgpack array: the display name as a bin, the stamp cost the peer must pay or nil, and a list of supported functionality flags in which SF_COMPRESSION is 0x00 and is the only flag LXMF 1.2.1 defines. A client renders element 0 as the contact name, and reads element 1 through `stamp_cost_from_app_data`, which returns None for an absent, empty or unparseable blob rather than raising. The blob is part of the signed announce, so the name binds to the identity key."
+  consequence: "kernel/src/drivers/rns/lxmf.rs encodes this in DISPLAY_NAME and both announce paths, and it matters twice over. Without any app data a node is still discoverable, because the announce handler swallows a parse failure and returns no stamp cost -- but it is discoverable with no name, so a client shows a hex address and an operator has nothing to recognise. With the blob present the name travels, signed, in the same packet that publishes the address. The nil stamp cost is deliberate: advertising a cost this node cannot enforce would have peers compute stamps for nothing."
+  sources:
+    - "LXMF 1.2.1 LXMRouter.py: get_announce_app_data, which packs [display_name, stamp_cost, supported_functionality]"
+    - "LXMF 1.2.1 LXMF.py: SF_COMPRESSION and stamp_cost_from_app_data, including its tolerance of an empty blob"
+    - "LXMF 1.2.1 Handlers.py: LXMFDeliveryAnnounceHandler, whose aspect filter is lxmf.delivery"
+    - "kernel/src/drivers/rns/lxmf.rs: DISPLAY_NAME, announce and pump"
+    - "Measurement on this bench 2026-12-11 (core-log entry 41)"
+  verification: "Confirmed by capture and by the reference parser. The board's announce app data captured on the wire was 93c40c457370726573736f4e6f6465c09100, which RNS's umsgpack decodes to [b'EspressoNode', None, [0]] and LXMF.stamp_cost_from_app_data answers None for. A test client that registers LXMF''s own LXMFDeliveryAnnounceHandler -- the class Sideband uses, filtered on lxmf.delivery -- received the announce and reported that exact blob, which is the same code path a graphical client runs. The board reaches the delivery destination in RNS storage afterwards, recalled by its address with identity hash 08eb8e85dfa718aa5aaaa45d0be6577d. tools/tests/rns_tests.py pins the encoding octet by octet, including that the name is a bin rather than a str and that the stamp cost is nil."
 
 ```
 

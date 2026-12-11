@@ -608,5 +608,60 @@ class TestAnnounceMatrix(unittest.TestCase):
         self.assertEqual(self.sig_offset(True), 116)
 
 
+class TestLxmfAnnounceAppData(unittest.TestCase):
+    """The announce app data an LXMF delivery destination carries.
+
+    LXMF packs `[display_name, stamp_cost, [supported_functionality]]`. This is
+    what a client renders as the contact name and reads as the stamp cost it
+    must pay, and it is signed with the announce, so the name cannot be forged
+    without the identity key.
+    """
+
+    DISPLAY_NAME = "EspressoNode"
+    # Captured from the board on hardware.
+    NODE_VECTOR = "93c40c457370726573736f4e6f6465c09100"
+
+    def encode(self, name, stamp_cost=None, functionality=(0,)):
+        out = bytearray([0x90 | 3])                       # fixarray, 3
+        nb = name.encode()
+        out += bytes([0xc4, len(nb)]) + nb                 # bin8
+        out.append(0xc0)                                   # nil
+        out.append(0x90 | len(functionality))
+        for f in functionality:
+            out.append(f)
+        return bytes(out).hex()
+
+    def test_matches_the_capture(self):
+        self.assertEqual(self.encode(self.DISPLAY_NAME), self.NODE_VECTOR)
+
+    def test_array_of_three(self):
+        self.assertEqual(bytes.fromhex(self.NODE_VECTOR)[0], 0x93)
+
+    def test_display_name_is_a_bin_not_a_str(self):
+        # 0xc4 is bin8. Sideband's own writer uses msgpack's bytes type for the
+        # name, and a str here would be a different type on the wire.
+        self.assertEqual(bytes.fromhex(self.NODE_VECTOR)[1], 0xc4)
+
+    def test_stamp_cost_is_nil_when_none_is_required(self):
+        self.assertEqual(bytes.fromhex(self.NODE_VECTOR)[15], 0xc0)
+
+    def test_functionality_list_holds_sf_compression(self):
+        tail = bytes.fromhex(self.NODE_VECTOR)[-2:]
+        self.assertEqual(tail[0], 0x91)  # array of one
+        self.assertEqual(tail[1], 0x00)  # SF_COMPRESSION
+
+    def test_lxmf_parses_it_if_available(self):
+        try:
+            from RNS.vendor import umsgpack
+            import LXMF
+        except Exception:
+            self.skipTest("LXMF no disponible")
+        parsed = umsgpack.unpackb(bytes.fromhex(self.NODE_VECTOR))
+        self.assertEqual(parsed[0], self.DISPLAY_NAME.encode())
+        self.assertIsNone(parsed[1])
+        # LXMF's own accessor is what a client calls for the stamp cost.
+        self.assertIsNone(LXMF.stamp_cost_from_app_data(bytes.fromhex(self.NODE_VECTOR)))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

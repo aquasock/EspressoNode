@@ -1299,3 +1299,36 @@ The remaining step toward Sideband is to run it rather than the library: the exc
 - User Test: NOT RUN
 
 ---
+
+## 41 COMMIT Unreleased 2026-12-11T09:41:50-07:00
+
+#### Coming From:
+
+Unreleased 1b317af
+
+#### Purpose:
+
+Make the node findable in a graphical LXMF client, which the operator reported it was not, by announcing its delivery destination on a timer with a display name instead of only on request and without one.
+
+#### Outcome:
+
+The node now announces `lxmf.delivery` every ninety seconds once the wall clock is set, carrying the display name `EspressoNode` in the announce app data, and a client sees it without anyone typing a command. The previous behaviour was the whole cause of the operator's report: `rns lxmf-announce` announced once and only when asked, so a client started afterwards heard nothing, and the announce carried no app data at all, so even a client that did hear it had no name to show. The app data is the three-element msgpack array `[display_name, stamp_cost, [supported_functionality]]` that LXMF defines, with the name as a bin, the stamp cost nil because no cost is required and advertising one this node cannot enforce would make peers compute stamps for nothing, and `SF_COMPRESSION` as the only functionality flag; it is inside the signed announce, so the name binds to the identity key. The timer lives in `lxmf::pump`, drained from the transport pump with no kernel lock held, and it is inert until the clock is set because the guard inside `announce()` refuses below 2020. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 396 of 396 host tests including six new ones over the app-data encoding, and the image is 2379520 bytes with sha256 `0ccf14a78e870c9b025362939c73ec0a0621fe75c8c5d5027acacf48b3dea499`, written at 0x20000 with a verified hash. On hardware, with no command typed after boot beyond setting the clock, the periodic announce went out and a test client running LXMF's own `LXMFDeliveryAnnounceHandler` -- the class Sideband registers, filtered on `lxmf.delivery` -- received it and reported app data `93c40c457370726573736f6e6465c09100`, which RNS's umsgpack decodes to `[b'EspressoNode', None, [0]]` and `LXMF.stamp_cost_from_app_data` answers None for. Separately, an RNS instance started against Sideband's own configuration directory took a one-hop path to the board's delivery destination, and that destination is now recalled from Sideband's RNS storage with the expected identity hash, so the record is in the same store the graphical client reads. What this does not establish is the GUI itself: Sideband is a Qt application and this agent cannot click it, so the operator's own test is the only acceptance, and User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 40 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-one entries against the hundred allowed, and checked the new reference record, that the index and the record list agree at 64 lines each in the same order, and that no record is SOURCED.
+
+#### Next Steps:
+
+The operator should restart Sideband so it loads the current RNS configuration and hears the next announce, then look under its announces or network view for `EspressoNode` at `cf9410107ffdb40cfd2531f168025440` and open a conversation with it; the node answers any text with `espressonode received: ...` and answers `ping` with `pong`. If it still does not appear, the two things to measure are whether the host's port 4242 is held by something else, since only one process may bind it, and whether the announce is arriving at all, which a raw UDP listener on 4242 answers in seconds without involving Sideband. Beyond that the queue from entry 40 stands: the fields registry is where a richer exchange goes, `FIELD_COMMANDS` with Sideband's command ids for ping, echo and telemetry and `FIELD_TELEMETRY` with its sensor ids, and neither is implemented here beyond a text reply. Two gaps remain worth naming: the delivery proof has still not been shown to be what stops the client retransmitting, only that duplicates are suppressed when they arrive, and LXMF RESOURCE transfer, stamps, tickets and propagation nodes are all untouched, so a message above the single-packet limit will not be delivered. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, the compiled credential in history at `a5d0161` still awaits the operator's decision, and the workflow text in `.ai/core.md` still names a T Watch Ultra and numbers two steps 7.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/lxmf.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/transport.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
