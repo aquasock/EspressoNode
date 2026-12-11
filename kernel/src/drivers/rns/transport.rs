@@ -603,6 +603,10 @@ pub fn pump() {
         queue_tx(pkt);
     }
 
+    // The receiver's clock is offered on the same cadence as everything else.
+    // It costs a few I2C reads and gives the node a sane time with no network.
+    crate::drivers::gps::submit_time();
+
     // Periodic announce, but only once the identity exists.
     let ours = own_destination();
     if ours != [0u8; HASH_LEN] {

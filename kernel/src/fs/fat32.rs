@@ -1055,10 +1055,7 @@ pub fn service_pending_frees(slice_ms: u64) -> bool {
 /// zeroed date, which readers show as "no timestamp", rather than a 1980 date
 /// that would be an invented fact.
 fn wall_clock_secs() -> Option<u64> {
-    let uptime_us = esp_hal::time::now().duration_since_epoch().to_micros();
-    let offset = *crate::arch::xtensa::timer::SYSTEM_TIME_OFFSET_US.lock();
-    let total = uptime_us.saturating_add(offset);
-    Some(total / 1_000_000)
+    Some(crate::drivers::clock::wall_secs())
 }
 
 /// Reads the volume-flags word straight from the primary FAT.

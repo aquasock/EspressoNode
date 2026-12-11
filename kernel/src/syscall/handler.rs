@@ -1034,9 +1034,8 @@ fn sys_gettimeofday(args: &[usize]) -> isize {
         return e.as_errno();
     }
 
-    let uptime_us = esp_hal::time::now().duration_since_epoch().to_micros();
-    let offset_us = *crate::arch::xtensa::timer::SYSTEM_TIME_OFFSET_US.lock();
-    let total_us = uptime_us.saturating_add(offset_us);
+    // One clock basis for every reader, so a slew in progress is visible here too.
+    let total_us = crate::drivers::clock::wall_us();
 
     let sec = (total_us / 1_000_000) as i32;
     let usec = (total_us % 1_000_000) as i32;
@@ -1058,15 +1057,13 @@ fn sys_settimeofday(args: &[usize]) -> isize {
     }
 
     let tv = unsafe { &*tv_ptr };
-    let new_total_us = (tv.tv_sec as u64)
-        .saturating_mul(1_000_000)
-        .saturating_add(tv.tv_usec as u64);
-
-    let uptime_us = esp_hal::time::now().duration_since_epoch().to_micros();
-    let new_offset_us = new_total_us.saturating_sub(uptime_us);
-
-    *crate::arch::xtensa::timer::SYSTEM_TIME_OFFSET_US.lock() = new_offset_us;
-    0
+    // A manual set is authoritative by definition, so it goes in at the top rank
+    // and displaces whatever the automatic sources had.
+    let secs = tv.tv_sec.max(0) as u64;
+    match crate::drivers::clock::set_manually(secs) {
+        Ok(()) => 0,
+        Err(_) => KError::InvalidArgument.as_errno(),
+    }
 }
 
 fn sys_ota_state(args: &[usize]) -> isize {

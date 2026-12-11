@@ -1499,3 +1499,41 @@ Adding the SHT4x to telemetry is the smallest useful step this identification un
 - User Test: N/A
 
 ---
+
+## 47 COMMIT Unreleased 2026-12-11T15:38:03-07:00
+
+#### Coming From:
+
+Unreleased d2bcb22
+
+#### Purpose:
+
+Replace the single-shot SNTP offset with one ranked clock ladder that also takes the receiver's battery-backed clock, after inspecting the bus showed the node had a time source it was not using.
+
+#### Outcome:
+
+Time now enters through one module that ranks its sources and publishes where it came from. `kernel/src/drivers/clock.rs` owns the whole model: wall time is `uptime + anchor + slew(now)`, and sources rank `GpsFix` 3, `Ntp` 2, `GpsRtc` 1, `Unset` 0, with a lower rank refused so an SNTP reply cannot displace a position fix. Corrections never move backwards; anything over five seconds steps forward and anything smaller slews over sixty seconds per second, a rate of 1/60 real time with a compile-time assert that a faster slew could not stall the clock. `kernel/src/drivers/gps.rs` parses NMEA RMC from the receiver at 0x10 and offers its time at the rank its status deserves, and SNTP now submits into the ladder instead of writing the offset directly and resyncs every thirty minutes rather than once ever. The four readers -- `gettimeofday`, `settimeofday`, FAT timestamps and Reticulum announce timestamps -- were recomputing `uptime + offset` separately, which is why a slew term could not have been added without moving them all onto one function. The finding that motivated this is worth stating plainly: the receiver emits `$GNRMC,221802.822,V,,,,,0.00,0.00,111226,,,N*57` with status V and zero satellites in view, so its battery-backed clock holds UTC and the date across power cycles. On hardware the boot log reads `[clock] stepped ... forward from gps_rtc`, so the node had a correct clock with no network at all, and then `clock_source: ntp` once SNTP took ownership at rank 2. Three behaviours were observed rather than assumed: a roughly six-second disagreement from SNTP stepped, a 1.11-second one slewed over sixty seconds as `slewing 1111330 us over 60000 ms from ntp`, and after the resend fix `clock_age` advanced to 45 s with `clock_corrections` steady at 4 where it had been climbing. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 436 of 436 host tests including fifteen new ones over NMEA checksums and conversion, the ranking, the step threshold and the slew rate, and the image is 2410368 bytes with sha256 `b935109696fa601c6fb6149c5a0766bf4f17412833752e88cd047969d44ec145`, written at 0x20000 with a verified hash. Three defects were found by running it, all mine. The resync age was computed by subtracting a timestamp that sat in the future, so the wrapping difference was enormous and a settled clock was declared stale on every pass -- it re-requested every ten seconds, which showed as four corrections in half a minute. Even with that fixed the send gate did not check whether the clock was settled, so it still re-sent on the ten-second attempt schedule forever, because a synced clock never fails and so never exhausts its attempts. And `gps::render` performed I2C reads from the proc handler, which both put bus traffic on a read path and raced the pump, showing `gnss_fix: unknown` while the clock had just been set from it; it reports a cached reading now. One claim is withdrawn rather than left standing: an early sample put the receiver's clock 8m54s behind the host, and I recorded that as drift, but a later sample tracked the synced clock to within two seconds, so the first reading was most likely stale buffered octets from before a power cycle. The record now says that instead of a drift figure it cannot support. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 46 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-seven entries against the hundred allowed, and checked the new `TOL-007` record and the revision to `RNS-013`, that the index and the record list agree at 74 lines each in the same order with no duplicate id, and that no record is SOURCED.
+
+#### Next Steps:
+
+The clock ladder has one unexercised branch and it is the one that matters most: a position fix. Every reading so far has status V, so `GpsFix` has never been offered and its rank-3 precedence over SNTP is reasoned from the code rather than observed. That needs the antenna connected and sky view, and until then the claim stays untested. Two smaller things follow from the same work. The SHT4x at 0x44 is now identified with a verified CRC and would fill the humidity gap in `FIELD_TELEMETRY` under `SID_HUMIDITY`, and the receiver's position is the other half of what a GNSS driver would deliver under `SID_LOCATION`; neither should start before the antenna question is settled, because a receiver that can never fix changes what the driver is for. The clock itself is now good enough to stop worrying about: it survives a power cut, needs no network, and reports which source it trusts and how old that reading is. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/clock.rs
+- kernel/src/drivers/gps.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/ntp.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/transport.rs
+- kernel/src/fs/fat32.rs
+- kernel/src/syscall/handler.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

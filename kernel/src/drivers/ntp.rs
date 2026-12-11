@@ -42,10 +42,16 @@ const MIN_PLAUSIBLE: u64 = 1_577_836_800;
 const ATTEMPT_INTERVAL_MS: u32 = 10_000;
 const MAX_ATTEMPTS: u32 = 12;
 
+/// How often to re-check once the clock is set. Thirty minutes keeps drift in
+/// the low milliseconds without waking the radio often.
+const RESYNC_INTERVAL_MS: u32 = 30 * 60 * 1000;
+
 /// Set once the clock has been applied, so the net task stops asking.
 static SYNCED: AtomicBool = AtomicBool::new(false);
 static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 static NEXT_ATTEMPT_MS: AtomicU32 = AtomicU32::new(0);
+/// When a reading was last accepted, so resync age is measured from success.
+static LAST_OK_MS: AtomicU32 = AtomicU32::new(0);
 
 /// Unix seconds handed back by the service path, waiting to be applied outside
 /// the `NET_SOCKETS` guard. Zero means nothing pending. This target is 32-bit
@@ -79,6 +85,7 @@ pub fn render() -> alloc::string::String {
         2 => "short reply".into(),
         4 => "send refused".into(),
         5 => "socket busy".into(),
+        6 => "refused by clock (better source)".into(),
         3 => "implausible time".into(),
         n => alloc::format!("code {}", n),
     };
@@ -123,12 +130,24 @@ fn parse_reply(buf: &[u8]) -> Option<u64> {
 /// one reply. It does not touch the clock -- it parks the value in an atomic so
 /// the assignment happens with no socket lock held.
 pub fn service(sock: &mut smoltcp::socket::udp::Socket) {
-    if synced() {
-        return;
-    }
-
     let now = now_ms();
     let attempts = ATTEMPTS.load(Ordering::Relaxed);
+
+    // Resync on a schedule rather than once. A one-shot sync free-runs
+    // afterwards, so drift accumulates without bound over a long uptime; this
+    // keeps it bounded at the cost of one small UDP exchange per interval.
+    //
+    // The age is taken from the last SUCCESS, not from the next attempt. An
+    // earlier version subtracted a timestamp that sat in the future, so the
+    // wrapping difference was enormous and the clock was declared stale on every
+    // pass -- it re-requested every ten seconds instead of every thirty minutes.
+    let resync_due =
+        now.wrapping_sub(LAST_OK_MS.load(Ordering::Relaxed)) > RESYNC_INTERVAL_MS;
+    if synced() && resync_due {
+        ATTEMPTS.store(0, Ordering::Relaxed);
+        NEXT_ATTEMPT_MS.store(0, Ordering::Relaxed);
+        SYNCED.store(false, Ordering::Relaxed);
+    }
 
     // Take whatever has arrived first: a reply may land after a later send.
     if sock.can_recv() {
@@ -149,6 +168,13 @@ pub fn service(sock: &mut smoltcp::socket::udp::Socket) {
         }
     }
 
+    // Do not send while the clock is settled. Without this the schedule below
+    // re-sends every ten seconds forever, because a synced clock never fails and
+    // so never exhausts its attempts -- measured on hardware as four corrections
+    // in half a minute, where the design intends one per half hour.
+    if synced() && !resync_due {
+        return;
+    }
     if attempts >= MAX_ATTEMPTS {
         return;
     }
@@ -177,19 +203,26 @@ pub fn service(sock: &mut smoltcp::socket::udp::Socket) {
 /// lock held other than the one it takes itself.
 pub fn apply_pending() {
     let secs = PENDING_SECS.swap(0, Ordering::AcqRel);
-    if secs == 0 || SYNCED.load(Ordering::Relaxed) {
+    if secs == 0 {
         return;
     }
     let secs = secs as u64;
 
-    let uptime_us = esp_hal::time::now().duration_since_epoch().to_micros();
-    let target_us = secs.saturating_mul(1_000_000);
-    let offset = target_us.saturating_sub(uptime_us);
-    *crate::arch::xtensa::timer::SYSTEM_TIME_OFFSET_US.lock() = offset;
-
-    SYNCED.store(true, Ordering::Relaxed);
-    LAST_RESULT.store(1, Ordering::Relaxed);
-    println!("[ntp] clock set to {} (unix), from SNTP", secs);
+    // Offered to the clock ladder, which decides whether to take it. A GPS fix
+    // outranks this and will refuse it; anything lower is displaced.
+    match crate::drivers::clock::submit(crate::drivers::clock::Source::Ntp, secs) {
+        Ok(()) => {
+            SYNCED.store(true, Ordering::Relaxed);
+            LAST_OK_MS.store(now_ms(), Ordering::Relaxed);
+            LAST_RESULT.store(1, Ordering::Relaxed);
+            println!("[ntp] offered {} (unix) to the clock", secs);
+        }
+        Err(_) => {
+            // Refused for rank or plausibility; keep asking, the clock simply
+            // already has something better.
+            LAST_RESULT.store(6, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Resets the attempt counter when the link comes back, so a DHCP re-acquire

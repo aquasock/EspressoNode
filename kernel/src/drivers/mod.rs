@@ -1,10 +1,12 @@
 pub mod adc;
 pub mod ble;
+pub mod clock;
 pub mod crypto;
 pub mod device;
 pub mod fb;
 pub mod flash;
 pub mod gpio;
+pub mod gps;
 pub mod i2c;
 pub mod netdiag;
 pub mod netinfo;

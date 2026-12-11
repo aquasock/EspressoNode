@@ -66,7 +66,7 @@ const ID_SUM_OFF: usize = ID_KEY_OFF + ID_KEY_LEN;
 /// 2020-01-01T00:00:00Z. Por debajo de esto el reloj de pared no se ha fijado
 /// y un announce sería válido en forma y falso en contenido. El mismo umbral
 /// que usa `/bin/date` para decidir si puede imprimir una fecha.
-const MIN_PLAUSIBLE_EPOCH_SECS: u64 = 1_577_836_800;
+const MIN_PLAUSIBLE_EPOCH_SECS: u64 = crate::drivers::clock::MIN_PLAUSIBLE_SECS;
 
 /// Contadores de diagnóstico publicados en `/proc/net/rns`.
 static ANNOUNCES_BUILT: AtomicU32 = AtomicU32::new(0);
@@ -157,8 +157,8 @@ pub(super) fn hw_rng() -> HwRng {
 /// fija `settimeofday`. Se lee ANTES de tomar cualquier otro cerrojo.
 fn wall_secs() -> u64 {
     let up_us = esp_hal::time::now().duration_since_epoch().to_micros();
-    let off_us = *crate::arch::xtensa::timer::SYSTEM_TIME_OFFSET_US.lock();
-    up_us.saturating_add(off_us) / 1_000_000
+    let _ = up_us;
+    crate::drivers::clock::wall_secs()
 }
 
 /// Reinstala la hora en el crate. Debe llamarse en cada announce: el override
@@ -417,6 +417,8 @@ pub fn render() -> String {
     out.push_str(&transport::render_stats());
     out.push_str(&link::render());
     out.push_str(&lxmf::render());
+    out.push_str(&crate::drivers::clock::render());
+    out.push_str(&crate::drivers::gps::render());
     out.push_str(&crate::drivers::ntp::render());
     out.push_str(&crate::drivers::sensors::render());
     out.push_str("paths:\n");

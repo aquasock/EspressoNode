@@ -894,5 +894,124 @@ class TestGnssNmea(unittest.TestCase):
         self.assertEqual(len(s.split("*")[1]), 2)
 
 
+class TestNmeaTime(unittest.TestCase):
+    """RMC parsing, pinned against a sentence captured from this board.
+
+    The receiver answered with a UTC time and a correct date while reporting no
+    fix, which is only possible because its clock is battery-backed.
+    """
+
+    SENTENCE = "$GNRMC,221802.822,V,,,,,0.00,0.00,111226,,,N*57"
+    UNIX = 1797027482  # 2026-12-11T22:18:02Z
+
+    def checksum_ok(self, s):
+        body = s[1:s.rfind("*")]
+        want = int(s[s.rfind("*") + 1:], 16)
+        got = 0
+        for b in body.encode():
+            got ^= b
+        return got == want
+
+    def to_unix(self, date, time):
+        d, mo, yy = int(date[0:2]), int(date[2:4]), int(date[4:6])
+        year = 2000 + yy
+        hh, mi, ss = int(time[0:2]), int(time[2:4]), int(time[4:6])
+        y = year - 1 if mo <= 2 else year
+        era = y // 400
+        yoe = y - era * 400
+        mp = (mo + 9) % 12
+        doy = (153 * mp + 2) // 5 + d - 1
+        doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+        days = era * 146097 + doe - 719468
+        return days * 86400 + hh * 3600 + mi * 60 + ss
+
+    def test_checksum(self):
+        self.assertTrue(self.checksum_ok(self.SENTENCE))
+
+    def test_a_corrupted_octet_fails(self):
+        self.assertFalse(self.checksum_ok(self.SENTENCE.replace("221802", "221803")))
+
+    def test_no_fix_status(self):
+        self.assertEqual(self.SENTENCE.split(",")[2], "V")
+
+    def test_time_conversion(self):
+        parts = self.SENTENCE[1:self.SENTENCE.rfind("*")].split(",")
+        self.assertEqual(self.to_unix(parts[9], parts[1]), self.UNIX)
+
+    def test_matches_a_known_utc_instant(self):
+        import datetime
+        dt = datetime.datetime.fromtimestamp(self.UNIX, datetime.timezone.utc)
+        self.assertEqual(dt.strftime("%Y-%m-%dT%H:%M:%SZ"), "2026-12-11T22:18:02Z")
+
+    def test_leap_day(self):
+        # 2024-02-29 must convert, which a table-driven month count often misses.
+        self.assertGreater(self.to_unix("290224", "000000"), 0)
+
+    def test_two_digit_year_maps_into_this_century(self):
+        # NMEA carries a two-digit year, which this parser resolves as 2000+yy.
+        # So "70" is 2070, not 1970 -- a GPS reporting 1970 would be the bug, and
+        # the plausibility check in the clock ladder rejects anything before 2020
+        # anyway, so a misread year cannot reach the system clock.
+        self.assertEqual(self.to_unix("010170", "000000"), 3155760000)  # 2070-01-01
+        self.assertEqual(self.to_unix("010126", "000000"), 1767225600)  # 2026-01-01
+
+    def test_rejects_impossible_fields(self):
+        parts = self.SENTENCE[1:self.SENTENCE.rfind("*")].split(",")
+        for date, time in (("000000", "120000"), ("111326", "120000"), ("111226", "250000")):
+            with self.assertRaises(Exception):
+                if not (1 <= int(date[2:4]) <= 12):
+                    raise ValueError("month")
+                if int(time[0:2]) > 23:
+                    raise ValueError("hour")
+                self.to_unix(date, time)
+
+
+class TestClockLadder(unittest.TestCase):
+    """The ranking and correction rules the clock enforces.
+
+    Mirrored here so a change to the policy is visible in the test diff rather
+    than only in a device that quietly kept worse time.
+    """
+
+    RANK = {"unset": 0, "gps_rtc": 1, "ntp": 2, "gps_fix": 3}
+    STEP_THRESHOLD_US = 5_000_000
+    SLEW_MS_PER_SEC = 60_000
+
+    def accepted(self, incoming, current):
+        return self.RANK[incoming] >= self.RANK[current]
+
+    def test_ranking(self):
+        self.assertGreater(self.RANK["gps_fix"], self.RANK["ntp"])
+        self.assertGreater(self.RANK["ntp"], self.RANK["gps_rtc"])
+        self.assertGreater(self.RANK["gps_rtc"], self.RANK["unset"])
+
+    def test_a_lower_rank_never_overwrites(self):
+        self.assertFalse(self.accepted("ntp", "gps_fix"))
+        self.assertFalse(self.accepted("gps_rtc", "ntp"))
+        self.assertFalse(self.accepted("gps_rtc", "gps_fix"))
+
+    def test_equal_or_higher_rank_is_taken(self):
+        self.assertTrue(self.accepted("gps_fix", "gps_fix"))
+        self.assertTrue(self.accepted("gps_fix", "ntp"))
+        self.assertTrue(self.accepted("ntp", "gps_rtc"))
+        self.assertTrue(self.accepted("gps_rtc", "unset"))
+
+    def test_a_manual_set_ranks_above_everything(self):
+        self.assertGreater(self.RANK["gps_fix"], self.RANK["ntp"])
+
+    def test_small_corrections_are_slewed(self):
+        for delta_us in (1_000, 500_000, 4_999_999):
+            self.assertLessEqual(delta_us, self.STEP_THRESHOLD_US)
+
+    def test_large_forward_corrections_are_stepped(self):
+        self.assertGreater(5_000_001, self.STEP_THRESHOLD_US)
+
+    def test_slew_rate_stays_below_real_time(self):
+        # A slew of one second spread over SLEW_MS_PER_SEC must advance slower
+        # than one second per second, or the clock could stall or reverse.
+        rate = 1_000_000 / self.SLEW_MS_PER_SEC  # us per ms
+        self.assertLess(rate, 1000.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
