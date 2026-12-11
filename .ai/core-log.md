@@ -865,3 +865,33 @@ The large-delete reset is the first item, because it turns deleting a big file f
 - User Test: NOT RUN
 
 ---
+## 28 COMMIT Unreleased 2026-12-10T17:24:40-07:00
+
+#### Coming From:
+
+Unreleased c8512b2
+
+#### Purpose:
+
+Remove the quadratic cost from the FAT write path, which made a large SFTP upload slow enough that a client gave up and left the transfer half-written.
+
+#### Outcome:
+
+`write_at` walked the chain twice on every call: once to find the tail it was extending from, and once to reach the cluster the write landed in. Each walk is O(clusters) because a FAT chain is a linked list with no index, so a sequential transfer cost O(clusters squared). The inode now keeps a `WriteState` caching the chain's final cluster and its length, established by one walk on the first write and then consulted directly, so appends reach the tail with no walk. The cache is validated with a single table read against the recorded tail and discarded if another inode has extended the chain, so a stale tail cannot link into a chain that already belongs to something else. The measurement is the clearest this project has produced: before, a 16 MiB upload showed every megabyte slower than the last, with per-megabyte intervals growing from 17.6 s to 39.7 s and 9 MiB taking 256.2 s; after, 18 MiB held a flat pace with intervals between 14.2 and 15.4 s and no growth at all, and a single 32 KiB write measured 0.43 to 0.60 s regardless of how much preceded it. Content was verified rather than assumed, with a 19628032-byte file read back in full and its SHA-256 matching the all-zero payload written. Deletion, which walks a chain once and caches nothing, measured 4.8 MB/s and linear, which is the control proving the quadratic behaviour was in the write path alone. The earlier claim that a large delete resets the node was wrong, and the correction matters: the board survived both a 63.7 s delete of a 256 MiB file and the 18 MiB upload, staying reachable throughout, and only the client's connection dropped. What the fsck afterwards showed closes the accounting on every axis. It reclaimed 13475 orphaned clusters and ended at 109 clusters in use, exactly the live files, so nothing leaked; and my earlier prediction of 14906 orphans was wrong by precisely 1431 clusters. Two independent routes give that 1431: the reclaim breakdown splits it as 6714 of the first interrupted file plus 6761 of the second, so the second freed 1431 before its interruption, and the FSInfo summary the kernel had reported was 15015 against the 13584 the table actually held, a drift of the same 1431 that `fsinfo_freed` never got to credit. One new observation was also recorded in `FS-009`: fsck reported `FATs differ but appear to be intact. Using first FAT.`, which is the two allocation-table copies having diverged because each entry is written to them separately, and the write order leaves the copy a checker reads stale rather than ahead, which is the direction that produces a reclaimable orphan instead of a cluster called free while an entry still names it. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 27 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds twenty-eight entries, and confirmed the reference gained one record, `FS-013`, taking it to 46 with all 46 indexed and none SOURCED.
+
+#### Next Steps:
+
+The remaining constant cost is the SD bus, measured at about 0.48 s per 32 KiB write and about 43 ms per directory entry, which is roughly 7 ms per 512-byte block at the deliberately conservative 4 MHz that `sd.rs` documents as the rate that measured clean on this unit; raising the clock is a hardware-characterisation exercise with a corruption risk, not a code change, and was left alone. The next code fix is `readdir`, which is quadratic for the same reason the write path was: it re-walks the directory from the start for each index, which the code itself notes as the price of holding no cursor. A 15-entry directory already costs 651 ms to list, and a client such as FileZilla lists directories repeatedly, so this is felt more than the bus limit. A cursor owned by the open directory handle, validated the way the write cache is, fixes it without changing the readdir contract. After that, a large delete should be able to answer the client before freeing the chain rather than after, since the whole 256 MiB operation currently completes inside one request and is therefore lost if the client gives up; unpublish-then-free already makes that safe, so the change is about when the status is sent, not the order of the operations. Also open: the reconnect floor after a session closes, where the socket is provably listening, ping answers, and SYNs do not arrive at it, so the cause is outside that socket; the compiled SSH credential is present in history at `a5d0161` and must be treated as disclosed until the operator decides whether to rewrite history; a non-root identity for the privilege paths; the configured SSID missing from scans; surfacing the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+- kernel/src/fs/fat32.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
