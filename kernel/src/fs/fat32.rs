@@ -1,21 +1,24 @@
 #![allow(dead_code)]
 
-//! fat32 -- a read-only FAT32 filesystem over the microSD block device.
+//! fat32 -- a FAT32 filesystem over the microSD block device, read and write.
 //!
-//! Stage C. The card in the carrier is a FAT32 volume inside an MBR partition,
-//! and the point of it is bulk storage that can be carried to a PC, so this reads
-//! the layout a PC writes rather than imposing one of our own.
+//! The card in the carrier is a FAT32 volume inside an MBR partition, and the
+//! point of it is bulk storage that can be carried to a PC, so this reads and
+//! writes the layout a PC writes rather than imposing one of our own.
 //!
-//! It is deliberately read-only. The card holds the operator's data, and a
-//! filesystem that cannot write to it cannot corrupt it while the read path is
-//! still being proved. Write support is a separate decision and a separate risk,
-//! because FAT has no journal: a write interrupted by a power cut leaves the
-//! volume inconsistent with no way to detect it afterwards.
+//! FAT has no journal, so the ordering of every state change is the whole
+//! safety story, and the rules are recorded rather than rediscovered: a chain is
+//! extended before it is published (`FS-004`), a file is unpublished before its
+//! chain is freed (`FS-009`), a rename publishes the new name before removing the
+//! old one (`FS-011`), a truncate writes the empty entry before freeing the old
+//! chain (`FS-015`), and a refused operation must not dirty the volume
+//! (`FS-012`). Each is chosen so that an interruption leaves something a checker
+//! can repair rather than something it can only report as lost.
 //!
 //! What it does not do, and says so rather than pretending:
-//!  * long names are read as their 8.3 alias; no LFN assembly
-//!  * no allocation, deletion or timestamp updates
+//!  * no timestamp updates; entries carry zeroed dates
 //!  * no FAT12/FAT16, no exFAT
+//!  * nothing about permissions, which FAT does not have
 //!
 //! Offsets into the on-disk structures are named constants below rather than
 //! literals, so one can be checked against the FAT specification without
@@ -723,33 +726,38 @@ impl Fat32Inner {
         let _ = sd::write_block(lba, &buf);
     }
 
-    /// Frees every cluster in the chain starting at `first`, returning how many.
+    /// Frees at most `budget` clusters of a chain, starting at `cur`.
+    ///
+    /// Returns the cluster the walk reached and how many were freed; `None` for
+    /// the first means the chain ended, so there is nothing left to do.
+    ///
+    /// Resumable rather than whole because freeing a large chain is slow enough to
+    /// be a problem in its own right: four block operations per cluster at 4 MHz is
+    /// about 7.8 ms, so a 256 MiB file is sixty-four seconds of I/O, and a request
+    /// that spends that long inside one call keeps the client waiting past its own
+    /// timeout while starving the radio -- the net task is what both answers the
+    /// client and services esp-wifi.
     ///
     /// Each entry is read before it is cleared, because once it is zero the link to
-    /// the next cluster is gone. The walk is bounded by the cluster count so a
-    /// corrupt or looping chain terminates instead of spinning forever.
-    fn free_chain(&self, first: u32) -> KResult<u32> {
-        if first < 2 {
-            return Ok(0);
-        }
-        let mut cluster = first;
+    /// the next cluster is gone. No explicit bound on total steps is needed: the
+    /// chain is functional, so any walk that never ends must revisit a cluster, and
+    /// a revisited cluster has already been zeroed, which `next_cluster` reports as
+    /// corrupt rather than following.
+    fn free_chain_budgeted(&self, mut cur: u32, budget: usize) -> KResult<(Option<u32>, u32)> {
         let mut freed = 0u32;
-        loop {
-            if cluster < 2 || cluster >= self.geom.cluster_count + 2 {
+        while (freed as usize) < budget {
+            if cur < 2 || cur >= self.geom.cluster_count + 2 {
                 return Err(KError::Corrupt);
             }
-            let next = self.next_cluster(cluster)?;
-            self.set_fat_entry(cluster, 0)?;
+            let next = self.next_cluster(cur)?;
+            self.set_fat_entry(cur, 0)?;
             freed += 1;
             match next {
-                Some(n) => cluster = n,
-                None => break,
-            }
-            if freed > self.geom.cluster_count {
-                return Err(KError::Corrupt);
+                Some(n) => cur = n,
+                None => return Ok((None, freed)),
             }
         }
-        Ok(freed)
+        Ok((Some(cur), freed))
     }
 
     /// Republishes a file's first cluster and size into its directory entry.
@@ -874,6 +882,154 @@ impl Fat32Inner {
             block_size: self.cluster_bytes(),
         }
     }
+}
+
+// --- deferred chain freeing -------------------------------------------------
+//
+// A chain that has been unpublished still occupies its clusters, and releasing
+// them is four block operations each. Doing that inside the request that removed
+// the name makes the client wait for work it does not need to wait for, and on
+// this hardware a large file makes it wait tens of seconds. So the visible part
+// of a deletion is done inline and the rest is queued and drained in slices.
+//
+// The queue is safe to defer precisely because of `FS-009`: the name is already
+// gone, so the clusters are referenced by nothing, and nothing will hand them out
+// in the meantime because the allocation table still marks them used. A slice
+// interrupted at any point leaves some clusters freed and the rest still marked
+// used but unreferenced -- the same recoverable state, just smaller. Losing the
+// queue entirely, to a reboot or to a task that never runs, leaves exactly that
+// state for a checker to reclaim, which is why this is bookkeeping rather than
+// correctness.
+
+struct PendingFree {
+    /// The volume the chain belongs to. Held so the queue does not need to know
+    /// how mounts are registered, and so a job cannot outlive its filesystem.
+    fs: Arc<Fat32Inner>,
+    /// Where the walk has reached. The clusters before it are already freed.
+    next: u32,
+}
+
+static PENDING_FREES: Mutex<Vec<PendingFree>> = Mutex::new(Vec::new());
+
+/// Clusters freed before a chain is handed to the queue.
+///
+/// Small files are released entirely here, so their behaviour is exactly what it
+/// was before the queue existed and no background work is created at all. Only a
+/// chain longer than this leaves anything behind. Eight clusters is one 256 KiB
+/// file, around 60 ms, which is long enough to be worth deferring and short
+/// enough not to be felt.
+const FREE_INLINE_CLUSTERS: usize = 8;
+
+/// Clusters freed per slice by the background drain.
+///
+/// Small on purpose. Each one is a handful of block operations and the drain
+/// shares the CPU with the radio; the point is to make progress without making
+/// the board unresponsive, not to finish quickly.
+const FREE_SLICE_CLUSTERS: usize = 16;
+
+/// Releases a chain, freeing a little now and queueing whatever remains.
+///
+/// Called with the filesystem lock held; `queue_free` is called after the caller
+/// drops it, because the drain takes the queue lock before the filesystem lock
+/// and taking them in the other order here would deadlock.
+fn free_or_defer(fs: &Arc<Fat32Inner>, first: u32) -> (Option<u32>, u32) {
+    match fs.free_chain_budgeted(first, FREE_INLINE_CLUSTERS) {
+        Ok((next, freed)) => (next, freed),
+        // A chain that will not walk is corrupt, and retrying it in the
+        // background would spin. Counting it as nothing freed leaves it marked
+        // used, which is the state a checker reports as an orphan.
+        Err(_) => (None, 0),
+    }
+}
+
+/// Queues the remainder of a chain for the background drain.
+pub fn queue_free(fs: Arc<Fat32Inner>, next: u32) {
+    if next < 2 {
+        return;
+    }
+    let mut q = PENDING_FREES.lock();
+    // Bound the queue so a pathological burst cannot exhaust the heap. Dropping a
+    // job only leaves its clusters unreferenced but marked used, which a checker
+    // reclaims, so this fails safe.
+    if q.len() >= 64 {
+        return;
+    }
+    q.push(PendingFree { fs, next });
+}
+
+/// Drains queued chains for at most `slice_ms` milliseconds.
+///
+/// Returns true when work remains, so a caller can decide whether to come back
+/// sooner. Called from the net loop and from the heartbeat, so a session is
+/// cleared whether or not anything is talking to the board.
+pub fn service_pending_frees(slice_ms: u64) -> bool {
+    if PENDING_FREES.lock().is_empty() {
+        return false;
+    }
+    let deadline = crate::arch::xtensa::timer::uptime_ms().saturating_add(slice_ms);
+    let mut dirty_volume: Option<Arc<Fat32Inner>> = None;
+
+    // One way out, so the "queue is empty, mark the volume clean" step cannot be
+    // skipped by an early return. It was, in the first version of this: two of the
+    // exits returned straight to the caller and the volume stayed DIRTY after the
+    // last chain had been released, which is a false alarm a checker would believe.
+    'drain: {
+        loop {
+            // One job at a time, and the queue lock is dropped before the
+            // filesystem lock is taken, so the two are never held at once and
+            // their order cannot invert.
+            let job = match PENDING_FREES.lock().pop() {
+                Some(j) => j,
+                None => break,
+            };
+            let mut job = job;
+
+            if dirty_volume.is_none() {
+                let _ = job.fs.mark_dirty();
+                dirty_volume = Some(job.fs.clone());
+            }
+
+            loop {
+                let (next, freed) = {
+                    let _g = job.fs.lock.lock();
+                    job.fs
+                        .free_chain_budgeted(job.next, FREE_SLICE_CLUSTERS)
+                        .unwrap_or((None, 0))
+                };
+                if freed > 0 {
+                    job.fs.fsinfo_freed(freed);
+                }
+                match next {
+                    // More of this chain to go. Requeue it and stop once the
+                    // slice is spent, so the caller gets the CPU and the radio
+                    // back.
+                    Some(n) if n >= 2 => {
+                        job.next = n;
+                        if crate::arch::xtensa::timer::uptime_ms() >= deadline {
+                            PENDING_FREES.lock().push(job);
+                            break 'drain;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+
+            if crate::arch::xtensa::timer::uptime_ms() >= deadline {
+                break 'drain;
+            }
+        }
+    }
+
+    let more = !PENDING_FREES.lock().is_empty();
+    if !more {
+        if let Some(fs) = dirty_volume {
+            // Every queued chain is released, so the volume can be called clean
+            // again. Until this point it stays dirty, which is the honest state:
+            // clusters are unreferenced but still marked used.
+            let _ = fs.mark_clean();
+        }
+    }
+    more
 }
 
 /// Current UNIX seconds, or `None` when the clock cannot represent one.
@@ -1426,11 +1582,19 @@ impl Inode for FatInode {
         st.chain = 0;
         drop(st);
 
-        // The data is unreachable now, so the chain can go.
-        let freed = self.fs.free_chain(old_first)?;
+        // The data is unreachable now, so the chain can go -- inline up to the
+        // same budget, the rest queued, for the same reason as `unlink`.
+        let (leftover, freed) = free_or_defer(&self.fs, old_first);
+        drop(_g);
         self.fs.fsinfo_freed(freed);
+        let deferred = leftover.is_some();
+        if let Some(next) = leftover {
+            queue_free(self.fs.clone(), next);
+        }
 
-        self.fs.mark_clean()?;
+        if !deferred {
+            self.fs.mark_clean()?;
+        }
         Ok(())
     }
 
@@ -1682,10 +1846,17 @@ impl Inode for FatInode {
         self.fs.mark_dirty()?;
 
         self.fs.free_dirent_run(dir, run_start, short_off)?;
-        let freed = self.fs.free_chain(target)?;
+        let (leftover, freed) = free_or_defer(&self.fs, target);
+        drop(_g);
         self.fs.fsinfo_freed(freed);
+        let deferred = leftover.is_some();
+        if let Some(next) = leftover {
+            queue_free(self.fs.clone(), next);
+        }
 
-        self.fs.mark_clean()?;
+        if !deferred {
+            self.fs.mark_clean()?;
+        }
         Ok(())
     }
 
@@ -1713,14 +1884,31 @@ impl Inode for FatInode {
 
         self.fs.mark_dirty()?;
 
-        // Unpublish the name first, then free the chain. While the chain is still
-        // referenced by the entry an interruption leaves it allocated but
+        // Unpublish the name first, then release the chain. While the chain is
+        // still referenced by the entry an interruption leaves it allocated but
         // unreferenced, which a checker reclaims -- the recoverable direction.
         self.fs.free_dirent_run(dir, run_start, short_off)?;
-        let freed = self.fs.free_chain(cluster_of(&entry))?;
-        self.fs.fsinfo_freed(freed);
 
-        self.fs.mark_clean()?;
+        // The visible part of the deletion is this unpublish, and it is done. The
+        // chain is released inline up to a small budget and the rest is queued,
+        // because releasing a large one takes tens of seconds and the client
+        // should not be waiting for it: the queue is drained between net-loop
+        // iterations, so the answer goes out first and the radio keeps working.
+        let (leftover, freed) = free_or_defer(&self.fs, cluster_of(&entry));
+        drop(_g);
+        self.fs.fsinfo_freed(freed);
+        let deferred = leftover.is_some();
+        if let Some(next) = leftover {
+            queue_free(self.fs.clone(), next);
+        }
+
+        // Deliberately not marked clean when anything was queued. Clusters are
+        // then unreferenced but still marked used, which is not a fully tidy
+        // volume, and saying otherwise would be the kind of small lie that makes
+        // a checker's report look wrong. The drain marks clean when it finishes.
+        if !deferred {
+            self.fs.mark_clean()?;
+        }
         Ok(())
     }
 

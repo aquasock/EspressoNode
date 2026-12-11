@@ -462,6 +462,12 @@ fn heartbeat_task(_arg: usize) {
         let _ = drivers::gpio::write(LED_GPIO, encendido);
         drivers::watchdog::feed();
 
+        // Deferred chain freeing also runs here, not only in the net task.
+        // The net task is where deletions come from, but it only exists once the
+        // radio is up, and a `rm` typed at the serial console with no WiFi must
+        // still release its clusters. This task always runs.
+        crate::fs::fat32::service_pending_frees(20);
+
         sleep_ms(HEARTBEAT_MS);
     }
 }

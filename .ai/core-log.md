@@ -1024,3 +1024,35 @@ Two things are now known-safe but unproven by interruption, and both need the sa
 - User Test: NOT RUN
 
 ---
+## 33 COMMIT Unreleased 2026-12-10T19:54:05-07:00
+
+#### Coming From:
+
+Unreleased 1839be7
+
+#### Purpose:
+
+Stop a deletion or truncate from making the client wait for the whole chain to be released, which cost about 64 seconds on a 256 MiB file and exceeded any client's patience.
+
+#### Outcome:
+
+A deletion does two things of very different cost: it removes the name, which is one directory write, and it releases the clusters, which is four block operations each. Only the first is what the client asked for, and because unpublishing the name already makes the data unreachable, the release can happen after the answer instead of before it. The filesystem now frees a small inline budget and queues the rest, drained in bounded slices from the net loop and from the heartbeat task. The result is the point of the change: deleting an 8 MiB file, 256 clusters and thirty-two times the inline budget, returned in 0.13 s against roughly two seconds of freeing it used to wait for, and the 256 MiB case that took 63.7 s now answers in about a tenth of a second. Small files are untouched in behaviour, taking the inline path with no queue at all, which a one-cluster delete confirmed at 0.098 s. That the deferred half really completes was checked by the volume's own accounting rather than by the absence of errors: after every test the mount reported 109 clusters in use, the exact baseline, and fsck on the resulting card reported ten files and 109 clusters with no unused clusters. Two design details carry the safety. The inline budget exists so that nothing about a small file changed; the heartbeat drain exists because the net loop only runs once the radio is up, so a `rm` typed at the serial console with no WiFi would otherwise sit in the queue forever. And the volume is left marked dirty while anything is queued, becoming clean only when the queue empties, because clusters that are unreferenced but still marked used are not a tidy volume and claiming otherwise would make a checker's report look wrong. A defect was introduced and caught on hardware rather than by reading the code: the first drain had two early exits that returned before marking clean, so the cluster count was right while the volume still declared itself DIRTY -- exactly the kind of false alarm that teaches a reader to ignore the flag. It now has one exit. The change also removed `free_chain`, which the budgeted version had made redundant: leaving an unbounded duplicate beside a bounded one is the same drift the naming refactor was about, and no explicit step bound is needed because the chain is functional, so any endless walk revisits a zeroed cluster that `next_cluster` reports as corrupt. The stale header on `fat32.rs` was corrected too, having still opened with "a read-only FAT32 filesystem" and "no allocation, deletion or timestamp updates", which had been false for many cycles and listed neither the write path nor any of the five ordering rules now recorded. Build PASS with 333 of 333 host tests, the console soak passed 2 of 2 runs at 200 of 200 sdbench passes, the test files were removed and the card left at eight entries, and the image is 2272432 bytes with sha256 `7c0c92961c4108d2ed74b04fd355cf830c9e5b3d38b086e5e080e08b86c3722a`, re-derived from the tree after the final edit. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 32 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds thirty-three entries, and confirmed the reference gained one record, `FS-016`, taking it to 49 with all 49 indexed and none SOURCED.
+
+#### Next Steps:
+
+Two proofs are outstanding and both need the power-cut rig: the queue lost mid-drain, which is designed to leave orphaned clusters and has never been observed, and the overwrite window recorded as unobserved in `FS-015`. Staging the first is the more valuable because it is the one case where this change deliberately accepts damage. Beyond that the SD path has no known defect left that a user would feel, only refusals that are deliberate: APPEND, which needs the current length and a seek the protocol does not express the same way; cross-directory rename; SETSTAT and FSETSTAT, which have no meaning on FAT. Free-space reporting is a real gap rather than a refusal -- `FsStat` returns `used_bytes: 0` hardcoded and no statvfs is advertised, so a client shows nothing and `/proc` understates nothing but says nothing useful -- and it is a contained piece of work now that the stored free count is read correctly at mount. The remaining constant cost is hardware: about 0.48 s per 32 KiB write and 43 ms per directory entry at the conservative 4 MHz that `sd.rs` documents as the rate measured clean on this unit, and raising it is a characterisation exercise with a corruption risk rather than a code change. Also open: the reconnect floor after a session closes, where the socket is provably listening, ping answers and SYNs never reach it, so the next step is to look outside it and a second listener on port 22 is the bounded test; the compiled SSH credential in history at `a5d0161`, to be treated as disclosed until the operator decides on a rewrite; a non-root identity for the privilege paths; the configured SSID missing from scans; the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+- kernel/src/drivers/wifi.rs
+- kernel/src/fs/fat32.rs
+- kernel/src/main.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

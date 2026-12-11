@@ -807,6 +807,12 @@ pub fn net_task(_arg: usize) {
             // what actually frees a finished session's fd table and its channel.
             crate::scheduler::process::reap_orphans();
 
+            // Release a slice of any chain a deletion or truncation left behind.
+            // Bounded in time on purpose: the point is to make progress between
+            // radio polls, not to finish quickly, and a deletion should not keep
+            // the client waiting or stop the net task servicing esp-wifi.
+            crate::fs::fat32::service_pending_frees(20);
+
             {
                 let sock = sockets.get_mut::<tcp::Socket>(ssh_handle);
 
