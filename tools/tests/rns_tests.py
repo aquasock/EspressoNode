@@ -148,6 +148,62 @@ class TestAnnounceLayout(unittest.TestCase):
         self.assertEqual(ts, 1_800_000_000)
 
 
+class TestAnnounceFieldOffsets(unittest.TestCase):
+    """Where each field sits inside the payload.
+
+    These exist because the kernel's first validator sliced the signature ten
+    octets early -- it used 74..138 where the signature occupies 84..148 -- and
+    every announce from a real peer was silently rejected. A layout test that
+    only checks the name hash cannot see that mistake; these do.
+    """
+
+    PUBKEY = 0
+    NAME_HASH = 64
+    RANDOM = 74
+    SIG = 84
+    END = 148
+
+    def payload(self):
+        return ANNOUNCE[19:]
+
+    def test_payload_is_at_least_the_fixed_part(self):
+        self.assertGreaterEqual(len(self.payload()), self.END)
+
+    def test_name_hash_sits_at_64(self):
+        p = self.payload()
+        self.assertEqual(p[self.NAME_HASH : self.NAME_HASH + 10], bytes.fromhex(NAME_HASH))
+
+    def test_random_blob_sits_at_74(self):
+        p = self.payload()
+        rnd = p[self.RANDOM : self.RANDOM + 10]
+        # Last five octets are the big-endian timestamp.
+        self.assertEqual(int.from_bytes(rnd[5:], "big"), 1_800_000_000)
+
+    def test_signature_starts_at_84_and_ends_at_148(self):
+        p = self.payload()
+        sig = p[self.SIG : self.END]
+        self.assertEqual(len(sig), 64)
+        # 84 is not 74: the ten octets before it are the random blob, and a
+        # validator that starts at 74 signs the wrong sixteen bytes.
+        self.assertNotEqual(sig[:10], p[74:84])
+
+    def test_signature_verifies_with_these_offsets_only(self):
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PublicKey,
+            )
+        except ImportError:  # pragma: no cover
+            self.skipTest("cryptography no instalado")
+        p = self.payload()
+        dest = ANNOUNCE[2:18]
+        pub = p[self.PUBKEY : self.PUBKEY + 64]
+        nh = p[self.NAME_HASH : self.NAME_HASH + 10]
+        rnd = p[self.RANDOM : self.RANDOM + 10]
+        sig = p[self.SIG : self.END]
+        key = Ed25519PublicKey.from_public_bytes(pub[32:])
+        key.verify(sig, dest + pub + nh + rnd)
+
+
 class TestAnnounceSignature(unittest.TestCase):
     """La firma es lo que un par comprueba antes de aceptar el announce."""
 
@@ -191,6 +247,57 @@ class TestAnnounceSignature(unittest.TestCase):
         key = self.Ed25519PublicKey.from_public_bytes(pub[32:])
         with self.assertRaises(Exception):
             key.verify(sig, bytes(dest) + pub + nh + rnd)
+
+
+class TestPathRequest(unittest.TestCase):
+    """The path request packet, whose address is derived from its name alone.
+
+    A path request goes to a PLAIN destination, which carries no identity, so
+    its address is the full hash of the name hash with nothing appended. That
+    differs from every other destination in this file and is the kind of thing
+    that silently produces packets nobody answers.
+    """
+
+    PATH_REQ_NAME = "rnstransport.path.request"
+    # Confirmed on hardware: the board logs this at boot and it matched.
+    PATH_REQ_DEST = "6b9f66014d9853faab220fba47d02761"
+
+    def test_plain_destination_addr_is_name_hash_only(self):
+        nh = full_hash(self.PATH_REQ_NAME.encode())[:NAME_HASH_LEN]
+        addr = full_hash(nh)[:ADDRESS_HASH_LEN]
+        self.assertEqual(addr.hex(), self.PATH_REQ_DEST)
+
+    def test_plain_addr_differs_from_a_single_addr(self):
+        nh = full_hash(self.PATH_REQ_NAME.encode())[:NAME_HASH_LEN]
+        plain = full_hash(nh)[:ADDRESS_HASH_LEN]
+        single = full_hash(nh + bytes.fromhex(IDENT_HASH))[:ADDRESS_HASH_LEN]
+        self.assertNotEqual(plain, single)
+
+    def test_request_packet_layout(self):
+        # HEADER_1, no context flag, no propagation, PLAIN, DATA -> 0x08.
+        flags = 0x08
+        pkt = bytes([flags, 0]) + bytes.fromhex(self.PATH_REQ_DEST) + b"\x00"
+        self.assertEqual(len(pkt), 2 + ADDRESS_HASH_LEN + 1)
+        self.assertEqual(pkt[0], 0x08)
+        self.assertEqual(pkt[1], 0)
+        self.assertEqual(pkt[2:18].hex(), self.PATH_REQ_DEST)
+        self.assertEqual(pkt[18], 0x00)
+
+    def test_client_payload_is_destination_plus_tag(self):
+        # A client sends the wanted hash then a 16-octet request tag; a transport
+        # node inserts its own identity hash between them.
+        target = bytes.fromhex(DEST_HASH)
+        tag = bytes(16)
+        payload = target + tag
+        self.assertEqual(len(payload), 32)
+        self.assertEqual(payload[:16], target)
+
+    def test_transport_node_payload_adds_identity_hash(self):
+        target = bytes.fromhex(DEST_HASH)
+        ident = bytes.fromhex(IDENT_HASH)
+        tag = bytes(16)
+        payload = target + ident + tag
+        self.assertEqual(len(payload), 48)
 
 
 if __name__ == "__main__":

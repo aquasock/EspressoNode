@@ -18,6 +18,8 @@
 //! en lugar de usar una marca de tiempo cero, que corrompería el orden de
 //! frescura. `PACKET_HOPS`/frescura se construyen sobre segundos unix.
 
+pub mod transport;
+
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use alloc::format;
@@ -136,7 +138,7 @@ fn save_key(key: &[u8; ID_KEY_LEN]) -> KResult<()> {
 /// configuración, así que un segundo handle no puede violar exclusividad; se
 /// toma con `steal` porque `peripherals.RNG` ya lo consume `wifi`. Mismo
 /// criterio que `arch::xtensa::timer` con `SYSTIMER`.
-fn hw_rng() -> HwRng {
+pub(super) fn hw_rng() -> HwRng {
     let periph = unsafe { esp_hal::peripherals::RNG::steal() };
     HwRng::new(esp_hal::rng::Rng::new(periph))
 }
@@ -220,12 +222,14 @@ pub fn init() {
     }
 
     *IDENTITY.lock() = Some(key);
+    transport::set_own_destination(&dest_hash);
 
     println!(
         "[rns] dest {} ident {}",
         hex16(&dest_hash),
         hex16(&ident_hash)
     );
+    transport::log_addresses();
 
     // 2. Primer announce: se construye, se serializa y se re-parsea. Un paquete
     //    que no vuelve a entrar por `from_bytes` no lo aceptaría ningún par.
@@ -274,6 +278,16 @@ pub fn announce_packet() -> Result<Vec<u8>, rns_core::RnsError> {
     };
 
     let secs = refresh_clock();
+
+    // The guard belongs here, not only in `init`. `init` can afford a friendly
+    // boot message, but any other caller -- the transport's periodic announce,
+    // for one -- must be refused too, or an announce with a 1970 timestamp goes
+    // out and a peer discards it on freshness grounds. This was found on
+    // hardware: /proc/net/rns reported last_announce_secs 11 before the clock
+    // had been set.
+    if secs < MIN_PLAUSIBLE_EPOCH_SECS {
+        return Err(rns_core::RnsError::TimeSourceUnavailable);
+    }
 
     let identity = PrivateIdentity::from_private_key_bytes(&key)?;
     let mut dest = SingleInputDestination::new(identity, destination_name());
@@ -331,10 +345,17 @@ pub fn render() -> String {
         size,
     );
 
-    match &st.last_error {
-        Some(e) => out.push_str(&format!("last_error: {}\n", e)),
-        None => out.push_str("last_error: -\n"),
+    let transport_err = transport::last_error();
+    match (&st.last_error, transport_err) {
+        (Some(e), _) => out.push_str(&format!("last_error: {}\n", e)),
+        (None, Some(e)) => out.push_str(&format!("last_error: {}\n", e)),
+        (None, None) => out.push_str("last_error: -\n"),
     }
+    drop(st);
+
+    out.push_str(&transport::render_stats());
+    out.push_str("paths:\n");
+    out.push_str(&transport::render_paths());
 
     out
 }

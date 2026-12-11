@@ -25,7 +25,7 @@ use esp_wifi::EspWifiController;
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
 use smoltcp::phy::Device as _;
-use smoltcp::socket::{dhcpv4, tcp};
+use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr};
 
@@ -637,6 +637,29 @@ pub fn net_task(_arg: usize) {
     let ota_handle = sockets_set.add(ota_sock);
     let mut ota_receiving = false;
 
+    // Reticulum listens on its own port and broadcasts to it. Bound with no
+    // address so it takes everything arriving on the port: smoltcp's udp
+    // `accepts` already lets a specifically-bound socket see broadcast, but the
+    // wildcard says so once instead of relying on that branch (core-log 38).
+    let mut rns_sock = udp::Socket::new(
+        udp::PacketBuffer::new(
+            alloc::vec![udp::PacketMetadata::EMPTY; 8],
+            alloc::vec![0u8; 2048],
+        ),
+        udp::PacketBuffer::new(
+            alloc::vec![udp::PacketMetadata::EMPTY; 8],
+            alloc::vec![0u8; 2048],
+        ),
+    );
+    let rns_bind = smoltcp::wire::IpListenEndpoint {
+        addr: None,
+        port: crate::drivers::rns::transport::UDP_PORT,
+    };
+    if let Err(e) = rns_sock.bind(rns_bind) {
+        println!("[rns] ERROR bind({}): {:?}", crate::drivers::rns::transport::UDP_PORT, e);
+    }
+    let rns_handle = sockets_set.add(rns_sock);
+
     let mut hw_rng = HwRng::new(rng);
     let host_key = HostKey::load_or_generate(&mut hw_rng);
     crate::drivers::ssh::announce_host_key(&host_key);
@@ -940,11 +963,27 @@ pub fn net_task(_arg: usize) {
                 }
             }
 
+            // Reticulum: only byte movement here. Parsing, signature checks and
+            // packet construction happen below, outside NET_SOCKETS, because
+            // Ed25519 under an interrupt-masking guard would stop the world for
+            // milliseconds (API-001).
+            if associated {
+                crate::drivers::rns::transport::service_socket(
+                    sockets.get_mut::<udp::Socket>(rns_handle),
+                );
+            }
+
             // Segunda pasada de poll para transmitir inmediatamente cualquier eco o datos
             // generados por SSH/ECHO en esta iteración sin esperar al siguiente turno de net_task.
             if associated {
                 let _ = iface.poll(t, &mut qdev, sockets);
             }
+        }
+
+        // Reticulum transport, outside every lock. Queues its output, which the
+        // next iteration's `service_socket` puts on the wire.
+        if associated && have_ip {
+            crate::drivers::rns::transport::pump();
         }
 
         // NET_SOCKETS is released above; everything below may call into the

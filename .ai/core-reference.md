@@ -142,6 +142,8 @@ rules:
 | Why is the node's announce 167 bytes, and what is in it | `RNS-003` |
 | Can a Rust Reticulum crate be linked into this `no_std` kernel | `RNS-001` |
 | Why does the build fail inside the userland step with a rust-src error | `TOL-006` |
+| How is a Reticulum path request addressed | `RNS-004` |
+| Why did a double lock reboot the board | `API-012` |
 
 ---
 
@@ -206,6 +208,8 @@ RNS-001: "reticulum-rs-core 0.17.0 is the only Rust Reticulum crate that links i
 RNS-002: "A Reticulum identity hash is SHA-256 of the 64-byte public key truncated to 16 bytes; a name hash is SHA-256 of the dotted app name and aspects truncated to 10; and the destination hash is SHA-256 of name hash followed by identity hash truncated to 16, so the destination is not the identity and the two must never be reported under one label"
 RNS-003: "A Reticulum single-destination announce is 167 bytes: a 2-byte header of flags and hops, the 16-byte destination hash, a 1-byte context, and a 148-byte payload of the 64-byte public key, 10-byte name hash, 10-byte random blob and 64-byte signature; the signature covers destination followed by public key, name hash and random blob, and the random blob's last five bytes are a big-endian unix timestamp that orders announce freshness"
 TOL-006: "kernel/build.rs shells out to `cargo` for each userland binary, so the esp toolchain's own cargo must come first on PATH; if the rustup shim resolves instead the nested build fails to load the pruned rust-src and reports a missing rust-src manifest for std, which reads as a dependency problem rather than a PATH one"
+RNS-004: "A path request is addressed to the PLAIN destination rnstransport.path.request, whose address is the full hash of the name hash with no identity hash appended, so it differs from every single destination in this project; a client payload is the wanted hash then a 16-octet tag, and a transport node inserts its own identity hash between them"
+API-012: "This kernel's Mutex is not reentrant: locking it while a guard is alive panics with 'Kernel Mutex deadlock detected', and with the RTC watchdog armed that panic reboots the board, so an expression that names the same lock twice -- `L.lock().f = L.lock().f + 1` -- is a reset rather than a compile error"
 ```
 
 ---
@@ -1033,6 +1037,36 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "userland/.cargo/config.toml: build-std for the userland workspace"
     - "Measurement on this bench 2026-12-11 (core-log entry 37)"
   verification: "Confirmed by the failure and then the cure in the same session: with only RUSTC set, the nested build panicked with the rust-src manifest error, and with ~/esp-rust/esp-os/bin first on PATH the same command completed and produced an image. The GCC requirement surfaced separately as `linker xtensa-esp32s3-elf-gcc not found` and was cleared by adding the Espressif toolchain bin directory."
+
+- record_id: RNS-004
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A path request goes to a PLAIN destination addressed by its name alone"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "Reticulum registers the path request destination as a PLAIN destination named rnstransport.path.request. PLAIN destinations carry no identity, and their address is therefore the full hash of the 10-octet name hash with nothing appended, truncated to 16 octets; a SINGLE destination instead hashes the name hash together with an identity hash. The packet is a HEADER_1 DATA packet to a PLAIN address, so its flags byte is 0x08. The payload is the destination hash being asked for followed by a 16-octet request tag, and a node with transport enabled inserts its own identity hash between the two, making that payload 48 octets instead of 32."
+  consequence: "kernel/src/drivers/rns/transport.rs computes this address at runtime from the name rather than embedding a constant, and logs it at boot, because a wrong address here produces packets that are well formed, broadcast, and answered by nobody -- a failure with no symptom other than silence. The tag also bounds the correct length: a parser that expects only the 16-octet hash will drop a real path request from any transport node."
+  sources:
+    - "RNS 1.5.7 Transport.py: path_request_destination as a PLAIN destination of rnstransport, path, request, and request_path's payload construction"
+    - "RNS 1.5.7 Destination.py: Destination.hash, where a None identity leaves the address as the hash of the name hash alone"
+    - "RNS 1.5.7 Packet.py: HEADER_1, DATA and PLAIN constants, and the flags byte layout"
+    - "kernel/src/drivers/rns/transport.rs: path_request_dest, request_path and log_addresses"
+    - "Measurement on this bench 2026-12-11 (core-log entry 38)"
+  verification: "Confirmed by an independent computation and then on the board. Independent derivation of the name hash and the address in Python gave 6b9f66014d9853faab220fba47d02761, and the board's boot log printed the same value from its own code. tools/tests/rns_tests.py pins the derivation, the flags byte, the payload length for a client and for a transport node, and that a PLAIN address differs from a SINGLE address built from the same name."
+
+- record_id: API-012
+  kind: EXTERNAL
+  topic_id: API
+  title: "This kernel's Mutex is not reentrant, so a double lock is a reboot"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "kernel/src/arch/xtensa/sync.rs implements a Mutex that tracks its owner and panics with 'Kernel Mutex deadlock detected' when the same core locks it again while a guard is alive. Because the RTC watchdog is armed at stage 0 with a reset-system action (API-004), that panic does not merely stop the offending task: it reboots the board, and every counter and every in-memory table is lost with it."
+  consequence: "Writing `STATE.lock().field = STATE.lock().field.saturating_add(1)` compiles cleanly and is a reset at run time, because the left-hand guard is still alive when the right-hand lock is taken. Four such expressions in the new Reticulum transport made every packet reception reboot the node, which presented as a receive path that never received anything: the counters that would have shown arrivals were wiped by the reboot that the arrival caused. The rule is to take one guard into a binding and use it, never to name the same lock twice in one expression. When a counter seems never to increment, check whether the event it counts is what kills the board before concluding the event never happened."
+  sources:
+    - "kernel/src/arch/xtensa/sync.rs: the owner check and the panic in Mutex::lock"
+    - "kernel/src/drivers/rns/transport.rs: the corrected lock sites, and the note at the top of the module"
+    - "Measurement on this bench 2026-12-11 (core-log entry 38)"
+  verification: "Found by measurement, not by reading: with the double locks in place the board reported rx_datagrams 0 and announces_rx 0 after twenty-eight datagrams had provably been sent to its address, and the serial device re-enumerated as /dev/ttyACM1 rather than /dev/ttyACM0, which is the signature of a reset rather than of a quiet network. After taking one guard per update, the same traffic produced rx_datagrams 28, announces_rx 14, announces_bad 0 and a learned path, with no reset."
 
 ```
 

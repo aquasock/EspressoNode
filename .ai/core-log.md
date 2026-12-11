@@ -1195,3 +1195,36 @@ Implement the transport half: the announce table for deduplication, the path tab
 - User Test: PASS
 
 ---
+
+## 38 COMMIT Unreleased 2026-12-11T08:34:22-07:00
+
+#### Coming From:
+
+Unreleased ad1ed92
+
+#### Purpose:
+
+Make the node a participant on a real Reticulum network rather than a builder of packets, so a foreign daemon takes a path to it and it takes paths to others.
+
+#### Outcome:
+
+Cycle 2 of the four toward Sideband is complete and the node exchanges announces with a real Reticulum implementation in both directions. The new `kernel/src/drivers/rns/transport.rs` holds a path table, an announce deduplication table and a path-request responder, and the net task now owns a UDP socket bound to port 4242 with a wildcard address; `QueuedDevice` already carries broadcast frames unchanged, and smoltcp's UDP socket accepts broadcast even when bound to a specific address, so the wildcard bind is a statement rather than a workaround. The work is split for `API-001` reasons that are not theoretical: `service_socket` runs inside the `NET_SOCKETS` guard and does nothing but move bytes between smoltcp and two bounded in-memory queues, while `pump` runs with no lock held and does the parsing, the Ed25519 verification, the path-table updates and the packet construction, because signing an announce under an interrupt-masking guard would stop the world for milliseconds. An announce is accepted only if it parses, if its name hash and public key reproduce the address the packet was sent to, and if its signature verifies over destination, public key, name hash and random blob; `/proc/net/rns` gained the counters and the path table. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 361 of 361 host tests including ten new transport tests, and the image is 2338336 bytes with sha256 `07278b56b8e9dc82b86f09a89889b6e17a09bcf7f8a63ae617dee475e9dfca76`, written at 0x20000 with a verified hash. Deployed and tested on hardware: a standalone RNS 1.5.7 instance on the host took a path to the board's destination `9b8c333faf166559285571508c3a1161` at one hop, and the board learned a path to a host destination at zero hops, with `rx_datagrams` 28 and `announces_rx` 14 showing that the duplicate suppression drops the second copy arriving by subnet broadcast. Three defects were found by running it rather than by reading it, and all three are recorded. The first was in the announce validator: it sliced the signature at offsets 74 to 138 where the field occupies 84 to 148, so every announce from a real peer was rejected; the offsets are now named constants and a host test asserts where each field sits, because the earlier test checked only the name hash and could not see the mistake. The second was that the clock guard lived only in `init`, so the transport's periodic announce bypassed it and shipped a packet with a timestamp of 11 seconds, found on hardware as `last_announce_secs: 11`; the guard now sits in `announce_packet` where every caller is subject to it, and the pre-sync attempt is visible as `announce build: TimeSourceUnavailable`. The third was the most misleading: four statements of the form `STATE.lock().field = STATE.lock().field + 1` double-locked a non-reentrant mutex, and with the watchdog armed the resulting panic rebooted the board on every packet received, which read as a receive path that never received anything because the counters that would have proven arrivals were destroyed by the reboot the arrivals caused; the serial device re-enumerating from `/dev/ttyACM0` to `/dev/ttyACM1` was the clue. The operator has not tested this cycle directly and the acceptance evidence is the foreign-daemon interop above, so User Test is recorded as NOT RUN rather than claimed. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 37 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds thirty-eight entries against the hundred allowed, and checked the two new reference records, that the index and the record list agree at 58 lines each in the same order with no duplicate id, and that no record is SOURCED.
+
+#### Next Steps:
+
+Cycle 3 is the Link layer, without which Sideband cannot deliver a message at all: it defaults to DIRECT delivery, which travels over an RNS link, and OPPORTUNISTIC is the fallback for short content rather than the default. The minimum is the X25519 handshake and HKDF key derivation, the LRPROOF response, encrypted packet framing under the link keys, keepalive and teardown; `RNS/Link.py` is 1505 lines and is the reference to read. Two behaviours already established here should shape it: the listener socket must keep the receive path out of any interrupt-masking guard for the same reason the announce path does, and the link table is another place where a doubled lock would present as silence rather than as a crash. The acceptance test is a Python `RNS.Link` establishing against the board, the same standard this cycle met. Two limitations of the transport as it stands are worth carrying forward rather than discovering later: the node only announces after the wall clock is set, so it is silent on a fresh boot until `sntp` runs, and nothing yet forwards announces for third parties, so this is a client rather than a transport node. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, the compiled credential in history at `a5d0161` still awaits the operator's decision, and the workflow text in `.ai/core.md` still names a T Watch Ultra and numbers two steps 7.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/transport.rs
+- kernel/src/drivers/wifi.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
