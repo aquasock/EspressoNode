@@ -895,3 +895,32 @@ The remaining constant cost is the SD bus, measured at about 0.48 s per 32 KiB w
 - User Test: NOT RUN
 
 ---
+## 29 COMMIT Unreleased 2026-12-10T17:31:20-07:00
+
+#### Coming From:
+
+Unreleased d780536
+
+#### Purpose:
+
+Record what `fsck.fat -a` actually does to an orphaned chain, after a repair that appeared not to take, and the closing state of the card.
+
+#### Outcome:
+
+The repair worked and the reading of it was wrong twice over, which is what makes it worth a record. `fsck.fat -n` reported 13475 orphaned clusters and closed at 12 files and 13584 clusters in use; `fsck.fat -a` reported the same 13475 "reclaimed" and closed at the same 12 files and 13584 clusters, which reads as a repair that changed nothing. It did change something, and the word `reclaimed` is the whole confusion: an orphaned chain holds data the checker cannot know is unwanted, so it is not freed but reparented under a newly created FSCKnnnn.REC file in the root, and the cluster count therefore cannot fall. The count went from ten files to twelve because two chains became two files. Mounting confirmed it directly -- FSCK0000.REC at 220004352 bytes and FSCK0001.REC at 221544448 bytes, which are 6714 and 6761 clusters and sum to exactly the 13475 reported -- and both were shown to be expendable rather than assumed so: the first megabyte of each was all zeros, and the whole of the larger file was scanned for any non-NUL byte and contained none, so they were the zero-filled payload of the interrupted uploads. Deleting them returned the card to `10 files, 109/3905252 clusters` with no FAT divergence and no free-cluster-summary error, unchanged from before the large-file testing began. A second trap surfaced in the same sequence and is recorded with the first: fsck's closing summary counts differently between modes, since the earlier `-n` runs closed at 8301 and 109 clusters, excluding the orphans, while the `-a` run closed at 13584, including them, and comparing those two figures as though they measured one thing invites the conclusion that the repair regressed. No code changed in this cycle, so the tree is identical to `d780536` and nothing was built or deployed. What this does not establish: whether `-a` would ever free a chain instead of salvaging it, which was not tested; the record states only what was observed, twice, with matching arithmetic. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 28 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, confirmed the log holds twenty-nine entries, and confirmed the reference gained one record, `FS-014`, taking it to 47 with all 47 indexed and none SOURCED.
+
+#### Next Steps:
+
+`readdir` is the next fix and is quadratic for the same reason the write path was: it re-walks the directory from the start for each index, which the code itself notes as the price of holding no cursor, so a 15-entry directory already costs 651 ms to list and a client that lists repeatedly feels it more than the 4 MHz bus limit. A cursor owned by the open directory handle, validated the way the write-path cache now is, fixes it without changing the contract. After that, a large delete should answer the client before freeing the chain rather than after, since the whole 256 MiB operation currently completes inside a single request and is lost if the client gives up; the unpublish-before-free order already makes that safe, so the change is about when the status is sent, not the order of the operations. The remaining constant cost is hardware rather than code: about 0.48 s per 32 KiB write and 43 ms per directory entry, which is roughly 7 ms per 512-byte block at the conservative 4 MHz that `sd.rs` documents as the rate measured clean on this unit, and raising it is a characterisation exercise with a corruption risk. Also open: the reconnect floor after a session closes, where the socket is provably listening, ping answers and SYNs never arrive at it; the compiled SSH credential in history at `a5d0161`, to be treated as disclosed until the operator decides on a rewrite; a non-root identity for the privilege paths; the configured SSID missing from scans; the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: NOT RUN
+
+---

@@ -114,6 +114,7 @@ rules:
 | Why can a FAT rename not be atomic | `FS-011` |
 | When may a failed operation clear the clean-shutdown bit | `FS-012` |
 | Why is a FAT write path quadratic without a chain cache | `FS-013` |
+| What does fsck.fat -a do with orphaned chains | `FS-014` |
 | Which cipher is chosen when both sides offer several | `SSH-005` |
 | Why does a client reject a server whose MAC list is empty | `SSH-005` |
 | How is the image built and flashed | `TOL-001`, `TOL-002` |
@@ -169,6 +170,7 @@ FS-010: "A FAT directory owns a cluster like a file does, and its entry must nam
 FS-011: "FAT has no rename operation, so a rename writes a new directory entry describing the same clusters and then deletes the old one; the order is chosen so an interruption leaves two names sharing one chain, which a checker repairs, rather than an orphaned chain, which loses the file"
 FS-012: "The FAT clean-shutdown bit must be cleared only after an operation is certain to mutate the volume and set again only when it has finished, so a request that is refused for a reason it could have discovered first -- a name that does not exist, a directory that is not empty -- leaves the volume exactly as clean as it found it"
 FS-013: "A FAT chain is a linked list with no index, so reaching cluster n from the first costs n reads; a write path that re-walks the chain on every call therefore costs O(clusters) per call and O(clusters squared) for a sequential transfer, which is fast on small files and pathological on large ones"
+FS-014: "fsck.fat -a does not free an orphaned cluster chain, it salvages it into a file named FSCKnnnn.REC, so the cluster count does not fall and the file count rises by one per chain; the space is only recovered by deleting those files deliberately"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
@@ -633,6 +635,20 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/fs/fat32.rs: WriteState, FatInode::write_at, FatInode::readdir"
     - "Measurement on this bench 2026-12-10 (core-log entry 28)"
   verification: "Confirmed on hardware by before-and-after measurement of the same SFTP upload. Before the cache, a 16 MiB upload through SFTP showed every megabyte slower than the last: 1 MiB at 17.6 s, 5 MiB at 113.3 s, 9 MiB at 256.2 s, with the per-megabyte interval growing from 17.6 s to 39.7 s. After the cache, the same upload held a constant pace across 18 MiB, with per-megabyte intervals of 14.2 to 15.4 s and no growth at all, and a single 32 KiB write measured 0.43 to 0.60 s independent of how much had already been written. Content was verified rather than assumed: a 19628032-byte file was read back in full and its SHA-256 matched the all-zero payload written. Deletion, which walks a chain once and never caches, measured 4.8 MB/s and linear, which is the control showing the quadratic behaviour was in the write path alone. What this does not establish: the constant remainder, about 0.48 s per 32 KiB write, is the SD bus at its deliberately conservative 4 MHz, roughly 7 ms per 512-byte block, and was not addressed."
+
+- record_id: FS-014
+  kind: PROTOCOL
+  topic_id: FS
+  title: "fsck.fat -a salvages orphaned chains into FSCKnnnn.REC rather than freeing them"
+  status: VERIFIED
+  verified_date: 2026-12-10
+  statement: "`Reclaimed` is the wrong word for what fsck.fat does to an orphaned chain under `-a`, and reading it as recovery leads to a wrong conclusion. A chain whose clusters are allocated but referenced by no directory entry contains data the checker cannot know is unwanted, so it reparents the chain under a newly created file in the root directory named FSCKnnnn.REC instead of clearing its entries. The clusters are therefore not freed: their ownership changes from nothing to a file. The space is only returned when that file is deleted deliberately."
+  consequence: "Two consequences follow, and both mislead if unanticipated. The cluster count in fsck's closing summary does not fall after such a repair -- it was 13584 before and 13584 after, which reads as a repair that failed to take -- and the file count rises by one per salvaged chain, from 10 to 12. Under `-n` the same clusters are reported and left alone, so a read-only check gives the same number and the same 'Auto-correcting' line each time; a chain is not damaged by being checked, only re-reported. The summary line also counts differently between modes: the earlier `-n` runs closed at 8301 and 109 clusters, which excluded the orphans, while the `-a` run closed at 13584, which included them, and comparing those two numbers as though they measured the same thing invites the conclusion that the repair regressed. The recorded trap is therefore to read the closing count only after confirming which mode produced it, to expect the file count to move, and to delete the FSCK files once their contents have been shown to be expendable -- without that last step the volume keeps the damage as a file forever and no error is ever raised again."
+  sources:
+    - "fsck.fat 4.2 on this bench, run in both -n and -a modes against the same damage (core-log entries 27 and 29)"
+    - "dosfsck documentation: the FSCKnnnn.REC naming for reclaiming orphaned clusters"
+    - "kernel/src/fs/fat32.rs: unlink, whose unpublish-before-free order is what produces orphans rather than cross-links"
+  verification: "Confirmed on hardware by a repair whose arithmetic closes exactly. After two interrupted deletions left two chains unreferenced, `fsck.fat -n -v` reported `Reclaimed 13475 unused clusters (441548800 bytes)` and closed at 12 files and 13584 clusters in use. `fsck.fat -a -v` then reported `Reclaimed 13475 unused clusters (441548800 bytes) in 2 chains` -- naming two chains, which is the count of interrupted deletions -- and also closed at 12 files and 13584 clusters, the same figure, because the clusters had changed owner rather than been freed. Mounting confirmed the mechanism directly: FSCK0000.REC at 220004352 bytes and FSCK0001.REC at 221544448 bytes, which is 6714 and 6761 clusters, summing to exactly the 13475 reported. Both were verified to be expendable rather than assumed: the first megabyte of each was all zeros, and the whole of the smaller file was scanned for any non-NUL byte and had none, so they were the zero-filled payload of the interrupted uploads. Deleting them returned the volume to `10 files, 109/3905252 clusters` with no FAT divergence and no free-cluster-summary error, which is the same clean reading the card gave before the large-file testing began."
 
 
 
