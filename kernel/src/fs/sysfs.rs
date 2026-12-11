@@ -80,6 +80,7 @@ impl Inode for SysFsRoot {
                 name: ".".to_string(),
                 kind: InodeKind::Dir,
                 ino: 1,
+                meta: None,
             }));
         }
         if index == 1 {
@@ -87,6 +88,7 @@ impl Inode for SysFsRoot {
                 name: "..".to_string(),
                 kind: InodeKind::Dir,
                 ino: 1,
+                meta: None,
             }));
         }
         if index == 2 {
@@ -94,6 +96,7 @@ impl Inode for SysFsRoot {
                 name: "kernel".to_string(),
                 kind: InodeKind::File,
                 ino: 2,
+                meta: None,
             }));
         }
         if index == 3 {
@@ -101,6 +104,7 @@ impl Inode for SysFsRoot {
                 name: "smp".to_string(),
                 kind: InodeKind::File,
                 ino: 3,
+                meta: None,
             }));
         }
         if index == 4 {
@@ -108,6 +112,7 @@ impl Inode for SysFsRoot {
                 name: "pms".to_string(),
                 kind: InodeKind::File,
                 ino: 4,
+                meta: None,
             }));
         }
         if index == 5 {
@@ -115,6 +120,7 @@ impl Inode for SysFsRoot {
                 name: "power".to_string(),
                 kind: InodeKind::File,
                 ino: 5,
+                meta: None,
             }));
         }
         Ok(None)

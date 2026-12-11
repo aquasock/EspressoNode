@@ -170,6 +170,7 @@ impl Inode for ProcFsRoot {
                 name: ".".to_string(),
                 kind: InodeKind::Dir,
                 ino: 1,
+                meta: None,
             }));
         }
         if index == 1 {
@@ -177,6 +178,7 @@ impl Inode for ProcFsRoot {
                 name: "..".to_string(),
                 kind: InodeKind::Dir,
                 ino: 1,
+                meta: None,
             }));
         }
         if index == 2 {
@@ -184,6 +186,7 @@ impl Inode for ProcFsRoot {
                 name: "uptime".to_string(),
                 kind: InodeKind::File,
                 ino: 2,
+                meta: None,
             }));
         }
         if index == 3 {
@@ -191,6 +194,7 @@ impl Inode for ProcFsRoot {
                 name: "meminfo".to_string(),
                 kind: InodeKind::File,
                 ino: 3,
+                meta: None,
             }));
         }
         if index == 4 {
@@ -198,6 +202,7 @@ impl Inode for ProcFsRoot {
                 name: "net".to_string(),
                 kind: InodeKind::Dir,
                 ino: 4,
+                meta: None,
             }));
         }
         if index == 5 {
@@ -205,6 +210,7 @@ impl Inode for ProcFsRoot {
                 name: "stacks".to_string(),
                 kind: InodeKind::File,
                 ino: 5,
+                meta: None,
             }));
         }
         if index == 6 {
@@ -212,6 +218,7 @@ impl Inode for ProcFsRoot {
                 name: "tasks".to_string(),
                 kind: InodeKind::File,
                 ino: 6,
+                meta: None,
             }));
         }
         if index == 7 {
@@ -219,6 +226,7 @@ impl Inode for ProcFsRoot {
                 name: "dmesg".to_string(),
                 kind: InodeKind::File,
                 ino: 7,
+                meta: None,
             }));
         }
         if index == 8 {
@@ -226,6 +234,7 @@ impl Inode for ProcFsRoot {
                 name: "version".to_string(),
                 kind: InodeKind::File,
                 ino: 8,
+                meta: None,
             }));
         }
         if index == 9 {
@@ -233,6 +242,7 @@ impl Inode for ProcFsRoot {
                 name: "cpuinfo".to_string(),
                 kind: InodeKind::File,
                 ino: 9,
+                meta: None,
             }));
         }
         if index == 10 {
@@ -240,6 +250,7 @@ impl Inode for ProcFsRoot {
                 name: "mounts".to_string(),
                 kind: InodeKind::File,
                 ino: 10,
+                meta: None,
             }));
         }
         if index == 11 {
@@ -247,6 +258,7 @@ impl Inode for ProcFsRoot {
                 name: "watchdog".to_string(),
                 kind: InodeKind::File,
                 ino: 11,
+                meta: None,
             }));
         }
         if index == 12 {
@@ -254,6 +266,7 @@ impl Inode for ProcFsRoot {
                 name: "devices".to_string(),
                 kind: InodeKind::File,
                 ino: 12,
+                meta: None,
             }));
         }
         if index == 13 {
@@ -261,6 +274,7 @@ impl Inode for ProcFsRoot {
                 name: "interrupts".to_string(),
                 kind: InodeKind::File,
                 ino: 13,
+                meta: None,
             }));
         }
         if index == 14 {
@@ -268,6 +282,7 @@ impl Inode for ProcFsRoot {
                 name: "partitions".to_string(),
                 kind: InodeKind::File,
                 ino: 14,
+                meta: None,
             }));
         }
         if index == 15 {
@@ -275,6 +290,7 @@ impl Inode for ProcFsRoot {
                 name: "crypto".to_string(),
                 kind: InodeKind::File,
                 ino: 15,
+                meta: None,
             }));
         }
         if index == 16 {
@@ -282,6 +298,7 @@ impl Inode for ProcFsRoot {
                 name: "loadavg".to_string(),
                 kind: InodeKind::File,
                 ino: 16,
+                meta: None,
             }));
         }
         if index == 17 {
@@ -289,6 +306,7 @@ impl Inode for ProcFsRoot {
                 name: "filesystems".to_string(),
                 kind: InodeKind::File,
                 ino: 17,
+                meta: None,
             }));
         }
         if index == 18 {
@@ -296,6 +314,7 @@ impl Inode for ProcFsRoot {
                 name: "ipc".to_string(),
                 kind: InodeKind::File,
                 ino: 18,
+                meta: None,
             }));
         }
         if index == 19 {
@@ -303,6 +322,7 @@ impl Inode for ProcFsRoot {
                 name: "cmdline".to_string(),
                 kind: InodeKind::File,
                 ino: 19,
+                meta: None,
             }));
         }
         if index == 20 {
@@ -310,6 +330,7 @@ impl Inode for ProcFsRoot {
                 name: "stat".to_string(),
                 kind: InodeKind::File,
                 ino: 20,
+                meta: None,
             }));
         }
         if index == 21 {
@@ -317,6 +338,7 @@ impl Inode for ProcFsRoot {
                 name: "sys".to_string(),
                 kind: InodeKind::Dir,
                 ino: 21,
+                meta: None,
             }));
         }
         if index == 22 {
@@ -324,6 +346,7 @@ impl Inode for ProcFsRoot {
                 name: "sessions".to_string(),
                 kind: InodeKind::File,
                 ino: 22,
+                meta: None,
             }));
         }
         if index == 23 {
@@ -331,6 +354,7 @@ impl Inode for ProcFsRoot {
                 name: "zoneinfo".to_string(),
                 kind: InodeKind::File,
                 ino: 23,
+                meta: None,
             }));
         }
         if index == 24 {
@@ -338,6 +362,7 @@ impl Inode for ProcFsRoot {
                 name: "diskstats".to_string(),
                 kind: InodeKind::File,
                 ino: 24,
+                meta: None,
             }));
         }
         if index == 25 {
@@ -345,6 +370,7 @@ impl Inode for ProcFsRoot {
                 name: "modules".to_string(),
                 kind: InodeKind::File,
                 ino: 25,
+                meta: None,
             }));
         }
         if index == 26 {
@@ -352,6 +378,7 @@ impl Inode for ProcFsRoot {
                 name: "swaps".to_string(),
                 kind: InodeKind::File,
                 ino: 26,
+                meta: None,
             }));
         }
         if index == 27 {
@@ -359,6 +386,7 @@ impl Inode for ProcFsRoot {
                 name: "misc".to_string(),
                 kind: InodeKind::File,
                 ino: 27,
+                meta: None,
             }));
         }
         if index == 28 {
@@ -366,6 +394,7 @@ impl Inode for ProcFsRoot {
                 name: "self".to_string(),
                 kind: InodeKind::Symlink,
                 ino: 28,
+                meta: None,
             }));
         }
         if index == 29 {
@@ -373,6 +402,7 @@ impl Inode for ProcFsRoot {
                 name: "fsstat".to_string(),
                 kind: InodeKind::File,
                 ino: 29,
+                meta: None,
             }));
         }
         if index == 30 {
@@ -380,6 +410,7 @@ impl Inode for ProcFsRoot {
                 name: "locks".to_string(),
                 kind: InodeKind::File,
                 ino: 30,
+                meta: None,
             }));
         }
         if index == 31 {
@@ -387,6 +418,7 @@ impl Inode for ProcFsRoot {
                 name: "coredump".to_string(),
                 kind: InodeKind::File,
                 ino: 31,
+                meta: None,
             }));
         }
         if index == 32 {
@@ -394,6 +426,7 @@ impl Inode for ProcFsRoot {
                 name: "bootstat".to_string(),
                 kind: InodeKind::File,
                 ino: 32,
+                meta: None,
             }));
         }
 
@@ -412,6 +445,7 @@ impl Inode for ProcFsRoot {
                 name: pid.to_string(),
                 kind: InodeKind::Dir,
                 ino: (1000 + pid) as u64,
+                meta: None,
             }));
         }
 
@@ -471,41 +505,49 @@ impl Inode for ProcFsPidDir {
                 name: ".".to_string(),
                 kind: InodeKind::Dir,
                 ino: (1000 + self.pid) as u64,
+                meta: None,
             })),
             1 => Ok(Some(DirEntry {
                 name: "status".to_string(),
                 kind: InodeKind::File,
                 ino: (2000 + self.pid) as u64,
+                meta: None,
             })),
             2 => Ok(Some(DirEntry {
                 name: "stat".to_string(),
                 kind: InodeKind::File,
                 ino: (3000 + self.pid) as u64,
+                meta: None,
             })),
             3 => Ok(Some(DirEntry {
                 name: "cmdline".to_string(),
                 kind: InodeKind::File,
                 ino: (4000 + self.pid) as u64,
+                meta: None,
             })),
             4 => Ok(Some(DirEntry {
                 name: "mounts".to_string(),
                 kind: InodeKind::File,
                 ino: (5000 + self.pid) as u64,
+                meta: None,
             })),
             5 => Ok(Some(DirEntry {
                 name: "maps".to_string(),
                 kind: InodeKind::File,
                 ino: (6000 + self.pid) as u64,
+                meta: None,
             })),
             6 => Ok(Some(DirEntry {
                 name: "cwd".to_string(),
                 kind: InodeKind::Symlink,
                 ino: (7000 + self.pid) as u64,
+                meta: None,
             })),
             7 => Ok(Some(DirEntry {
                 name: "fd".to_string(),
                 kind: InodeKind::Dir,
                 ino: (8000 + self.pid) as u64,
+                meta: None,
             })),
             _ => Ok(None),
         }
@@ -568,6 +610,7 @@ impl Inode for ProcFsPidFdDir {
                 name: alloc::format!("{}", fd),
                 kind: InodeKind::Symlink,
                 ino: (9000 + self.pid * 64 + (*fd as u32)) as u64,
+                meta: None,
             })),
             None => Ok(None),
         }
@@ -665,6 +708,7 @@ impl Inode for ProcFsNetDir {
                 name: ".".to_string(),
                 kind: InodeKind::Dir,
                 ino: 100,
+                meta: None,
             }));
         }
         if index == 1 {
@@ -672,6 +716,7 @@ impl Inode for ProcFsNetDir {
                 name: "..".to_string(),
                 kind: InodeKind::Dir,
                 ino: 1,
+                meta: None,
             }));
         }
         if index == 2 {
@@ -679,6 +724,7 @@ impl Inode for ProcFsNetDir {
                 name: "sockets".to_string(),
                 kind: InodeKind::File,
                 ino: 101,
+                meta: None,
             }));
         }
         if index == 3 {
@@ -686,6 +732,7 @@ impl Inode for ProcFsNetDir {
                 name: "arp".to_string(),
                 kind: InodeKind::File,
                 ino: 102,
+                meta: None,
             }));
         }
         if index == 4 {
@@ -693,6 +740,7 @@ impl Inode for ProcFsNetDir {
                 name: "dev".to_string(),
                 kind: InodeKind::File,
                 ino: 103,
+                meta: None,
             }));
         }
         if index == 5 {
@@ -700,6 +748,7 @@ impl Inode for ProcFsNetDir {
                 name: "route".to_string(),
                 kind: InodeKind::File,
                 ino: 104,
+                meta: None,
             }));
         }
         if index == 6 {
@@ -707,6 +756,7 @@ impl Inode for ProcFsNetDir {
                 name: "diag".to_string(),
                 kind: InodeKind::File,
                 ino: 105,
+                meta: None,
             }));
         }
         Ok(None)
@@ -744,10 +794,10 @@ impl Inode for ProcFsSysDir {
 
     fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
         match index {
-            0 => Ok(Some(DirEntry { name: ".".to_string(), kind: InodeKind::Dir, ino: 200 })),
-            1 => Ok(Some(DirEntry { name: "..".to_string(), kind: InodeKind::Dir, ino: 1 })),
-            2 => Ok(Some(DirEntry { name: "kernel".to_string(), kind: InodeKind::Dir, ino: 201 })),
-            3 => Ok(Some(DirEntry { name: "vm".to_string(), kind: InodeKind::Dir, ino: 202 })),
+            0 => Ok(Some(DirEntry { name: ".".to_string(), kind: InodeKind::Dir, ino: 200, meta: None})),
+            1 => Ok(Some(DirEntry { name: "..".to_string(), kind: InodeKind::Dir, ino: 1, meta: None})),
+            2 => Ok(Some(DirEntry { name: "kernel".to_string(), kind: InodeKind::Dir, ino: 201, meta: None})),
+            3 => Ok(Some(DirEntry { name: "vm".to_string(), kind: InodeKind::Dir, ino: 202, meta: None})),
             _ => Ok(None),
         }
     }
@@ -784,12 +834,12 @@ impl Inode for ProcFsSysKernelDir {
 
     fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
         match index {
-            0 => Ok(Some(DirEntry { name: ".".to_string(), kind: InodeKind::Dir, ino: 210 })),
-            1 => Ok(Some(DirEntry { name: "..".to_string(), kind: InodeKind::Dir, ino: 200 })),
-            2 => Ok(Some(DirEntry { name: "hostname".to_string(), kind: InodeKind::File, ino: 211 })),
-            3 => Ok(Some(DirEntry { name: "osrelease".to_string(), kind: InodeKind::File, ino: 212 })),
-            4 => Ok(Some(DirEntry { name: "ostype".to_string(), kind: InodeKind::File, ino: 213 })),
-            5 => Ok(Some(DirEntry { name: "version".to_string(), kind: InodeKind::File, ino: 214 })),
+            0 => Ok(Some(DirEntry { name: ".".to_string(), kind: InodeKind::Dir, ino: 210, meta: None})),
+            1 => Ok(Some(DirEntry { name: "..".to_string(), kind: InodeKind::Dir, ino: 200, meta: None})),
+            2 => Ok(Some(DirEntry { name: "hostname".to_string(), kind: InodeKind::File, ino: 211, meta: None})),
+            3 => Ok(Some(DirEntry { name: "osrelease".to_string(), kind: InodeKind::File, ino: 212, meta: None})),
+            4 => Ok(Some(DirEntry { name: "ostype".to_string(), kind: InodeKind::File, ino: 213, meta: None})),
+            5 => Ok(Some(DirEntry { name: "version".to_string(), kind: InodeKind::File, ino: 214, meta: None})),
             _ => Ok(None),
         }
     }
@@ -824,10 +874,10 @@ impl Inode for ProcFsSysVmDir {
 
     fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
         match index {
-            0 => Ok(Some(DirEntry { name: ".".to_string(), kind: InodeKind::Dir, ino: 220 })),
-            1 => Ok(Some(DirEntry { name: "..".to_string(), kind: InodeKind::Dir, ino: 200 })),
-            2 => Ok(Some(DirEntry { name: "free_ram".to_string(), kind: InodeKind::File, ino: 221 })),
-            3 => Ok(Some(DirEntry { name: "total_ram".to_string(), kind: InodeKind::File, ino: 222 })),
+            0 => Ok(Some(DirEntry { name: ".".to_string(), kind: InodeKind::Dir, ino: 220, meta: None})),
+            1 => Ok(Some(DirEntry { name: "..".to_string(), kind: InodeKind::Dir, ino: 200, meta: None})),
+            2 => Ok(Some(DirEntry { name: "free_ram".to_string(), kind: InodeKind::File, ino: 221, meta: None})),
+            3 => Ok(Some(DirEntry { name: "total_ram".to_string(), kind: InodeKind::File, ino: 222, meta: None})),
             _ => Ok(None),
         }
     }

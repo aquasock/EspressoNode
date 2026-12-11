@@ -545,27 +545,38 @@ impl Sftp {
                             let e = &entries[*pos];
                             *pos += 1;
                             taken += 1;
-                            // Stat each name so the size and modes are real. A
-                            // listing that reported size 0 for every file would
-                            // be exactly the kind of plausible-but-false output
-                            // this project has already had to remove once.
-                            let full = if dir.ends_with('/') {
-                                alloc::format!("{}{}", dir, e.name)
-                            } else {
-                                alloc::format!("{}/{}", dir, e.name)
-                            };
-                            let meta = match vfs::stat(&full) {
-                                Ok(m) => m,
-                                Err(_) => vfs::StatMeta {
-                                    ino: e.ino,
-                                    size: 0,
-                                    mode: kind_default_mode(e.kind),
-                                    kind: vfs::inode::kind_code(e.kind),
-                                    nlink: 1,
-                                    uid: 0,
-                                    gid: 0,
-                                    mtime: 0,
-                                },
+                            // Sizes and modes must be real: a listing that reported
+                            // size 0 for every file would be exactly the kind of
+                            // plausible-but-false output this project has already
+                            // had to remove once. Where the filesystem supplied the
+                            // metadata while reading the directory, use it; that is
+                            // the whole point of carrying it, because looking the
+                            // name up again re-scans the directory from its first
+                            // entry and made listing cost the square of its entry
+                            // count. Only a filesystem that did not supply it pays
+                            // for the lookup, and it gets exactly what it got before.
+                            let meta = match e.meta {
+                                Some(m) => m,
+                                None => {
+                                    let full = if dir.ends_with('/') {
+                                        alloc::format!("{}{}", dir, e.name)
+                                    } else {
+                                        alloc::format!("{}/{}", dir, e.name)
+                                    };
+                                    match vfs::stat(&full) {
+                                        Ok(m) => m,
+                                        Err(_) => vfs::StatMeta {
+                                            ino: e.ino,
+                                            size: 0,
+                                            mode: kind_default_mode(e.kind),
+                                            kind: vfs::inode::kind_code(e.kind),
+                                            nlink: 1,
+                                            uid: 0,
+                                            gid: 0,
+                                            mtime: 0,
+                                        },
+                                    }
+                                }
                             };
                             batch.push((e.name.clone(), meta));
                         }

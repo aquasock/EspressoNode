@@ -1742,10 +1742,31 @@ impl Inode for FatInode {
                 *self.scan.lock() = Some((index, off));
                 let clus = cluster_of(&entry);
                 let is_dir = attr & ATTR_DIRECTORY != 0;
+                // The same metadata `FatInode::meta` would produce, built from the
+                // entry already in hand. Every field is taken from the same sources
+                // that `meta` reads, so a listing and a `stat` of the same file
+                // cannot disagree: ino is the first cluster, size is the entry's
+                // size field and zero for a directory, and the mode comes from the
+                // kind. The one difference is a file this kernel is writing, whose
+                // in-memory size can run ahead of the directory entry until the
+                // entry is flushed; a listing reports what the directory says,
+                // which is the honest answer for a directory read.
+                let kind = if is_dir { InodeKind::Dir } else { InodeKind::File };
+                let meta = StatMeta {
+                    ino: clus as u64,
+                    size: if is_dir { 0 } else { size_of(&entry) },
+                    mode: default_mode(kind),
+                    kind: kind_code(kind),
+                    nlink: if is_dir { 2 } else { 1 },
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                };
                 return Ok(Some(DirEntry {
                     name,
-                    kind: if is_dir { InodeKind::Dir } else { InodeKind::File },
+                    kind,
                     ino: if clus == 0 { 1 } else { clus as u64 },
+                    meta: Some(meta),
                 }));
             }
             seen += 1;

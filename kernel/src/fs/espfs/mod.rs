@@ -518,6 +518,7 @@ impl FsState {
                         name: name.clone(),
                         kind,
                         ino: cino as u64,
+                        meta: None,
                     }))
                 }
                 None => Ok(None),

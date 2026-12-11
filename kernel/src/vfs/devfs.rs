@@ -80,6 +80,7 @@ impl Inode for DevRoot {
                 name: name.clone(),
                 kind: InodeKind::Device,
                 ino: (index as u64).saturating_add(1),
+                meta: None,
             })),
             None => Ok(None),
         }

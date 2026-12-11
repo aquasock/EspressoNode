@@ -540,6 +540,7 @@ pub fn readdir(path: &str) -> KResult<Vec<DirEntry>> {
                     name,
                     kind,
                     ino: 1,
+                    meta: None,
                 });
             }
         }

@@ -24,6 +24,22 @@ pub struct DirEntry {
     pub kind: InodeKind,
 
     pub ino: u64,
+
+    /// Full metadata for this entry, when the filesystem already had it while
+    /// reading the directory.
+    ///
+    /// Present so a listing does not have to look each name up a second time. On
+    /// FAT that second lookup re-scans the directory from its first entry to
+    /// resolve the name, so a listing cost the square of its own entry count: the
+    /// directory walk was made linear while the protocol layer above it stayed
+    /// quadratic, and forty entries took four seconds against a quarter of a
+    /// second on the console.
+    ///
+    /// `None` means the filesystem did not have the metadata at hand, and a caller
+    /// that needs it must fall back to a lookup. That fallback is deliberately not
+    /// replaced with a default, because a listing that reported size zero for
+    /// everything would be plausible and false.
+    pub meta: Option<StatMeta>,
 }
 
 pub const fn kind_code(kind: InodeKind) -> u8 {

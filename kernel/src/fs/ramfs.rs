@@ -234,6 +234,7 @@ impl Inode for RamNode {
                     name: name.clone(),
                     kind: node.kind,
                     ino: node.ino,
+                    meta: None,
                 })),
                 None => Ok(None),
             },

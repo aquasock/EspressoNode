@@ -954,3 +954,42 @@ The SFTP READDIR per-entry `vfs::stat` is now the largest algorithmic cost a use
 - User Test: NOT RUN
 
 ---
+## 31 COMMIT Unreleased 2026-12-10T17:52:10-07:00
+
+#### Coming From:
+
+Unreleased f6556d3
+
+#### Purpose:
+
+Remove the per-entry lookup from SFTP directory listings, which was the quadratic that remained above an already-linear directory walk.
+
+#### Outcome:
+
+The READDIR handler called `vfs::stat` for every entry so that sizes were real rather than zero, and each stat resolved the name by scanning the directory from its first entry, so a sixty-entry listing cost sixty scans of sixty entries in the protocol layer even though the walk beneath it had just been made linear. `DirEntry` now carries an optional `StatMeta`, which a filesystem fills in when it already holds those values at the moment it reads the directory; FAT does, since the entry in hand supplies the first cluster, the size field and the attributes. A caller that finds it absent falls back to the lookup it always did, so six filesystems are untouched in behaviour and FAT is exact. The design decision worth naming is that the field is optional rather than defaulted: substituting zero when a filesystem supplied nothing would make a listing report every file as empty, which is plausible, false, and the exact class of output this handler's own comment says the project has already had to remove once. The gain was measured: sixty entries over SFTP took 4.13 s before and 0.37 s after, about eleven times faster, and the sizes were checked to be real rather than zero, with the sixty files created at 100 to 159 bytes all listing at their true sizes. Fidelity of the fallback was verified rather than assumed, because most filesystems still pass nothing and a silent difference there would be invisible to a timing test: every entry of seven directories was compared between the listing and a direct `vfs::stat` of the same path, 323 entries in all, and not one disagreed. Two things went wrong in the mechanics and are worth recording. The first attempt to add the field patched the constructors by finding the next closing brace after each literal, which corrupted the single-line constructors in `procfs.rs`, dropping the closing brace and the separating comma; it was caught at the build, and the fix was to match braces properly and to revert the three files rather than patch the damage. The second was discoverable only by measuring something a test would not: `/proc` and `/` listed every size as zero, which looked like a regression until a direct `stat` of the same paths also returned zero, showing the fallback was exact and the zeros were pre-existing. Build PASS with 333 of 333 host tests, the console soak passed 2 of 2 runs at 200 of 200 sdbench passes, the test directory was removed and the card left at eight entries, and the image is 224 bytes larger than the previous one at 2270624 bytes with sha256 `2cd19aaf744bf52bafcee917dee5b70942d99697f7a136bedf3ff4edc0fb410a`. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 30 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds thirty-one entries, and confirmed the reference still holds 47 records with all 47 indexed and none SOURCED.
+
+#### Next Steps:
+
+The algorithmic work on this path is done: the write path, the directory walk and the listing above it are each linear now, and what remains is constant cost that is hardware, not code, at about 0.48 s per 32 KiB write and roughly 43 ms per directory entry at the conservative 4 MHz that `sd.rs` documents as the rate measured clean on this unit. Raising that clock is a characterisation exercise with a corruption risk and should not be done casually. The next behavioural fix is the large delete: it answers the client only after freeing the whole chain, so a 256 MiB removal runs about 64 s inside one request and is lost if the client gives up, even though the unpublish-before-free order already makes answering early safe. After that, the reconnect floor after a session closes remains open and is now well characterised -- the socket is provably listening, ping answers, and SYNs do not reach it -- so the next step there is to look outside it, and a second listener socket on port 22 is the bounded test. Also open: the compiled SSH credential in history at `a5d0161`, to be treated as disclosed until the operator decides on a rewrite; a non-root identity for the privilege paths; the configured SSID missing from scans; the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+- kernel/src/drivers/ssh/sftp.rs
+- kernel/src/fs/espfs/mod.rs
+- kernel/src/fs/fat32.rs
+- kernel/src/fs/littlefs/mod.rs
+- kernel/src/fs/procfs.rs
+- kernel/src/fs/ramfs.rs
+- kernel/src/fs/sysfs.rs
+- kernel/src/vfs/devfs.rs
+- kernel/src/vfs/inode.rs
+- kernel/src/vfs/mod.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
