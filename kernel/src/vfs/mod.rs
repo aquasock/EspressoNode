@@ -11,7 +11,7 @@ pub mod pipe;
 pub mod socket;
 
 pub use file::{Fd, OpenFile, OpenFlags, SeekFrom};
-pub use inode::{DirEntry, FileSystem, Inode, InodeKind, StatMeta, VfsError};
+pub use inode::{DirEntry, FileSystem, FsStat, Inode, InodeKind, StatMeta, VfsError};
 
 pub const LOCK_SH: u32 = 1;
 pub const LOCK_EX: u32 = 2;
@@ -724,6 +724,19 @@ pub fn clone_fd_table(parent_pid: Pid, child_pid: Pid) {
     if let Some(t) = parent_table {
         tables.insert(child_pid, t);
     }
+}
+
+/// Free, used and total space for the filesystem holding `path`.
+///
+/// Per-filesystem rather than per-path because that is what the numbers mean: a
+/// mount reports one volume, and every path on it reports the same thing. The
+/// filesystem is found by the same longest-prefix rule that resolves the path, so
+/// a query inside a subdirectory reports the volume that actually holds it rather
+/// than the root filesystem.
+pub fn statfs(path: &str) -> KResult<FsStat> {
+    let norm = mount::normalize(path)?;
+    let (fs, _rel) = mount::find_mount_and_rel(&norm)?;
+    Ok(fs.stat())
 }
 
 pub fn stat(path: &str) -> KResult<StatMeta> {

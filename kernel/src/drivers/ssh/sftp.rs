@@ -9,7 +9,8 @@
 //! What works: open, read, write, close; creating a file and re-uploading over an
 //! existing name (the client's CREAT, TRUNC and EXCL flags are honoured, and TRUNC
 //! empties first in the order `FS-009` requires); REMOVE, MKDIR, RMDIR, and
-//! RENAME within one directory; stat, lstat and readdir with real sizes.
+//! RENAME within one directory; stat, lstat and readdir with real sizes; and the
+//! `statvfs@openssh.com` extended request, so a client can show free space.
 //!
 //! What is refused, and why rather than by omission: APPEND needs the current
 //! length and a seek the protocol does not express the same way; RENAME across
@@ -56,6 +57,10 @@ const SSH_FXP_STAT: u8 = 17;
 const SSH_FXP_RENAME: u8 = 18;
 const SSH_FXP_READLINK: u8 = 19;
 const SSH_FXP_SYMLINK: u8 = 20;
+
+const SSH_FXP_EXTENDED: u8 = 200;
+
+const SSH_FXP_EXTENDED_REPLY: u8 = 201;
 
 const SSH_FXP_STATUS: u8 = 101;
 const SSH_FXP_HANDLE: u8 = 102;
@@ -793,6 +798,62 @@ impl Sftp {
                         w.put_u8(SSH_FXP_NAME).put_u32(req_id).put_u32(1);
                         w.put_string(target.as_bytes()).put_string(target.as_bytes());
                         w.put_u32(0);
+                        self.emit(w.as_slice());
+                    }
+                    Err(e) => self.status_for(req_id, e),
+                }
+            }
+
+            // The one extended request worth answering. A client asks for it to
+            // show free space, and without it FileZilla and OpenSSH's `df` both
+            // report a volume of unknown size -- which is what this server used to
+            // do, since nothing here handled EXTENDED at all and the catch-all
+            // below answered every extended request as unsupported.
+            SSH_FXP_EXTENDED => {
+                let name = match r.get_string() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        self.status(req_id, SSH_FX_BAD_MESSAGE, "malformed extended request");
+                        return Ok(());
+                    }
+                };
+                if name != b"statvfs@openssh.com" {
+                    self.status(req_id, SSH_FX_OP_UNSUPPORTED, "unsupported extended request");
+                    return Ok(());
+                }
+                let path = match r.get_string() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        self.status(req_id, SSH_FX_BAD_MESSAGE, "malformed extended request");
+                        return Ok(());
+                    }
+                };
+                let p = Self::absolute(&String::from_utf8_lossy(path));
+                match vfs::statfs(&p) {
+                    Ok(st) => {
+                        let unit = st.block_size.max(1) as u64;
+                        let blocks = st.total_bytes / unit;
+                        let bfree = st.total_bytes.saturating_sub(st.used_bytes) / unit;
+                        let mut w = crate::drivers::ssh::proto::Writer::new();
+                        w.put_u8(SSH_FXP_EXTENDED_REPLY).put_u32(req_id);
+                        // f_bsize, f_frsize: both the allocation unit, since FAT
+                        // allocates whole clusters and the two are the same thing
+                        // here.
+                        w.put_u64(unit).put_u64(unit);
+                        // f_blocks, f_bfree, f_bavail: bfree and bavail are equal
+                        // because nothing is reserved from anyone's point of view.
+                        w.put_u64(blocks).put_u64(bfree).put_u64(bfree);
+                        // f_files and friends: FAT has no inode table, so there is
+                        // no file count to report. Zero says unknown, which is
+                        // honest; a fabricated number would be worse.
+                        w.put_u64(0).put_u64(0).put_u64(0);
+                        // f_fsid: no stable volume identifier is exposed, so zero.
+                        w.put_u64(0);
+                        // f_flag: ST_RDONLY is 0x1. The volume is writable because
+                        // this server accepts writes, so the flag is clear.
+                        w.put_u64(0);
+                        // f_namemax: the longest name this filesystem accepts.
+                        w.put_u64(crate::vfs::mount::MAX_NAME_LEN as u64);
                         self.emit(w.as_slice());
                     }
                     Err(e) => self.status_for(req_id, e),

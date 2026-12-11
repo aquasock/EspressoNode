@@ -876,9 +876,25 @@ impl Fat32Inner {
 
     fn stat(&self) -> FsStat {
         let clus = self.cluster_bytes() as u64;
+        let total = self.geom.cluster_count as u64 * clus;
+        // The free count is read from the FSInfo sector rather than kept in
+        // memory, so it reflects what is on the card and agrees with what a peer
+        // checker reports. That matters because `used_bytes` used to be a
+        // hardcoded zero, which made every consumer report an empty volume.
+        //
+        // A volume whose summary is unreadable or marked unknown is reported as
+        // fully used rather than as free: under-reporting free space makes a
+        // client refuse a write it could have done, while over-reporting makes it
+        // start an upload that fails partway. The first is annoying and the second
+        // wastes the client's time and leaves a fragment behind.
+        let free = read_fsinfo_free_at(self.geom.volume_lba, self.geom.fsinfo_sector)
+            .ok()
+            .flatten()
+            .unwrap_or(0) as u64;
+        let free_bytes = (free * clus).min(total);
         FsStat {
-            total_bytes: self.geom.cluster_count as u64 * clus,
-            used_bytes: 0,
+            total_bytes: total,
+            used_bytes: total - free_bytes,
             block_size: self.cluster_bytes(),
         }
     }

@@ -1056,3 +1056,35 @@ Two proofs are outstanding and both need the power-cut rig: the queue lost mid-d
 - User Test: NOT RUN
 
 ---
+## 34 COMMIT Unreleased 2026-12-10T20:07:40-07:00
+
+#### Coming From:
+
+Unreleased 63c619b
+
+#### Purpose:
+
+Report free space so a client can show it, which required both a missing protocol request and a filesystem field that was hardcoded to zero.
+
+#### Outcome:
+
+Two separate gaps produced one symptom. The filesystem's `stat` returned `used_bytes: 0` unconditionally, so every consumer reported a volume with nothing on it, and the SFTP handler had no `EXTENDED` arm at all, so the `statvfs@openssh.com` request a client uses to draw free space was answered as unsupported by the catch-all and the client showed a volume of unknown size regardless of what the filesystem could compute. Both are fixed: `Fat32::stat` now reads the FSInfo sector and reports used bytes as total minus free, and the handler answers the extended request with the eleven fields the extension defines. The FSInfo figure is read on each query rather than cached, so the answer reflects what is on the card and cannot drift from the field the write path credits while a peer checker reads that same field. The numbers agree with the checker exactly rather than approximately: the card reported `f_bsize` 32768, `f_blocks` 3905252 and `f_bfree` 3905143, which are the cluster size, total clusters and free clusters that fsck.fat prints for the same volume, and a query on a subdirectory returned the same volume, which shows the longest-prefix resolution picks the filesystem that actually holds the path. That the figure tracks reality rather than repeating a cached value was checked by changing reality: writing 2 MiB moved the free count down by exactly 64 clusters, 2 MiB over the 32 KiB cluster, and deleting the file returned it to its starting value. Three answers are deliberately uninformative rather than invented. The inode counts are zero because FAT has no inode table, and a fabricated number would be the plausible-but-false output this project has had to remove once already. The volume identifier is zero because no stable one is exposed. And an unreadable or unknown summary reports the volume as fully used rather than fully free, because under-reporting makes a client refuse a write it could have completed while over-reporting makes it begin an upload that fails partway and leaves a fragment. The fix reached two consumers without touching either: `df` reads the same `used_bytes` through the mount table, so it now reports the card as 124968064 one-kilobyte blocks with 3488 in use, which against 109 live clusters is the same information in different units. Two mistakes in my own testing are worth recording, both of the kind that would have produced a confident wrong conclusion: the first client script sent the extended request's arguments in the wrong order and reported "unsupported extended request", which looked like a server bug and was the test's; and the second read `f_frsize` where it meant `f_bfree`, so a free count that never moved appeared to show a frozen value, when re-reading the correct field showed it changing by exactly 64. Build PASS with 333 of 333 host tests, the console soak passed 2 of 2 runs at 200 of 200 sdbench passes, the test files were removed and the card left at eight entries, and the image is 2273680 bytes with sha256 `cce69671320e3a50f800a6cd6e5e68396499ef32dcd802cfaf003e8accfe6053`. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 33 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds thirty-four entries, and confirmed the reference gained one record, `FS-017`, taking it to 50 with all 50 indexed and none SOURCED.
+
+#### Next Steps:
+
+The SD path has no known defect left that a user would feel. What remains is deliberate refusal rather than breakage: APPEND, which needs the current length and a seek the protocol does not express the same way; cross-directory rename, which would add a second interruption window to an operation that already has one; and SETSTAT and FSETSTAT, which have no meaning on FAT. The constant cost is hardware rather than code, about 0.48 s per 32 KiB write and 43 ms per directory entry at the conservative 4 MHz that `sd.rs` documents as the rate measured clean on this unit, and raising it is a characterisation exercise with a corruption risk that needs a tested backup path first. Two proofs are outstanding and both need the power-cut rig: the deferred free queue lost mid-drain, which is designed to leave orphaned clusters and has never been observed, and the overwrite window recorded as unobserved in `FS-015`. Beyond the card, the reconnect floor after a session closes is the oldest open defect and the best characterised -- the socket is provably listening, ping answers, and SYNs do not reach it -- so the next step is outside it, and a second listener on port 22 is the bounded test. Also open: the compiled SSH credential in history at `a5d0161`, to be treated as disclosed until the operator decides on a rewrite; a non-root identity for the privilege paths; the configured SSID missing from scans; the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7, which only the operator may change.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+- kernel/src/drivers/ssh/sftp.rs
+- kernel/src/fs/fat32.rs
+- kernel/src/vfs/mod.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
