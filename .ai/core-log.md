@@ -1469,3 +1469,33 @@ The node now answers `ping`, `echo` and a telemetry request from a graphical cli
 - User Test: PASS
 
 ---
+
+## 46 COMMIT Unreleased 2026-12-11T15:22:30-07:00
+
+#### Coming From:
+
+Unreleased 1eb56b0
+
+#### Purpose:
+
+Identify every device on the I2C bus, after a question about what is fitted exposed that four parts answer while only two were named.
+
+#### Outcome:
+
+All four devices on the bus are now identified, and the answer includes the negative that matters: there is no real-time clock. `BRD-005` previously named only the two parts that had drivers, which left 0x10 and 0x44 as bare addresses and made an RTC on this bus plausible enough to be worth checking -- and the whole SNTP clock path in `kernel/src/drivers/ntp.rs` rests on the opposite. The bus carries a BMP581 at 0x47 and an LIS3MDL at 0x1c, both driven by `kernel/src/drivers/sensors.rs`, an SHT4x temperature and humidity sensor at 0x44, and a GNSS receiver at 0x10. The SHT4x was confirmed by its behaviour rather than by an address guess: a bare read is refused with EIO, which is a command-driven part and not a register file, and a soft reset `0x94` followed by a high-precision measurement `0xFD` returned `66 c6 6f 54 77 8a`, whose two CRC-8 checks both verify under the 0x31 polynomial and which decodes to 25.26 degrees C and 35.24 percent relative humidity. That figure sits within half a degree of the BMP581's simultaneous 25.74, which is two independent parts agreeing rather than one agreeing with itself. The receiver at 0x10 streams NMEA, read as `$GLGSA,A,1,,,,,,,,,,,,,*1E` and `$GPGSV,1,1,00*7...`, where a GSA fix type of 1 means no fix and GSV reports zero satellites in view, which is what an antenna indoors should say. Build N/A for the firmware because no kernel code changed, 421 of 421 host tests including nine new ones over the SHT4x CRC and conversions and the two NMEA sentence shapes, and the image on the board is unchanged from entry 45 at sha256 `e97cfafdc468651098e4b23adccaea16ec4151da9cf423e88ad6db17be15a1cc`. Two things belong with this cycle. The test written for the GSV sentence failed on its first run because the capture was a 32-octet read and the checksum runs into the last field, so the assertion was corrected to strip it -- the sentence was right and the test was not. And the `BRD-005` record had been accurate but incomplete since 2026-12-09, claiming as it did that no sensor driver existed; it now states what is driven, what is not, and that the SHT4x would add humidity, which the BMP581 cannot measure and which Sideband has a sensor id for. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 45 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-six entries against the hundred allowed, and checked the revised `BRD-005` record, that the index and the record list agree at 73 lines each in the same order, and that no record is SOURCED.
+
+#### Next Steps:
+
+Adding the SHT4x to telemetry is the smallest useful step this identification unlocks: `SID_HUMIDITY` is 0x08 in Sideband's registry and the BMP581 cannot supply it, so the map currently has a gap that a fitted part could fill, and the driver pattern is already established in `kernel/src/drivers/sensors.rs` down to the CRC verification. After that the GNSS receiver is the larger piece and has two distinct payoffs: position in `FIELD_TELEMETRY` under `SID_LOCATION`, and a hardware time source, though a receiver with no fix tells no time, which is why the SNTP path stays regardless. Neither should be started before checking whether the antenna is connected, since the observed zero satellites in view is consistent with a receiver that is working correctly indoors and says nothing yet about whether it can ever get a fix. Two operational facts from entry 45 stand unchanged and are worth acting on rather than re-reading: a DHCP reservation on 10.10.0.37, because Sideband's `forward_ip` is fixed and discovery fails silently when the lease moves, and that only one process may bind port 4242. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---

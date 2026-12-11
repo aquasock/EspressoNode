@@ -824,5 +824,75 @@ class TestLxmfSourceField(unittest.TestCase):
         self.assertNotEqual(src, ident)
 
 
+class TestSht4x(unittest.TestCase):
+    """The SHT4x reply: two measurements, each with its own CRC-8.
+
+    Captured from the board after a soft reset (0x94) and a high-precision
+    measurement (0xFD): 66 c6 6f 54 77 8a. Temperature is the first pair and
+    humidity the second, each followed by a CRC whose polynomial is 0x31 with an
+    initial value of 0xFF.
+    """
+
+    REPLY = bytes.fromhex("66c66f54778a")
+
+    def crc8(self, data):
+        crc = 0xFF
+        for b in data:
+            crc ^= b
+            for _ in range(8):
+                crc = ((crc << 1) ^ 0x31) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+        return crc
+
+    def test_temperature_crc(self):
+        self.assertEqual(self.crc8(self.REPLY[0:2]), self.REPLY[2])
+
+    def test_humidity_crc(self):
+        self.assertEqual(self.crc8(self.REPLY[3:5]), self.REPLY[5])
+
+    def test_temperature_conversion(self):
+        # -45 + 175 * raw / 65535
+        raw = (self.REPLY[0] << 8) | self.REPLY[1]
+        self.assertAlmostEqual(-45 + 175 * raw / 65535, 25.26, places=2)
+
+    def test_humidity_conversion(self):
+        # -6 + 125 * raw / 65535
+        raw = (self.REPLY[3] << 8) | self.REPLY[4]
+        self.assertAlmostEqual(-6 + 125 * raw / 65535, 35.24, places=2)
+
+    def test_cross_checks_against_the_bmp581(self):
+        # Two independent parts read within half a degree, which is a real check
+        # rather than the same sensor agreeing with itself.
+        t_sht = -45 + 175 * (((self.REPLY[0] << 8) | self.REPLY[1]) / 65535)
+        self.assertLess(abs(t_sht - 25.74), 0.6)
+
+    def test_a_corrupted_octet_fails_its_crc(self):
+        bad = bytearray(self.REPLY)
+        bad[1] ^= 0x01
+        self.assertNotEqual(self.crc8(bad[0:2]), bad[2])
+
+
+class TestGnssNmea(unittest.TestCase):
+    """The receiver at 0x10 streams NMEA; these are the two sentences observed."""
+
+    def test_gsa_fix_type_zero_or_one_is_no_fix(self):
+        # $GLGSA,A,1,,,,*1E -- field 2 is the fix type, 1 meaning no fix.
+        sentence = "$GLGSA,A,1,,,,,,,,,,,,,*1E"
+        fields = sentence.split(",")
+        self.assertEqual(fields[2], "1")
+
+    def test_gsv_reports_satellites_in_view(self):
+        # $GPGSV,1,1,00*7... -- field 3 is the total in view. The capture is a
+        # 32-octet read, so the checksum runs into the last field; strip it.
+        sentence = "$GPGSV,1,1,00*7"
+        field = sentence.split(",")[3].split("*")[0]
+        self.assertEqual(field, "00")
+
+    def test_a_sentence_starts_with_a_dollar_and_carries_a_checksum(self):
+        s = "$GLGSA,A,1,,,,,,,,,,,,,*1E"
+        self.assertTrue(s.startswith("$"))
+        self.assertIn("*", s)
+        self.assertEqual(len(s.split("*")[1]), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
