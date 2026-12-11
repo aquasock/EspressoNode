@@ -3,6 +3,10 @@
 use esp_hal::rng::Rng;
 use rand_core::{CryptoRng, RngCore};
 
+/// `Copy` es necesario porque `announce()` del crate de Reticulum toma el RNG
+/// por valor (`R: CryptoRngCore + Copy`); `esp_hal::rng::Rng` es un handle sin
+/// estado y ya es `Copy`, así que derivarlo aquí no cambia nada del generador.
+#[derive(Clone, Copy)]
 pub struct HwRng(pub Rng);
 
 impl HwRng {

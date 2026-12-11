@@ -699,6 +699,9 @@ impl Inode for ProcFsNetDir {
         if name == "diag" {
             return Ok(Arc::new(ProcFsFile::NetDiag));
         }
+        if name == "rns" {
+            return Ok(Arc::new(ProcFsFile::NetRns));
+        }
         Err(KError::NotFound)
     }
 
@@ -756,6 +759,14 @@ impl Inode for ProcFsNetDir {
                 name: "diag".to_string(),
                 kind: InodeKind::File,
                 ino: 105,
+                meta: None,
+            }));
+        }
+        if index == 7 {
+            return Ok(Some(DirEntry {
+                name: "rns".to_string(),
+                kind: InodeKind::File,
+                ino: 106,
                 meta: None,
             }));
         }
@@ -896,6 +907,7 @@ enum ProcFsFile {
     NetDev,
     NetRoute,
     NetDiag,
+    NetRns,
     Dmesg,
     Version,
     CpuInfo,
@@ -1216,6 +1228,7 @@ type         : rng\n"
             ProcFsFile::NetArp => crate::drivers::netinfo::render_arp(),
             ProcFsFile::NetDev => crate::drivers::netinfo::render_dev(),
             ProcFsFile::NetDiag => crate::drivers::netdiag::render(),
+            ProcFsFile::NetRns => crate::drivers::rns::render(),
             ProcFsFile::NetRoute => crate::drivers::netinfo::render_route(),
             ProcFsFile::LoadAvg => {
                 let pt = crate::scheduler::process::PROCESS_TABLE.lock();
@@ -1497,6 +1510,18 @@ ble0 16384 1 - Live 0x403aa000\n"
                 let s = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
                 if s.trim() == "clear" {
                     crate::coredump::clear()?;
+                    Ok(buf.len())
+                } else {
+                    Err(KError::InvalidArgument)
+                }
+            }
+            ProcFsFile::NetRns => {
+                if crate::scheduler::process::caller_creds().0 != 0 {
+                    return Err(KError::PermissionDenied);
+                }
+                let s = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
+                if s.trim() == "announce" {
+                    crate::drivers::rns::trigger_announce()?;
                     Ok(buf.len())
                 } else {
                     Err(KError::InvalidArgument)

@@ -2,6 +2,7 @@
 name = "espressoos-kernel"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "kernel"
@@ -151,6 +152,27 @@ zeroize       = { version = "1",    default-features = false, features = ["deriv
 # Traits RngCore/CryptoRng que necesitan las dalek. 0.6 (NO 0.9/0.10). La feature
 # `getrandom` está OFF por defecto; con default-features=false NO aparece.
 rand_core     = { version = "0.6",  default-features = false }
+
+# --- Reticulum (drivers::rns): identidad, destino, announce y paquetes ------
+# `reticulum-rs-core` es el núcleo de Reticulum en Rust y SÍ es `no_std` con
+# `default-features = false, features = ["alloc"]` (su `std` por defecto trae
+# getrandom, rusqlite y tokio, que este árbol no puede enlazar). Verificado en
+# este entorno: compila para `xtensa-esp32s3-none-elf` con el `build-std` de
+# `.cargo/config.toml`, y `getrandom`/`libc`/`atomicwrites` NO entran en el
+# grafo activo.
+#
+# LICENCIA: el crate es `EPL-2.0 OR GPL-2.0-or-later`. Este proyecto toma la
+# rama GPL y distribuye el conjunto bajo GPL-3.0-or-later (ver LICENSE y
+# THIRD_PARTY.md). No se asume ninguna obligación de EPL-2.0.
+#
+# SOLO núcleo: NO hay Transport, Link, Resource ni interfaces en este crate
+# (viven en `reticulum-rs-transport`, que es std+tokio+rusqlite). Esas capas se
+# implementan aquí en `drivers::rns`.
+#
+# `std` provee reloj y persistencia; en `no_std` la hora entra por
+# `ratchets::set_time_override`, que hay que instalar ANTES de anunciar o
+# `announce()` devuelve `RnsError::TimeSourceUnavailable`.
+reticulum-rs-core = { version = "0.17.0", default-features = false, features = ["alloc"] }
 
 # ----------------------------------------------------------------------------
 # NO añadidas a propósito (evitar dependencias sin usar o que romperían el build):

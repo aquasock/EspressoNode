@@ -1149,3 +1149,49 @@ The next cycle should settle hardware against software before any more driver wo
 - User Test: FAIL
 
 ---
+
+## 37 COMMIT Unreleased 2026-12-11T08:08:11-07:00
+
+#### Coming From:
+
+Unreleased 1022829
+
+#### Purpose:
+
+Bring Reticulum to EspressoNode, relicensing the project to GPL-3.0-or-later to do it, and build the wire-format half of a node that a foreign daemon can recognise.
+
+#### Outcome:
+
+The project is now GPL-3.0-or-later and carries the first half of a Reticulum node, built on `reticulum-rs-core` 0.17.0 after the other Rust implementations were ruled out by building them rather than by reading their descriptions. `LICENSE` was replaced with GPL-3, `THIRD_PARTY.md` preserves the upstream EspressoOS MIT notice verbatim as that licence requires and records the election of the crate's `GPL-2.0-or-later` arm over its EPL-2.0 one, and the `license` field was set in the workspace and every member crate that has one; `reticulum` 0.1.0 and `reticulum-sdk` 2.3.13 were rejected because both are std-only with tokio, tonic or getrandom, and `reticulum-rs-transport`, which holds the transport and link layers, depends on rusqlite and tokio, so the new `kernel/src/drivers/rns/` implements the protocol above the crate rather than importing it. The driver loads or generates a 64-byte identity, keeps it in NVS sector 0xB000 because 0x9000 belongs to `wifi_store` and 0xA000 to `host_key_store`, persists it with a magic and checksum record so a half-written key is discarded rather than used, builds and round-trips an announce, publishes `/proc/net/rns`, and exposes `echo announce > /proc/net/rns`; `ident` and `dest` are separate labelled fields because the T-Watch port printed one as the other and burned a cycle on an announce that had been on the wire all along. The clock is load-bearing: `ratchets::set_time_override` is reinstalled on every announce, and the boot announce is deferred below 2020-01-01 rather than emitting a formally valid packet with a 1970 timestamp, which is reported in `/proc/net/rns` instead of hidden. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 351 of 351 host tests including 18 new ones in `tools/tests/rns_tests.py`, and the image is 2329280 bytes with sha256 `0cea91ae221c9421bd42f234d21aa6a7ab1aeae70e857b3ff87867145f331716`, written at 0x20000 with esptool reporting `Hash of data verified`. On hardware the board generated and saved an identity, reported `dest 9b8c333faf166559285571508c3a1161 ident 08eb8e85dfa718aa5aaaa45d0be6577d`, deferred its announce at 9 s since boot, and after a reboot and a reflash reported the same pair with `persisted: yes`, so the record survives both; after `sntp 216.239.35.0` the `rns announce` command rebuilt a 167-byte packet with `last_announce_secs` matching the time just set. The wire format was not taken on trust: with one fixed key, `reticulum-rs-core` and the Python reference RNS 1.5.7 were compared and agreed on the identity hash, the name hash and the destination hash, the announce came to 167 bytes which is the length the T-Watch log recorded on the wire, and its Ed25519 signature verified over destination, public key, name hash and random blob with a plain implementation and failed when the destination was altered by one bit; the board's own pair was then checked against the same derivation and matched. One defect was introduced and caught by hardware testing rather than by reading: `rns announce` compared the write's return against the literal 5 instead of the length of `announce`, so it reported a refusal for a request that had succeeded, and it was fixed, rebuilt and reflashed. Nothing is transmitted yet by design, so the crate's compatibility claim remains unproven by a foreign daemon; the operator tested the console commands and accepted the cycle. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 36 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds thirty-seven entries against the hundred allowed, and checked the four new reference records, that the index and the record list agree at 56 lines each in the same order with no record id repeated, that section 7 no longer claims FS-009 is unverified when entry 27 had already settled it, and that the index lines for FS-006 and FS-007 were moved to follow FS-017, which is where section 5 places those two records and where the index had not.
+
+#### Next Steps:
+
+Implement the transport half: the announce table for deduplication, the path table mapping a destination hash to an interface, hops and age, path requests for unknown hashes, and a UDP interface on 255.255.255.255:4242, all pumped from the net task loop rather than a new task because only the net task may reach the Wi-Fi blob. The acceptance test is a real `rnsd` on the host listing the board in its path table at one hop, with an explicit `UDPInterface` on 4242 carrying `forward_ip` and `forward_port`, since without those two the daemon raises and silently transmits nothing; the destination hash to look for is reported by `rns` and must not be confused with the identity hash. Two interface questions should be settled before the transport is written rather than after: whether `QueuedDevice` carries a broadcast ethernet frame at all, and whether a smoltcp UDP socket bound to a specific endpoint receives `255.255.255.255` or has to bind 0.0.0.0. Beyond Reticulum, the queue is unchanged: the panel is still dark after entry 36 and its next step is the TinyDesk A/B that distinguishes hardware from software, the SSH reconnect floor after a session closes is still characterised but unexplained, the compiled credential in history at `a5d0161` still awaits the operator's decision, and the workflow text in `.ai/core.md` still names a T Watch Ultra and numbers two steps 7.
+
+#### Files Modified:
+
+- Cargo.lock
+- Cargo.toml
+- LICENSE
+- README.md
+- THIRD_PARTY.md
+- bootloader/Cargo.toml
+- kernel/Cargo.toml
+- kernel/build.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/ssh/crypto_rng.rs
+- kernel/src/fs/procfs.rs
+- kernel/src/main.rs
+- tools/tests/rns_tests.py
+- userland/apps/Cargo.toml
+- userland/apps/src/bin/rns.rs
+- userland/libc/Cargo.toml
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

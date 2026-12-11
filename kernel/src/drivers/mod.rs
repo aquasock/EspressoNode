@@ -12,6 +12,7 @@ pub mod panel;
 pub mod passwd;
 pub mod power;
 pub mod pwm;
+pub mod rns;
 pub mod sd;
 pub mod spi;
 pub mod ssh;

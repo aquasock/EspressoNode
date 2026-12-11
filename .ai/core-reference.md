@@ -72,6 +72,10 @@ rules:
   name: "SSH transport"
   description: "The connection-protocol contract the server implements, and the terminal disciplines that must not be applied to binary channel data."
 
+- topic_id: RNS
+  name: "Reticulum"
+  description: "The node's wire format and the Rust crate it is built on: hash derivations, announce layout, and what that crate does and does not provide."
+
 - topic_id: TOL
   name: "Toolchain"
   description: "cargo and the esp Rust toolchain, espflash, esptool, and the build and flash recipe."
@@ -134,6 +138,10 @@ rules:
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 | Why must a full flash dump never be committed | `TOL-005` |
 | Why do GPIO writes not need MCU_SEL set on this part | `API-011`, `BRD-002` |
+| How is a Reticulum identity and destination hash derived | `RNS-002` |
+| Why is the node's announce 167 bytes, and what is in it | `RNS-003` |
+| Can a Rust Reticulum crate be linked into this `no_std` kernel | `RNS-001` |
+| Why does the build fail inside the userland step with a rust-src error | `TOL-006` |
 
 ---
 
@@ -167,8 +175,6 @@ SSH-005: "RFC 4253 section 7.1 selects the first algorithm on the CLIENT's name-
 API-010: "An SSH reassembly buffer must hold at least one whole packet, because a receiver cannot consume a partial packet and will stop reading once its buffer is full, so a limit smaller than the largest packet a peer may send deadlocks that connection with the TCP receive buffer full"
 FS-004: "FAT has no journal, so write order is the only crash safety: a chain and its data must be on the card before the directory entry that publishes the file, which makes an interruption cost orphaned clusters -- reclaimed by fsck -- instead of a directory entry pointing into free space, which a PC would cross-link with later allocations"
 FS-005: "In FAT32 the clean-shutdown flag is bit 31 of the FAT entry for cluster 1, alongside a hard-error bit at bit 30: cleared means the volume was not unmounted cleanly and a checker should verify it, and Linux's vfat driver clears it on an rw mount and restores it on unmount, so a mounted card reads as dirty"
-FS-006: "Uniqueness in a FAT directory is a property of the 11-byte 8.3 name, not the long name: two long names that differ only past the point where the short name is truncated reduce to the same 8.3 name, and a directory then holds two entries with identical short names, which fsck reports as a duplicate directory entry and resolves by renaming one to FSCK0000.000"
-FS-007: "FSInfo records a free-cluster count at offset 488 of the sector named in BPB_FSInfo, behind the lead signature 0x41615252 and the structure signature 0x61417272 at offset 484; 0xFFFFFFFF means unknown, and a writer that allocates without decrementing it leaves a summary that every checker reports as wrong"
 FS-008: "BPB_FSInfo is a sector number relative to the START OF THE VOLUME, not to the first FAT, so it is added to the partition LBA; adding it to the FAT LBA instead reads a sector inside FAT1, whose contents will not carry the FSInfo signatures, and a signature-guarded update then silently does nothing"
 FS-009: "Deletion in FAT is the mirror of creation: the directory entry must be unpublished before its chain is freed, because the reverse order leaves an entry naming clusters the FAT calls free, which a later allocation hands to another file, whereas the safe order costs only orphaned clusters that a checker reclaims"
 FS-010: "A FAT directory owns a cluster like a file does, and its entry must name that cluster; it begins with two 11-byte entries, dot pointing at itself and dot-dot at its parent, where a child of the root stores zero rather than the root's cluster number because the root has no parent entry"
@@ -179,11 +185,13 @@ FS-014: "fsck.fat -a does not free an orphaned cluster chain, it salvages it int
 FS-015: "Truncating a file must write the empty state into the directory entry before freeing the old chain, because the entry write is what makes the file a valid empty file, and an interruption between the two steps must leave a complete empty file plus an unreferenced chain rather than an entry naming clusters the FAT already calls free"
 FS-016: "A deletion may answer the client after unpublishing the name and release the chain afterwards, because the name is what makes the data reachable and its removal is the whole of what the client asked for; freeing the clusters is bookkeeping that can be done in slices between other work, and a slice interrupted at any point leaves clusters marked used but unreferenced, which a checker reclaims"
 FS-017: "Free space must be read from the volume's own summary sector rather than from anything cached in memory, so that what the filesystem reports to a client agrees with what a peer checker reports for the same card; and a summary that cannot be read must be reported as a full volume rather than an empty one, because under-reporting free space only refuses work that might have succeeded while over-reporting starts work that will fail"
+FS-006: "Uniqueness in a FAT directory is a property of the 11-byte 8.3 name, not the long name: two long names that differ only past the point where the short name is truncated reduce to the same 8.3 name, and a directory then holds two entries with identical short names, which fsck reports as a duplicate directory entry and resolves by renaming one to FSCK0000.000"
+FS-007: "FSInfo records a free-cluster count at offset 488 of the sector named in BPB_FSInfo, behind the lead signature 0x41615252 and the structure signature 0x61417272 at offset 484; 0xFFFFFFFF means unknown, and a writer that allocates without decrementing it leaves a summary that every checker reports as wrong"
 TOL-001: "The image is built with cargo against the esp Rust toolchain and flashed by saving a full image with espflash and writing it at 0x20000 with esptool, because espflash cannot drive the native USB port itself"
 TOL-002: "The esp toolchain's rust-src is pruned and cannot build a std-using component, which is worked around with a full nightly rust-src at ~/esp-rust/esp-os, and the build must be pointed at that rustc"
 TOL-003: "A userland binary must be named in the APPS list in kernel/build.rs, which rebuilds and embeds it into the espfs image at kernel build time, so a new binary that is not listed never reaches the board"
 TOL-004: "The ESP32-S3's built-in USB-JTAG lets openocd-esp32 and xtensa-esp32s3-elf-gdb halt a running or frozen board and backtrace it against the kernel ELF, with no external probe"
-TOL-005: "A full 16 MiB flash dump must stay out of version control because the image contains the NVS partition, which holds the Wi-Fi credentials and the persisted SSH host key seed, so committing one publishes material SECURITY.md exists to keep private; .gitignore excludes backups/ for exactly that reason, and the dump is made and verified locally instead"
+TOL-005: "A full 16 MiB flash dump must stay out of version control because the image contains the NVS partition, which holds the Wi-Fi credentials, the persisted SSH host key seed and now the Reticulum private key, so committing one publishes material SECURITY.md exists to keep private; .gitignore excludes backups/ for exactly that reason, and the dump is made and verified locally instead"
 API-001: "This kernel's Mutex disables interrupts for the whole lifetime of the guard, so any code path that blocks, sleeps or waits on another task while holding one deadlocks with interrupts off"
 API-002: "esp-wifi executes parts of itself on heap-allocated stacks that this scheduler does not own, so a timer tick landing there produces a hardware frame whose stack pointer belongs to no task"
 API-003: "esp-wifi waits for a contended blob mutex or semaphore by spinning on yield_task, which raises a level-3 software interrupt; with interrupts masked the owning Wi-Fi task can never run, so the caller spins forever and the whole board freezes"
@@ -194,6 +202,10 @@ API-007: "smoltcp publishes its address list and route table through ip_addrs, r
 API-008: "A syscall handler cannot wait: sys_yield only sets need_resched and the actual switch happens at syscall exit in __exception, while calling yield_now from inside a handler would re-enter dispatch, so blocking belongs in libc where each retry is a separate syscall that returns normally"
 API-009: "smoltcp refuses to send on a UDP socket whose own endpoint port is still zero, returning SendError::Unaddressable from send() regardless of buffer space, so an unbound UDP socket cannot transmit and can_send() being true means nothing for it"
 API-011: "On this board a GPIO pad drives with IO_MUX MCU_SEL=0 as long as the GPIO-matrix OUT_SEL is 128 and the pad is enabled, so forcing MCU_SEL=1 is unnecessary; esp-hal declaring GPIO_FUNCTION as AlternateFunction::_1 for ESP32-S3 does not make that write mandatory"
+RNS-001: "reticulum-rs-core 0.17.0 is the only Rust Reticulum crate that links into this kernel: its lib is named rns_core and it is no_std with default-features = false and alloc, where the std feature pulls getrandom and rand_core/std; it carries packet, identity, destination and the cryptographic primitives only, and Transport, Link, Resource and interfaces live in reticulum-rs-transport, which is std + tokio + rusqlite"
+RNS-002: "A Reticulum identity hash is SHA-256 of the 64-byte public key truncated to 16 bytes; a name hash is SHA-256 of the dotted app name and aspects truncated to 10; and the destination hash is SHA-256 of name hash followed by identity hash truncated to 16, so the destination is not the identity and the two must never be reported under one label"
+RNS-003: "A Reticulum single-destination announce is 167 bytes: a 2-byte header of flags and hops, the 16-byte destination hash, a 1-byte context, and a 148-byte payload of the 64-byte public key, 10-byte name hash, 10-byte random blob and 64-byte signature; the signature covers destination followed by public key, name hash and random blob, and the random blob's last five bytes are a big-endian unix timestamp that orders announce freshness"
+TOL-006: "kernel/build.rs shells out to `cargo` for each userland binary, so the esp toolchain's own cargo must come first on PATH; if the rustup shim resolves instead the nested build fails to load the pruned rust-src and reports a missing rust-src manifest for std, which reads as a dependency problem rather than a PATH one"
 ```
 
 ---
@@ -962,6 +974,66 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "Measurement on this bench 2026-12-11 (core-log entry 36)"
   verification: "Confirmed by reading the pads back through the IO_MUX registers and the GPIO enable and output latches on hardware. GPIO 7 reported MCU_SEL=0 throughout while the card mounted and read all eight entries. GPIO 18, 17 and 10 reported MCU_SEL=0 with OUT_SEL=128 and EN=1 once configured, and their latches moved with the driver. Setting MCU_SEL=1 changed none of that and did not alter the panel, so the change was reverted and gpio::configure is unchanged."
 
+- record_id: RNS-001
+  kind: EXTERNAL
+  topic_id: RNS
+  title: "reticulum-rs-core is the only linkable Rust Reticulum crate, and it stops at the wire format"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "Of the Reticulum implementations published to crates.io, only reticulum-rs-core 0.17.0 can be linked into this kernel. Its library target is named rns_core rather than reticulum_rs_core, and it declares `#![cfg_attr(not(feature = \"std\"), no_std)]`, so `default-features = false, features = [\"alloc\"]` builds for bare metal; its default `std` feature is what pulls getrandom and rand_core/std. It contains packet, identity, destination, hash, ratchets and the cryptographic primitives, and nothing else: Transport, Link, Resource, receipt and every interface live in reticulum-rs-transport, whose default `storage` feature depends on rusqlite and whose runtime is tokio. The `reticulum` 0.1.0 crate is std-only (tokio full, tonic, prost, getrandom), and `reticulum-sdk` 2.3.13 is likewise std, with getrandom 0.4, libc, bzip2 and tokio."
+  consequence: "The kernel takes the core crate for identity, destination and packet serialisation, and implements transport, the announce table, the path table and the UDP interface itself in kernel/src/drivers/rns. Two consequences follow for any future agent. First, \"wire compatible\" cannot be established by inspection, because the crate ships no transport to compare against: the only accepted evidence is a foreign daemon. Second, the crate's licence is EPL-2.0 OR GPL-2.0-or-later and this project elects the GPL arm, so the combined work is GPL-3.0-or-later through the \"or later\" clause and carries no EPL obligation (see THIRD_PARTY.md)."
+  sources:
+    - "reticulum-rs-core 0.17.0 Cargo.toml and src/lib.rs: the `rns_core` lib name, the no_std cfg_attr, and the std feature list"
+    - "reticulum-rs-transport 0.17.0 Cargo.toml: the rusqlite storage feature and the tokio dependency"
+    - "reticulum 0.1.0 and reticulum-sdk 2.3.13 Cargo.toml manifests, read on this bench with cargo info"
+    - "kernel/Cargo.toml: the pinned dependency and its comment; kernel/src/drivers/rns/mod.rs"
+    - "Measurement on this bench 2026-12-11 (core-log entry 37)"
+  verification: "Confirmed by building rather than by reading descriptions. A probe crate depending on reticulum-rs-core with default-features = false and alloc compiled for xtensa-esp32s3-none-elf under this project's build-std configuration, and `cargo tree -i` showed getrandom, libc and atomicwrites absent from the active graph even though they appear in Cargo.lock for other feature sets. The same dependency is in the shipped kernel, which builds and runs on the board."
+
+- record_id: RNS-002
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A destination hash is derived from a name hash and the identity hash, and is not the identity hash"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "Reticulum derives three hashes that are easy to confuse. The identity hash is SHA-256 of the 64-octet public key (the 32-octet X25519 key followed by the 32-octet Ed25519 key) truncated to 16 octets. The name hash is SHA-256 of the dotted full name, app name then a period then the aspects, truncated to 10 octets. The destination hash is SHA-256 of the name hash followed by the identity hash, truncated to 16 octets. A destination is therefore addressed by a value that depends on both the key pair and the name it was registered under."
+  consequence: "kernel/src/drivers/rns reports the two 16-octet values as separate fields, `ident` and `dest`, and never substitutes one for the other. This is not cosmetic: the T-Watch port printed the identity hash under the label `dest`, which made a working announce look like it was never sent and cost that project a full diagnostic cycle before a host-side recomputation showed the announce had been on the wire all along. The practical rule is that a self-report proves nothing: the figure has to be recomputed independently, from the identity hash, before it is trusted. Changing either the app name or the aspects changes the node's address."
+  sources:
+    - "RNS 1.5.7 (Python reference implementation) installed on this bench: Identity.from_bytes(...).hash and Destination(..., \"espressonode\", \"node\").hexhash"
+    - "reticulum-rs-core 0.17.0 src/identity.rs and src/destination_parts/create_address_hash.rs: the identity and destination hash derivations"
+    - "kernel/src/drivers/rns/mod.rs: APP_NAME, APP_ASPECTS, and the ident/dest split in render()"
+    - "Measurement on this bench 2026-12-11 (core-log entry 37)"
+  verification: "Confirmed three ways against one fixed key pair. reticulum-rs-core reported ident 47e7259bcb200efa46cfc0587b63a844 and dest 03877467a9f98f573c69ccb49b76a916. RNS 1.5.7 reported the same identity hash for the same key bytes, and computing SHA-256 of the 64-octet public key truncated to 16 reproduced it; computing SHA-256 of the name hash for espressonode.node followed by that identity hash truncated to 16 reproduced the destination. The same cross-check was then repeated on the board's own generated pair, ident 08eb8e85dfa718aa5aaaa45d0be6577d to dest 9b8c333faf166559285571508c3a1161, and matched. tools/tests/rns_tests.py pins both derivations as host tests."
+
+- record_id: RNS-003
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A single-destination announce is 167 bytes and its signature covers four fields"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "A Reticulum announce for a single destination is 167 octets on the wire. Two header octets carry the packet type in the low bits of the first, with hops in the second; the announce type is 1 and a freshly built packet has hops 0. Then come the 16-octet destination hash and one context octet, and then a 148-octet payload: the 64-octet public key, the 10-octet name hash, a 10-octet random blob, and a 64-octet Ed25519 signature. The signature is over the destination hash followed by the public key, the name hash and the random blob, in that order. The random blob is 5 random octets followed by a 5-octet big-endian unix timestamp, which is what orders announce freshness between peers."
+  consequence: "The timestamp is why the clock is load-bearing rather than incidental: an announce built with an unset clock is formally valid and carries a 1970 timestamp, which a peer discards on freshness grounds. reticulum-rs-core refuses to build one at all in a no_std build until ratchets::set_time_override has been called, and that value is a constant rather than a callback, so it must be reinstalled as time advances. kernel/src/drivers/rns therefore defers its boot announce below 2020-01-01 instead of emitting a plausible-looking packet, and reports the deferral in /proc/net/rns rather than staying silent. The size is also a useful check on its own: 167 matched the packet length the T-Watch port recorded on the wire."
+  sources:
+    - "RNS 1.5.7 on this bench: the announce payload layout and the signed-field order"
+    - "reticulum-rs-core 0.17.0 src/destination_parts/module_core.rs: announce(), including the 5 random plus 5 timestamp layout and the TimeSourceUnavailable error"
+    - "kernel/src/drivers/rns/mod.rs: announce_packet, MIN_PLAUSIBLE_EPOCH_SECS and refresh_clock"
+    - "Measurement on this bench 2026-12-11 (core-log entry 37)"
+  verification: "Confirmed on a captured announce and on the board. The captured packet was 167 octets with flags 1, hops 0, the computed destination in the destination field, a 148-octet payload whose name hash equalled SHA-256 of espressonode.node truncated to 10, and a timestamp field of 1800000000 as injected. Its signature verified with a plain Ed25519 implementation over destination, public key, name hash and random blob, and failed when the destination was altered by one bit, so the field order is established by the check rather than assumed. On the board, /proc/net/rns reported last_announce_size 167 after `rns announce`, with last_announce_secs matching the time sntp had just set. tools/tests/rns_tests.py pins the layout, the timestamp offset and the signature verification."
+
+- record_id: TOL-006
+  kind: TOOLCHAIN
+  topic_id: TOL
+  title: "The nested userland build needs the esp toolchain's cargo first on PATH"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "kernel/build.rs invokes `cargo build --release --bin <name>` with current_dir set to userland/ once per binary in the APPS list. That nested invocation resolves `cargo` through PATH, not through the RUSTC the outer build was given, so whichever cargo is found there decides the toolchain for every userland binary."
+  consequence: "When the rustup shim resolves first, the nested build fails while loading the workspace and reports that it cannot read a rust-src manifest for `std` under the pruned esp toolchain. The message reads like a dependency or rust-src problem and is really a PATH ordering one, which cost a build cycle here. The working environment is ~/esp-rust/esp-os/bin ahead of ~/.cargo/bin, RUSTC set to ~/esp-rust/esp-os/bin/rustc, and the xtensa GCC bin directory for esp-13.2.0_20240530 on PATH as well, because the userland link needs xtensa-esp32s3-elf-gcc."
+  sources:
+    - "kernel/build.rs: the Command::new(\"cargo\") loop over APPS with current_dir(&uland)"
+    - "userland/.cargo/config.toml: build-std for the userland workspace"
+    - "Measurement on this bench 2026-12-11 (core-log entry 37)"
+  verification: "Confirmed by the failure and then the cure in the same session: with only RUSTC set, the nested build panicked with the rust-src manifest error, and with ~/esp-rust/esp-os/bin first on PATH the same command completed and produced an image. The GCC requirement surfaced separately as `linker xtensa-esp32s3-elf-gcc not found` and was cleared by adding the Espressif toolchain bin directory."
+
 ```
 
 ---
@@ -991,7 +1063,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - Keep build results, failures, rationale, and chronology in `core-log.md`; cite a log entry number in `verification` instead of repeating it. An image's size and hash are log material, not reference material.
 - Do not add speculative records for topics that have not been looked up. An unanswered question stays out of this file until a source answers it.
 - Keep this file current rather than historical: when a record's source is replaced by a newer document or tool version, or its fact changes, revise the record in place and let git and `core-log.md` carry the history (section 1).
-- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. FS-009 is the only one left: FS-001, FS-003 and FS-004 were confirmed on 2026-12-10 by a power-cut test and a fragmentation test (core-log entry 22), and SSH-001 by the channel-window measurement in entry 13.
+- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. No record is SOURCED at present: FS-001, FS-003 and FS-004 were confirmed on 2026-12-10 by a power-cut test and a fragmentation test (core-log entry 22), SSH-001 by the channel-window measurement in entry 13, and FS-009 by the interrupted deletion in entry 27.
 - A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
 
 ```yaml

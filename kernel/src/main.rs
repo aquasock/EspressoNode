@@ -393,6 +393,12 @@ fn main() -> ! {
         Err(e) => println!("[kernel] warning: could not create heartbeat: {:?}", e),
     }
 
+    // Nodo Reticulum: identidad y announce. Va ANTES de ceder `peripherals.RNG`
+    // a la pila Wi-Fi porque `drivers::rns` toma su propio handle de RNG con
+    // `steal` (fuente sin estado, no colisiona). No necesita red todavía: este
+    // ciclo solo construye y valida el paquete.
+    drivers::rns::init();
+
     drivers::wifi::provide_peripherals(
         peripherals.TIMG0,
         peripherals.RNG,

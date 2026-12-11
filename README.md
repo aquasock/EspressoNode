@@ -2,7 +2,7 @@
 
 [![Rust Version](https://img.shields.io/badge/Rust-Xtensa%20(esp)-orange?logo=rust)](https://github.com/esp-rs/rust)
 [![Target Platform](https://img.shields.io/badge/Platform-ESP32--S3--WROOM--1--N16R8-blue?logo=espressif)](https://www.espressif.com/en/products/socs/esp32-s3)
-[![License](https://img.shields.io/badge/License-MIT)](LICENSE)
+[![License](https://img.shields.io/badge/License-GPLv3-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Interactive%20shell%20%2B%20WiFi%20%2B%20SSH%20on%20hardware-brightgreen)](#2-status--running-on-hardware)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/JorgeGBeltre/EspressoOS)
 
@@ -764,7 +764,7 @@ EspressoOS/
 ├── Cargo.lock               # Cargo workspace lockfile
 ├── Cargo.toml               # Main Cargo workspace manifest
 ├── espflash.toml            # Flash size (16MB) and partition table configuration
-├── LICENSE                  # Project MIT License
+├── LICENSE                  # GNU GPL v3 (see THIRD_PARTY.md for notices)
 ├── partitions.csv           # 16 MB flash partition layout table
 └── rust-toolchain.toml      # Toolchain configuration (esp channel)
 ```
@@ -1122,7 +1122,10 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
 
 ## License
 
-Licensed under the **MIT License**. See [LICENSE](LICENSE).
+Licensed under the **GNU General Public License, version 3 or later**. See
+[LICENSE](LICENSE). Third-party notices, including the MIT licence of the
+upstream EspressoOS project this tree is forked from, are in
+[THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Contact
 
