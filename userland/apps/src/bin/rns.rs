@@ -17,6 +17,10 @@ fn usage() {
     println!("       rns announce          announce the node destination");
     println!("       rns lxmf-announce     announce the lxmf.delivery destination");
     println!("       rns reply <text>      message the last peer that wrote to us");
+    println!("       rns allow <hash> [uid]  permit a peer identity (32 hex)");
+    println!("       rns disallow <hash>     withdraw a peer");
+    println!("       rns allow-open          permit every peer (deliberate)");
+    println!("       rns allow-clear         permit nobody");
     println!("       rns                   show node, link and LXMF state");
     println!("       Write commands need root and a set clock.");
 }
@@ -54,6 +58,42 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         if opt == "lxmf-announce" {
             return write_cmd(b"lxmf-announce");
         }
+        if opt == "allow" {
+            if argc < 3 {
+                println!("rns: allow needs a 32-hex identity hash");
+                return 2;
+            }
+            let hash = unsafe { arg(argv, 2) };
+            let mut line = [0u8; 64];
+            let head = b"allow ";
+            let mut n = head.len();
+            line[..n].copy_from_slice(head);
+            if n + hash.len() > line.len() { println!("rns: hash too long"); return 2; }
+            line[n..n + hash.len()].copy_from_slice(hash.as_bytes());
+            n += hash.len();
+            if argc >= 4 {
+                let uid = unsafe { arg(argv, 3) };
+                line[n] = b' '; n += 1;
+                if n + uid.len() > line.len() { println!("rns: uid too long"); return 2; }
+                line[n..n + uid.len()].copy_from_slice(uid.as_bytes());
+                n += uid.len();
+            }
+            return write_cmd(&line[..n]);
+        }
+        if opt == "disallow" {
+            if argc < 3 { println!("rns: disallow needs a hash"); return 2; }
+            let hash = unsafe { arg(argv, 2) };
+            let mut line = [0u8; 64];
+            let head = b"disallow ";
+            let mut n = head.len();
+            line[..n].copy_from_slice(head);
+            if n + hash.len() > line.len() { println!("rns: hash too long"); return 2; }
+            line[n..n + hash.len()].copy_from_slice(hash.as_bytes());
+            n += hash.len();
+            return write_cmd(&line[..n]);
+        }
+        if opt == "allow-open" { return write_cmd(b"allow-open"); }
+        if opt == "allow-clear" { return write_cmd(b"allow-clear"); }
         if opt == "reply" {
             if argc < 3 {
                 println!("rns: reply needs a message");

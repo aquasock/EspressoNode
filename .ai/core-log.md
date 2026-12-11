@@ -1569,3 +1569,38 @@ The clock is now settled: it takes the receiver's time at boot with no network, 
 - User Test: NOT RUN
 
 ---
+
+## 49 COMMIT Unreleased 2026-12-11T16:01:03-07:00
+
+#### Coming From:
+
+Unreleased 2c5b5b6
+
+#### Purpose:
+
+Decide and implement who may talk to this node, after the operator asked whether Reticulum-forwarded commands need the same authorisation TinyNode built, and an audit showed telemetry answering any reachable peer.
+
+#### Outcome:
+
+The node now authorises before it answers, and it fails closed. `kernel/src/drivers/rns/allow.rs` holds one decision in three states -- closed when nothing is stored, open only when an operator asks, and a list of identity hashes each carrying a uid -- and `lxmf::finish_message` consults it before reading anything out of a message, so a refused peer gets no reply, no stored content and no confirmation the node is present. The gap it closes was real rather than theoretical: before this, any peer who could reach the node and encrypt to it received temperature, pressure, magnetic field, RAM and uptime for the asking, and a fix is about to add location to that list. The distinction that makes it necessary is that a Reticulum signature proves an identity and never a permission, since anyone can mint a keypair and announce; that is exactly what the T-Watch's own note says, and its list was read rather than reinvented. Two differences from that precedent are deliberate. It fails closed where the T-Watch fails open, because there the absent list had to mean "everyone" for compatibility with builds that predated it, and this project has no such history, so a fresh flash is quiet and the serial console is the way in. And entries carry a uid, so authorisation reuses the privilege separation the kernel already enforces instead of inventing a second model, though nothing the node answers today is privileged enough for the uid to be load-bearing yet. Control is by `rns allow <hash> [uid]`, `rns disallow <hash>`, `rns allow-open` and `rns allow-clear`, or the same words written to `/proc/net/rns`, persisted in NVS sector 4 at 0xC000 behind a magic, a version and a checksum. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 452 of 452 host tests including eleven new ones over the three states, the fail-closed default, the checksum and the hex parser, and the image is 2417360 bytes with sha256 `d5c8245521ad14c7f106baaae69c719b2710a48a1d5c200d365adf5dc62a3d8e`, written at 0x20000 with a verified hash. On hardware a fresh board read `allow_mode: closed` with no entries, `rns allow` moved it to `allow_mode: list` with the entry and uid 1000 shown, a reset brought it back with the entry intact, and `rns disallow` returned it to closed. The shell itself is deliberately not built: every interface this node has is UDP over the same Wi-Fi that already serves SSH with accounts, PBKDF2 and uid guards, so a second shell over Reticulum would add a weaker door onto the same room and no reachability at all, and the case for one arrives only with a transport that is not IP. The operator has not exercised the gate from Sideband, so User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 48 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-nine entries against the hundred allowed, and checked the new reference record, that the index and the record list agree at 75 lines each in the same order with no duplicate id, that every record carries all six required keys, and that no record is SOURCED.
+
+#### Next Steps:
+
+The operator should send the node a message from Sideband and expect silence, then read `allow_last_refused` from `/proc/net/rns` -- the refusal records the hash so a locked-out operator can see what to allow rather than being told nothing -- and add it with `rns allow <hash>`, after which replies resume. That round trip is the acceptance test this cycle could not run, because the probe could not bind port 4242 while Sideband held it. Two consequences of failing closed deserve attention. Every peer that worked before this change now needs an entry, so the first flash of it looks like a regression until the list is populated, and that is the honest cost of the default. And the uid in each entry is currently reported but not enforced, so the day a request can do something privileged the enforcement has to be written at that call site rather than assumed from the table. The shell remains a decision rather than a task: if a non-IP transport arrives, rnsh's shape applies -- a second destination under the app name `rnsh`, execution deferred out of the receive callback so the net task never blocks -- and it should reuse this list rather than adding a second one, which is the mistake the T-Watch note explicitly warns against. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/allow.rs
+- kernel/src/drivers/rns/lxmf.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/fs/procfs.rs
+- tools/tests/rns_tests.py
+- userland/apps/src/bin/rns.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

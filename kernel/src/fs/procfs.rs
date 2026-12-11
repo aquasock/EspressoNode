@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use esp_println::println;
+
 use crate::prelude::*;
 use crate::vfs::inode::{DirEntry, FileSystem, FsStat, Inode, InodeKind};
 use alloc::string::ToString;
@@ -1530,6 +1532,31 @@ ble0 16384 1 - Live 0x403aa000\n"
                 } else if let Some(text) = s.strip_prefix("reply ") {
                     crate::drivers::rns::lxmf::reply_last(text)?;
                     Ok(buf.len())
+                } else if let Some(rest) = s.strip_prefix("allow ") {
+                    // "allow <32-hex identity> [uid]", "allow-open", "allow-close".
+                    let mut it = rest.split_whitespace();
+                    let hash = it.next().ok_or(KError::InvalidArgument)?;
+                    let uid = match it.next() {
+                        Some(u) => u.parse::<u32>().map_err(|_| KError::InvalidArgument)?,
+                        // Conventionally unprivileged. Nothing this node answers
+                        // today needs privilege, so the default cannot quietly
+                        // grant more than telemetry.
+                        None => 1000,
+                    };
+                    let ident = parse_hex16(hash)?;
+                    crate::drivers::rns::allow::add(ident, uid)?;
+                    Ok(buf.len())
+                } else if let Some(hash) = s.strip_prefix("disallow ") {
+                    let ident = parse_hex16(hash.trim())?;
+                    crate::drivers::rns::allow::remove(&ident)?;
+                    Ok(buf.len())
+                } else if s == "allow-open" {
+                    crate::drivers::rns::allow::set_open(true)?;
+                    println!("[allow] OPEN: every peer allowed by operator request");
+                    Ok(buf.len())
+                } else if s == "allow-clear" {
+                    crate::drivers::rns::allow::clear()?;
+                    Ok(buf.len())
                 } else {
                     Err(KError::InvalidArgument)
                 }
@@ -1537,4 +1564,20 @@ ble0 16384 1 - Live 0x403aa000\n"
             _ => Err(KError::NotSupported),
         }
     }
+}
+
+/// Parses 32 lowercase-or-uppercase hex characters into a 16-octet identity.
+/// Strict about length and digits: an allowlist entry that silently parses to
+/// the wrong identity would grant the wrong peer.
+fn parse_hex16(s: &str) -> KResult<[u8; 16]> {
+    if s.len() != 32 {
+        return Err(KError::InvalidArgument);
+    }
+    let mut out = [0u8; 16];
+    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
+        let hi = (chunk[0] as char).to_digit(16).ok_or(KError::InvalidArgument)?;
+        let lo = (chunk[1] as char).to_digit(16).ok_or(KError::InvalidArgument)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
 }

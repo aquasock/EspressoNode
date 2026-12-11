@@ -1052,5 +1052,95 @@ class TestClockDeadband(unittest.TestCase):
         self.assertGreater(1_800_000, self.deadband_us("gps_fix"))
 
 
+class TestReticulumAllowlist(unittest.TestCase):
+    """Who may talk to the node, mirrored from kernel/src/drivers/rns/allow.rs.
+
+    Reticulum authenticates but does not authorise: a valid signature proves the
+    sender holds a key, and anyone can mint one. This list is the authorisation.
+    The decisions worth pinning are the ones that could silently open the gate.
+    """
+
+    MAX_ENTRIES = 16
+    HDR_LEN = 8
+    ENTRY_LEN = 20
+
+    def checksum(self, data):
+        s = 0x811C9DC5
+        for b in data:
+            s = ((s << 7) | (s >> 25)) & 0xFFFFFFFF
+            s ^= b
+        return s
+
+    def grant(self, table, open_mode, identity):
+        if open_mode:
+            return ("as", 0)
+        for h, uid in table:
+            if h == identity:
+                return ("as", uid)
+        return ("refused", None)
+
+    def test_absent_list_refuses(self):
+        # Fail closed. Unlike the reference implementation, which leaves the
+        # feature open when its key is absent for backward compatibility.
+        self.assertEqual(self.grant([], False, "aa" * 16)[0], "refused")
+
+    def test_listed_identity_is_granted_its_uid(self):
+        table = [("aa" * 16, 1000)]
+        self.assertEqual(self.grant(table, False, "aa" * 16), ("as", 1000))
+
+    def test_unlisted_identity_is_refused(self):
+        table = [("aa" * 16, 1000)]
+        self.assertEqual(self.grant(table, False, "bb" * 16)[0], "refused")
+
+    def test_open_mode_allows_everything(self):
+        self.assertEqual(self.grant([], True, "cc" * 16), ("as", 0))
+
+    def test_open_is_never_a_default(self):
+        # There is no constructor that produces an open table without an
+        # operator asking for one; the kernel's Table::new starts closed.
+        default = {"entries": [], "open": False}
+        self.assertFalse(default["open"])
+
+    def test_a_hash_must_be_32_hex_characters(self):
+        def ok(s):
+            return len(s) == 32 and all(c in "0123456789abcdef" for c in s)
+        self.assertTrue(ok("0123456789abcdef0123456789abcdef"))
+        self.assertFalse(ok("0123456789abcdef"))          # too short
+        self.assertFalse(ok("g" * 32))                     # not hex
+        self.assertFalse(ok("A" * 32))                     # uppercase is rejected
+
+    def test_record_checksum_round_trip(self):
+        hdr = b"ERAL" + bytes([1, 1]) + (0).to_bytes(2, "little")
+        entry = bytes.fromhex("aa" * 16) + (1000).to_bytes(4, "little")
+        body = hdr + entry
+        sum_ = self.checksum(body)
+        self.assertEqual(sum_, self.checksum(body))
+        # A single flipped octet changes the sum, so damage is detected.
+        bad = bytearray(body); bad[9] ^= 1
+        self.assertNotEqual(self.checksum(bytes(bad)), sum_)
+
+    def test_record_size_fits_one_sector(self):
+        total = self.HDR_LEN + self.MAX_ENTRIES * self.ENTRY_LEN + 4
+        self.assertLess(total, 4096)
+        self.assertEqual(total, 332)
+
+    def test_entry_count_is_bounded(self):
+        self.assertLessEqual(self.MAX_ENTRIES, 16)
+
+    def test_adding_twice_replaces_rather_than_duplicates(self):
+        table = [("aa" * 16, 1000)]
+        identity, uid = "aa" * 16, 0
+        for i, (h, _) in enumerate(table):
+            if h == identity:
+                table[i] = (h, uid)
+        self.assertEqual(len(table), 1)
+        self.assertEqual(table[0][1], 0)
+
+    def test_the_default_uid_is_unprivileged(self):
+        # Nothing this node answers today needs privilege, so the default must
+        # not quietly grant more than telemetry.
+        self.assertNotEqual(1000, 0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

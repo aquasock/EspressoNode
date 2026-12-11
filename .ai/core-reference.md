@@ -237,6 +237,7 @@ RNS-014: "A client asks for telemetry through FIELD_COMMANDS (0x09), a list of s
 RNS-015: "A reply needs the sender's identity public key only if it goes out as an opportunistic packet; answering over the link the peer opened needs no key at all, because the link already carries a derived key, so a client that connects and sends without announcing is answerable on that link"
 RNS-016: "A client wires its reply callback only after it receives the delivery proof, in a backchannel step that sends LINKIDENTIFY (context 0xFB) before registering the callback, so a reply sent earlier is decrypted correctly and then dropped because nothing is listening"
 RNS-017: "An LXMF message names its source by the sender's delivery address, not its identity hash: both are 16 octets from the same key pair and differ in value, and a client resolves the sender by what it finds in that field, so an identity hash there gives a reply that arrives, parses and cannot be attributed"
+RNS-018: "A Reticulum signature proves an identity, never a permission: anyone can mint a keypair and announce, so authorisation is a separate decision the node must make, and this project fails closed with no list meaning nobody where the T-Watch list fails open when absent for backward compatibility"
 TOL-007: "Wall time on this board is uptime plus an anchor plus a slew in progress, and only drivers/clock.rs may move it: sources rank GpsFix over Ntp over GpsRtc over Unset, a lower rank never overwrites a higher one, corrections never jump backwards, small ones are slewed over a bounded window and large forward ones are stepped"
 DEV-006: "The BMP581 answers at I2C 0x47 with chip id 0x50; chip id is register 0x01, OSR_CONFIG 0x36 carries osr_t bits 2:0, osr_p bits 5:3 and press_en bit 6, ODR_CONFIG 0x37 carries odr_sel bits 6:2 and pwr_mode bits 1:0, and the data registers are temperature at 0x1D and pressure at 0x20, each three octets transmitted XLSB first so the most significant byte arrives last"
 API-013: "A boot step that runs longer than the watchdog timeout must feed it, because the RTC watchdog fires at 10 s and reboots the board; the espfs format loop erases roughly a thousand sectors and sits ahead of the first feed in the boot sequence, so without a feed inside the loop a board that needs to format boot-loops forever"
@@ -1303,6 +1304,23 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/rns/lxmf.rs: address(), and the source field in pack_message"
     - "Measurement on this bench 2026-12-11 (core-log entry 45)"
   verification: "Found by the operator reading the source address in the client, and confirmed on the wire afterwards. A probe that sends ping and inspects the reply reports content pong (re: probe), source_hash cf9410107ffdb40cfd2531f168025440 against the expected value, and signature_validated True; before the fix the same probe parsed the same reply with 08eb8e85 in that field. tools/tests/rns_tests.py pins that the delivery address differs from the identity hash and that this board's pair derives one from the other, so a future change that collapses them fails a test rather than a conversation.
+
+- record_id: RNS-018
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "Authentication is not authorisation, and the node fails closed"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "A Reticulum message carries an Ed25519 signature over its contents, which proves the sender holds a private key and nothing else. Any party can generate a keypair, announce a destination and send, so a verified signature is evidence of identity rather than of welcome. Authorisation is therefore a decision the receiving node makes, and it cannot be derived from the protocol. kernel/src/drivers/rns/allow.rs holds that decision in one place with three states: closed when nothing is stored or nothing valid parses, open only when an operator sets it explicitly, and a list of identity hashes each carrying a uid."
+  consequence: "The gate is checked per message rather than per link, so a link cannot outlive its authority: a peer authorised when it opened a link is re-checked when it sends. Refusal happens before anything is read out of the message and before any state is kept from it, because answering an unvetted peer at all would confirm the node is present. A peer that never announced publishes no public key, so it has no identity this node can recognise and is refused by the same lookup that would have skipped its reply -- unknown is not the same as trusted. This project fails closed where the T-Watch fails open: there the absence of the list meant every peer was allowed, because builds before it had no list and the change had to be compatible; here a fresh flash is quiet and the serial console is the way in. Entries carry a uid so authorisation reuses the kernel's privilege separation, though nothing this node answers today is privileged, so the uid is carried and reported rather than enforced."
+  sources:
+    - "tinydesk-twatch ports/twatchultra/main/reti.cpp: the s_allow table, allow_init, identity_allowed, and the note that Reticulum proves who connected while nothing decides whether that identity is welcome"
+    - "tinydesk-twatch ports/twatchultra/main/rnshd.cpp: the per-message enforcement point and its refusal path"
+    - "kernel/src/drivers/rns/allow.rs: Grant, permits, add, remove, set_open and the NVS record"
+    - "kernel/src/drivers/rns/lxmf.rs: authorise, and its call at the top of finish_message"
+    - "Measurement on this bench 2026-12-11 (core-log entry 49)"
+  verification: "Confirmed on hardware. A freshly flashed board reports `allow_mode: closed` and `allow_entries: 0`, so an unlisted peer is refused by default; adding an identity with `rns allow` moves it to `allow_mode: list` with the entry and its uid shown, and that survives a reset with the entry intact; `rns disallow` returns it to closed with no entries. The storage checksum has a host test that flips one octet and expects detection, and the 32-hex parser is tested against short, non-hex and uppercase input, because an entry that parsed to the wrong identity would grant the wrong peer."
+
 
 - record_id: TOL-007
   kind: TOOLCHAIN

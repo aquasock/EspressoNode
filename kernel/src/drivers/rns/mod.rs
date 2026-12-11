@@ -18,6 +18,7 @@
 //! en lugar de usar una marca de tiempo cero, que corrompería el orden de
 //! frescura. `PACKET_HOPS`/frescura se construyen sobre segundos unix.
 
+pub mod allow;
 pub mod link;
 pub mod lxmf;
 pub mod msgpack;
@@ -415,6 +416,7 @@ pub fn render() -> String {
     drop(st);
 
     out.push_str(&transport::render_stats());
+    out.push_str(&allow::render());
     out.push_str(&link::render());
     out.push_str(&lxmf::render());
     out.push_str(&crate::drivers::clock::render());

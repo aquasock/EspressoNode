@@ -145,6 +145,7 @@ struct LxmfState {
     messages_rx: u32,
     messages_rx_bad: u32,
     duplicates: u32,
+    refused: u32,
     replies_tx: u32,
     telemetry_tx: u32,
     last_title: String,
@@ -165,6 +166,7 @@ impl LxmfState {
             messages_rx: 0,
             messages_rx_bad: 0,
             duplicates: 0,
+            refused: 0,
             replies_tx: 0,
             telemetry_tx: 0,
             last_title: String::new(),
@@ -601,6 +603,23 @@ fn message_is_duplicate(id: [u8; 32]) -> bool {
     false
 }
 
+/// What the sender of this message is permitted, resolved through the identity
+/// hash of the public key it announced.
+///
+/// A peer that never announced has no public key on file and therefore no
+/// identity this node can recognise, which is a refusal rather than a default
+/// allow. This is the same lookup the reply path already needs, so authorisation
+/// costs nothing extra and cannot disagree with addressing.
+fn authorise(source: &[u8; HASH_LEN]) -> Option<u32> {
+    let pubkey = super::transport::peer_pubkey(source)?;
+    let ident = &super::transport::full_hash_pub(&pubkey)[..HASH_LEN];
+    let ident: [u8; HASH_LEN] = ident.try_into().ok()?;
+    match super::allow::permits(&ident) {
+        super::allow::Grant::As(uid) => Some(uid),
+        super::allow::Grant::Refused => None,
+    }
+}
+
 /// Records an accepted message, then builds a reply to its sender.
 fn finish_message(msg: Message, id: [u8; 32], ret: Return) -> Option<Vec<u8>> {
     if message_is_duplicate(id) {
@@ -608,6 +627,16 @@ fn finish_message(msg: Message, id: [u8; 32], ret: Return) -> Option<Vec<u8>> {
         st.duplicates = st.duplicates.saturating_add(1);
         return None;
     }
+
+    // Authorisation is decided before anything is read out of the message and
+    // before any state is kept from it. A refused peer gets no reply, no
+    // counter of "last content", and no entry in the message table: answering
+    // an unvetted peer at all would confirm the node is here.
+    let Some(_uid) = authorise(&msg.source) else {
+        let mut st = STATE.lock();
+        st.refused = st.refused.saturating_add(1);
+        return None;
+    };
 
     let title = String::from_utf8_lossy(&msg.title).into_owned();
     let content = String::from_utf8_lossy(&msg.content).into_owned();
@@ -1073,13 +1102,14 @@ pub fn pump() -> Vec<Vec<u8>> {
 pub fn render() -> String {
     let st = STATE.lock();
     let mut out = alloc::format!(
-        "lxmf_display_name: {}\nlxmf_delivery: {}\nlxmf_announced: {}\nlxmf_messages_rx: {}\nlxmf_messages_rx_bad: {}\nlxmf_duplicates: {}\nlxmf_replies_tx: {}\nlxmf_telemetry_tx: {}\n",
+        "lxmf_display_name: {}\nlxmf_delivery: {}\nlxmf_announced: {}\nlxmf_messages_rx: {}\nlxmf_messages_rx_bad: {}\nlxmf_duplicates: {}\nlxmf_refused: {}\nlxmf_replies_tx: {}\nlxmf_telemetry_tx: {}\n",
         DISPLAY_NAME,
         if st.have_delivery { hex(&st.delivery) } else { String::from("-") },
         announced(),
         st.messages_rx,
         st.messages_rx_bad,
         st.duplicates,
+        st.refused,
         st.replies_tx,
         st.telemetry_tx,
     );
