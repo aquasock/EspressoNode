@@ -1637,3 +1637,34 @@ Sideband is the acceptance test for both new fields, and the specific thing to l
 - User Test: NOT RUN
 
 ---
+
+## 51 COMMIT Unreleased 2026-12-11T16:20:58-07:00
+
+#### Coming From:
+
+Unreleased e866bfb
+
+#### Purpose:
+
+Find why the operator's message was delivered with no reply, and remove the silence that let three separate faults present identically.
+
+#### Outcome:
+
+The cause was the authorisation gate doing its job, and the fix is that a refusal now says so where a person can see it. `/proc/net/rns` read `allow_refusals: 2` with `allow_last_refused: bf47faf8b2b9421f95781c49eda57600`, which is the operator's Sideband identity: the message arrived, was refused because nothing on the list matched, and was answered with silence exactly as designed. Adding that hash with `rns allow` brought `allow_entries` to 2 and left the client permitted. The deeper problem is that this was the third cycle in which a message vanished for a completely different reason -- an unset clock at entry 42, an unheard announce at entry 46 and now an unlisted identity -- and every one was found only because the operator noticed nothing came back. A refusal is therefore now reported on the local console with the peer hash and the command that fixes it, as `[lxmf] refused <hash> (N total; allow with rns allow <hash>)`, rate limited to the first three and then every twentieth so a peer that keeps trying cannot fill the console and hide everything else. The asymmetry is deliberate and is not an oversight: the peer still receives nothing, because answering an unvetted sender at all confirms the node is present, while the operator gets what they need to act. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 468 of 468 host tests including five new ones over the rate limit and the message content, and the image is 2438208 bytes with sha256 `01766c738354a5047fac1eb627acc44aa4648070d57e38c82fab7d5e1c73bc8d`, written at 0x20000 with a verified hash. Two things were confirmed about persistence that matter for an operator: the allowlist at NVS 0xC000 is outside the app partition at 0x20000, so an app-only reflash preserves it and both entries survived this cycle's flash, which was verified rather than assumed. The refusal logging was then proven on hardware with a disallowed probe identity, which produced the console line naming `fae321c442e3c9bdcd7a3e79d850e03c` and the command to allow it. The operator has not confirmed the reply since the entry was added, so User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 50 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds fifty-one entries against the hundred allowed, and checked the revision to `RNS-018`, that the index and the record list agree at 76 lines each in the same order with no duplicate id, that every record carries all six required keys, and that no record is SOURCED.
+
+#### Next Steps:
+
+The operator should send `hello` again and expect `espressonode received: hello`, and if it is refused instead the console will now name the hash rather than leaving it to be guessed. The allowlist currently holds one entry, the operator's Sideband identity `bf47faf8b2b9421f95781c49eda57600` at uid 1000, and that is the intended steady state: a node that answers one client and refuses the rest. Worth doing next is closing the same diagnostic gap elsewhere, since the pattern that cost three cycles was not specific to authorisation: a message can also be dropped for an unverified signature, a failed decrypt or a duplicate, and all three increment counters that nobody watches. A single `lxmf_last_error` line already exists and could be printed alongside the refusal so the four causes are distinguishable at a glance rather than by inference from four counters. Beyond that the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/lxmf.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

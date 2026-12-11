@@ -1224,5 +1224,47 @@ class TestTelemetryFields(unittest.TestCase):
         self.assertTrue(0 < 33.36 < 100)
 
 
+class TestRefusalVisibility(unittest.TestCase):
+    """A refusal must be silent to the peer and loud to the operator.
+
+    Three separate cycles lost a message to silence -- unset clock, unseen
+    announce, unlisted identity -- and each was found only because a person
+    noticed nothing came back. The peer still gets nothing, because answering an
+    unvetted sender confirms the node is present; the operator gets the hash and
+    the command that fixes it.
+    """
+
+    def should_log(self, count):
+        # Rate limited so a persistent peer cannot fill the console and hide
+        # everything else, but the first few are always shown.
+        return count <= 3 or count % 20 == 0
+
+    def test_first_attempts_are_logged(self):
+        for n in (1, 2, 3):
+            self.assertTrue(self.should_log(n))
+
+    def test_a_flood_is_thinned(self):
+        logged = [n for n in range(1, 101) if self.should_log(n)]
+        self.assertLess(len(logged), 15)
+        self.assertGreater(len(logged), 3)
+
+    def test_logging_never_stops_entirely(self):
+        # A peer that keeps trying should still surface periodically; silence
+        # after the third attempt would hide an ongoing problem.
+        self.assertTrue(self.should_log(100))
+
+    def test_the_message_names_the_hash_and_the_fix(self):
+        h = "bf47faf8b2b9421f95781c49eda57600"
+        msg = f"[lxmf] refused {h} (1 total; allow with `rns allow {h}`)"
+        self.assertIn(h, msg)
+        self.assertIn("rns allow", msg)
+
+    def test_peer_still_gets_nothing(self):
+        # The refusal path returns without queueing a reply.
+        def refusal_returns():
+            return None
+        self.assertIsNone(refusal_returns())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

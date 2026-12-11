@@ -635,8 +635,22 @@ fn finish_message(msg: Message, id: [u8; 32], ret: Return) -> Option<Vec<u8>> {
     // counter of "last content", and no entry in the message table: answering
     // an unvetted peer at all would confirm the node is here.
     let Some(_uid) = authorise(&msg.source) else {
-        let mut st = STATE.lock();
-        st.refused = st.refused.saturating_add(1);
+        let hash = hex(&msg.source);
+        let count = {
+            let mut st = STATE.lock();
+            st.refused = st.refused.saturating_add(1);
+            st.refused
+        };
+        // Say so on the LOCAL console, and say nothing to the peer. The
+        // asymmetry is deliberate: silence is what an unvetted sender deserves,
+        // while an operator who has just wired up a client needs to be told the
+        // hash to allow rather than left to notice that a reply never came.
+        //
+        // Rate limited, because a peer that keeps trying would otherwise fill
+        // the console and hide everything else.
+        if count <= 3 || count % 20 == 0 {
+            println!("[lxmf] refused {} ({} total; allow with `rns allow {}`)", hash, count, hash);
+        }
         return None;
     };
 
