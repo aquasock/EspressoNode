@@ -973,6 +973,22 @@ pub struct FatInode {
     /// whose entry position was not recorded, in which case the entry cannot be
     /// updated and writes are refused rather than silently lost.
     entry_loc: Option<(u32, u64)>,
+
+    /// Resumption point for a directory scan: the index last returned, and the
+    /// byte offset where the entry after it begins.
+    ///
+    /// A directory chain has to be walked to reach an entry, and `readdir` is
+    /// asked for one index at a time, so walking from the start on every call
+    /// makes listing cost the square of the entry count. Measured through SFTP
+    /// before this existed: 651 ms for a fifteen-entry directory, about 43 ms per
+    /// entry, with the whole listing paid again for each one.
+    ///
+    /// Held per inode, which is what keeps it safe. `vfs::readdir` resolves the
+    /// directory once and then asks for successive indices on that one inode, so
+    /// the cache serves exactly the caller it was built for; a second process
+    /// listing the same directory does so through a different inode and neither
+    /// disturbs the other. A miss leaves the scan correct, only slower.
+    scan: Mutex<Option<(usize, u64)>>,
 }
 
 impl FatInode {
@@ -1001,6 +1017,7 @@ impl FatInode {
                 chain: 0,
             }),
             entry_loc,
+            scan: Mutex::new(None),
         })
     }
 
@@ -1658,12 +1675,35 @@ impl Inode for FatInode {
         }
         let _g = self.fs.lock.lock();
 
-        // Walked as one linear byte stream. Reading at increasing offsets and
-        // letting read_chain follow the chain keeps this correct without owning
-        // cursor state, which matters because two processes may list one
-        // directory at once. Re-reading from the start per index is the price.
+        // Walked as one linear byte stream over increasing offsets. The offset
+        // where the previous call stopped is remembered, so the sequential
+        // listing that `vfs::readdir` performs costs one pass rather than one
+        // pass per entry. Resuming at that offset is safe for long names as well:
+        // it is the position just after the entry that was returned, which is
+        // where the next entry's own fragment run begins, so the buffer starts
+        // empty exactly as a full walk would have it at that point.
+        //
+        // The cache is a per-inode resumption point, not a shared cursor. Two
+        // callers listing at once use different inodes and cannot see each
+        // other's position, and a stale or absent entry only means walking from
+        // the start, which is what every call did before.
         let mut seen = 0usize;
         let mut off = 0u64;
+        {
+            let mut cache = self.scan.lock();
+            match *cache {
+                Some((last, resume)) if last + 1 == index => {
+                    seen = index;
+                    off = resume;
+                }
+                // Anything else is either the first entry or a caller walking in
+                // an order this cache cannot serve, so start over and reset what
+                // is recorded.
+                _ => {
+                    *cache = None;
+                }
+            }
+        }
         let mut lfn = LfnBuf::new();
         loop {
             let entry = match self.entry_at(off)? {
@@ -1699,6 +1739,7 @@ impl Inode for FatInode {
             }
 
             if seen == index {
+                *self.scan.lock() = Some((index, off));
                 let clus = cluster_of(&entry);
                 let is_dir = attr & ATTR_DIRECTORY != 0;
                 return Ok(Some(DirEntry {

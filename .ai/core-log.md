@@ -924,3 +924,33 @@ None.
 - User Test: NOT RUN
 
 ---
+## 30 COMMIT Unreleased 2026-12-10T17:45:30-07:00
+
+#### Coming From:
+
+Unreleased 3c41138
+
+#### Purpose:
+
+Make directory listing linear in the number of entries instead of quadratic, by letting a directory inode remember where its last scan stopped.
+
+#### Outcome:
+
+`readdir` was asked for one index at a time and walked the directory from its first entry on every call, so listing n entries cost n(n+1)/2 entry reads; the code noted the re-walk as the price of holding no cursor. The inode now keeps a resumption point, the index last returned and the byte offset just past it, and the next sequential index continues from there. That is sound for long names as well as short ones because the stored offset is the position where the next entry's own fragment run begins, so the buffer starts empty exactly as a full walk would have it. It is also safe across callers for a reason worth recording: `vfs::readdir` resolves the directory once and then asks for successive indices on that one inode, so two processes listing the same directory use different inodes and cannot see each other's position, and a missed cache costs only a walk, which is what every call used to do. The gain was measured by A/B rather than asserted: a sixty-entry listing on the console took 2.813 s before the change and 0.125 s after, about 22 times faster, with the old build flashed from a clean checkout of the previous commit and the fixed build restored afterwards. Correctness was checked separately from speed, because a cursor that resumes at the wrong offset would be fast and quietly wrong: all sixty names returned and matched the sixty that had been created. Instrumentation confirmed the cache was actually hit, reporting a hit on the end-of-listing probe, rather than the timing being read as evidence of a mechanism that might not be engaged. The same measurement then found the next quadratic, which is worth separating clearly from the one just fixed: listing those sixty entries over SFTP took 4.1 s while the console took 0.125 s, and the difference is the SFTP READDIR handler calling `vfs::stat` for each entry so that sizes are real rather than zero, with each stat resolving the name by scanning the directory from its start. So the filesystem walk is now linear and the protocol layer above it is still quadratic, which is recorded in `FS-013` rather than left to be rediscovered. Two process notes: an attempt to build the old revision first failed because `$HOME/.cargo/bin` was placed first on PATH and selected a different cargo, which surfaced as a manifest error about the rust toolchain sources, and the flash that followed silently reused the stale artifact; the timing was repeated with the environment that works before being believed. Also, one earlier instrumented line printed at the wrong exit and produced no output at all, which is why the hit was re-confirmed at the path that actually runs. Build PASS with 333 of 333 host tests, the console soak passed 2 of 2 runs at 200 of 200 sdbench passes, the test directory was removed and the card left at eight entries, and the image is 2270400 bytes with sha256 `4780f0ad970080c6944d1d670efc90ff67666b3761740334ab28f39e8f5c8d1c`, which the final build reproduced exactly after the instrumentation was removed. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 29 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds thirty entries, and confirmed the reference still holds 47 records with all 47 indexed and none SOURCED.
+
+#### Next Steps:
+
+The SFTP READDIR per-entry `vfs::stat` is now the largest algorithmic cost a user feels, and it is the next fix: a listing costs the square of its own entry count above a filesystem walk that is already linear. The smallest honest repair is to carry the size and kind already known from the directory entry out through `readdir` so the handler need not re-resolve each name, which means extending `DirEntry` and updating the five filesystems that construct it; the alternative is to leave the stat but make it cheap, and nothing in the current interface allows that because `lookup` is by name and the directory has no index. It should be verified the same way this one was, with an A/B on a fixed directory and a check that sizes and modes in the listing are still real. After that, a large delete should answer the client before freeing the chain rather than after, since the whole 256 MiB operation currently completes inside one request and is lost if the client gives up; the unpublish-before-free order already makes that safe. The remaining constant cost is hardware rather than code, about 0.48 s per 32 KiB write and 43 ms per directory entry at the conservative 4 MHz that `sd.rs` documents as the rate measured clean on this unit. Also open: the reconnect floor after a session closes, where the socket is provably listening, ping answers and SYNs never reach it; the compiled SSH credential in history at `a5d0161`; a non-root identity for the privilege paths; the configured SSID missing from scans; the scan count in the userland `wifi` command; the missing exit-status; the cosmetic `rw` in `/proc/mounts`; the panel driver; and the workflow steps in `.ai/core.md` that still name the T Watch Ultra and number two steps 7.
+
+#### Files Modified:
+
+- .ai/core-reference.md
+- kernel/src/fs/fat32.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
