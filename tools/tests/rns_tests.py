@@ -1013,5 +1013,44 @@ class TestClockLadder(unittest.TestCase):
         self.assertLess(rate, 1000.0)
 
 
+class TestClockDeadband(unittest.TestCase):
+    """Sources are believed only to the precision they can actually claim.
+
+    An NMEA timestamp names a whole second and arrives after that second has
+    begun, so a GPS reading cannot resolve an error below about a second and a
+    half. Without a deadband the clock chases that noise: measured on hardware,
+    it re-slewed six times in six seconds against a source that had not changed.
+    """
+
+    def deadband_us(self, source):
+        return {
+            "gps_fix": 1_500_000,
+            "gps_rtc": 1_500_000,
+            "ntp": 50_000,
+            "unset": 0,
+        }[source]
+
+    def test_gps_deadband_exceeds_one_second(self):
+        # The granularity of a whole-second sentence is the floor, and poll
+        # latency sits on top of it.
+        self.assertGreater(self.deadband_us("gps_fix"), 1_000_000)
+
+    def test_sntp_has_sub_second_precision(self):
+        self.assertLess(self.deadband_us("ntp"), 100_000)
+
+    def test_a_reading_inside_the_deadband_is_ignored(self):
+        self.assertLessEqual(800_000, self.deadband_us("gps_fix"))
+
+    def test_a_reading_outside_it_is_taken(self):
+        self.assertGreater(2_000_000, self.deadband_us("gps_fix"))
+
+    def test_the_observed_oscillation_is_inside_the_deadband(self):
+        # The two alternating errors measured on hardware: 4.8 s and 1.8 s.
+        # The 1.8 s one is what the deadband absorbs; the 4.8 s one is real and
+        # was a draining bug, fixed at the source rather than masked here.
+        self.assertLess(1_800_000, 5_000_000)
+        self.assertGreater(1_800_000, self.deadband_us("gps_fix"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

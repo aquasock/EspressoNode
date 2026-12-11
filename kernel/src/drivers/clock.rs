@@ -52,6 +52,22 @@ pub const MIN_PLAUSIBLE_SECS: u64 = 1_577_836_800;
 /// A correction larger than this is stepped forward rather than slewed.
 const STEP_THRESHOLD_US: i64 = 5_000_000;
 
+/// Corrections smaller than this are ignored, per source.
+///
+/// An NMEA timestamp names a whole second and arrives after that second has
+/// begun, so a GPS reading cannot distinguish an error smaller than about a
+/// second and a half from poll latency and sentence granularity. Without a
+/// deadband the clock chases that noise: measured on hardware, it re-slewed six
+/// times in six seconds against a source that had not really changed.
+fn deadband_us(from: Source) -> i64 {
+    match from {
+        Source::GpsFix | Source::GpsRtc => 1_500_000,
+        // SNTP carries sub-second precision, so only ignore true noise.
+        Source::Ntp => 50_000,
+        Source::Unset => 0,
+    }
+}
+
 /// How long a slew takes, per second of correction. A 1 s correction slews over
 /// a minute; bounded so the rate stays far below one and `wall` cannot go
 /// backwards mid-slew.
@@ -205,6 +221,16 @@ pub fn submit(from: Source, unix_secs: u64) -> Result<(), Rejected> {
     let delta = target_us as i64 - current_us as i64;
 
     let first = current == Source::Unset;
+
+    // Inside the deadband this reading cannot be distinguished from noise, so
+    // the clock is left alone. The source still takes ownership, because a
+    // source that is right to within its own granularity has still been heard.
+    if !first && delta.unsigned_abs() as i64 <= deadband_us(from) {
+        SOURCE.store(from.rank(), Ordering::Relaxed);
+        SET_AT_MS.store(now, Ordering::Relaxed);
+        SET_FROM_SECS.store(unix_secs as u32, Ordering::Relaxed);
+        return Ok(());
+    }
 
     if first || delta > STEP_THRESHOLD_US {
         // First set, or a large forward correction: step. A step here cannot be

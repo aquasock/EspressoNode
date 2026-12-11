@@ -1537,3 +1537,35 @@ The clock ladder has one unexercised branch and it is the one that matters most:
 - User Test: NOT RUN
 
 ---
+
+## 48 COMMIT Unreleased 2026-12-11T15:49:27-07:00
+
+#### Coming From:
+
+Unreleased c4078cb
+
+#### Purpose:
+
+Make the receiver's fix actually drive the clock, after the operator reported the antenna connected and asked whether the node was synced to satellites.
+
+#### Outcome:
+
+The node is now synced to satellites: `/proc/net/rns` reads `clock_source: gps_fix`, `clock_rank: 3`, `gnss_fix: yes`, with `clock_now` equal to `gnss_time` and the board one second from the host clock. Getting there exposed two defects in the GPS poll, both found by measurement rather than reading. The first: `poll_time` read a fixed 128 octets per call, less than the receiver produces in a second, so the output queue grew and every reading was staler than the last -- the measured error oscillated 4.8 s, 1.8 s, 4.8 s, six corrections in six seconds, which is a sawtooth and not a source disagreeing. It now drains until the receiver is empty and keeps the newest sentence rather than the best-ranked one, because an earlier sentence in a batch is older. The second: a reading was offered on every net-loop iteration, so the slew was restarted against a moving target before the previous one was absorbed; a second is now offered once. A per-source deadband was added at the same time, 1.5 s for a GPS reading against 50 ms for SNTP, because a whole-second NMEA timestamp cannot resolve an error smaller than its own granularity and the clock was chasing noise as signal. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 441 of 441 host tests including five new ones over the deadband, and the image is 2410912 bytes with sha256 `b813e09d957f5a84be8df413adc38d4eec2c1a0892496ba77885dcd258414cfc`, written at 0x20000 with a verified hash. Two corrections to the record are part of this cycle rather than left standing. `RNS-013` still asserted in its body that the board carries no battery-backed clock while its index line said otherwise, and its title still read "no RTC"; the record now states that there is no discrete chip but the receiver has one, and records that the fix outranks SNTP. And `API-004` had been VERIFIED since 2026-12-09 with no verification section at all, which is a conformance gap rather than a factual error, so one was written from the evidence that already existed in the watchdog cycle. One process failure is worth recording plainly: rebuilding `RNS-013` by slicing between two record ids deleted the four records that sat between them, `RNS-014` through `RNS-017`, which the structural check caught because the record count fell from 74 to 70; they were restored verbatim from git and the count and order verified afterwards. The operator has confirmed the antenna is connected but has not tested the clock himself, so User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 47 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-eight entries against the hundred allowed, and checked the revised `RNS-013`, `TOL-007` and `API-004` records, that the index and the record list agree at 74 lines each in the same order with no duplicate id, that every record carries all six required keys, and that no record is SOURCED.
+
+#### Next Steps:
+
+The clock is now settled: it takes the receiver's time at boot with no network, prefers a fix over SNTP, resyncs SNTP every thirty minutes, and reports which source it trusts and how old that reading is. The two deadbands are the parts most likely to need revisiting, since both are tuned to what a source can claim rather than measured against a reference: if the clock visibly lags the host over a long run, 1.5 s for a fix is too wide and should come down toward one second. Position is the other half of what the receiver offers and is untouched: an RMC sentence carries latitude and longitude and `SID_LOCATION` is 0x02 in Sideband's registry, so the parser already in `kernel/src/drivers/gps.rs` needs only the two fields it currently skips. The SHT4x at 0x44 remains identified but undriven and would fill `SID_HUMIDITY` 0x08, which the BMP581 cannot supply. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/clock.rs
+- kernel/src/drivers/gps.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

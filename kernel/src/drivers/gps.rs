@@ -214,30 +214,41 @@ pub fn poll_time() -> Option<TimeReading> {
     }
 
     let mut chunk = [0u8; 32];
-    let mut best: Option<TimeReading> = None;
+    // Keep the LAST RMC seen, not the best-ranked one. The receiver queues
+    // sentences between polls, so an earlier one in the batch is older; taking
+    // the newest is the only way to read a time that is not already stale.
+    let mut newest: Option<TimeReading> = None;
+    let mut any = false;
 
-    // The receiver streams continuously; a few reads drain what has arrived
-    // without holding the bus. A fix outranks a no-fix reading from the same
-    // batch, so scan all of them before choosing.
-    for _ in 0..4 {
+    // Drain until the receiver has nothing left. A fixed read count was the bug
+    // behind a sawtooth in the clock: 128 octets per pump is less than a second
+    // of output, so the queue grew and every reading was progressively older,
+    // which alternated the measured error between roughly two and five seconds.
+    for _ in 0..32 {
         if i2c::read(GNSS_ADDR, &mut chunk).is_err() {
             break;
         }
+        any = true;
         let sentences = {
             let mut rx = RX.lock();
             rx.push(&chunk)
         };
         for s in sentences {
             if let Some(r) = parse_rmc(&s) {
-                match best {
-                    Some(b) if b.fix && !r.fix => {}
-                    _ => best = Some(r),
-                }
+                newest = Some(r);
             }
+        }
+        // An idle receiver pads with 0x0A; if nothing but padding came back this
+        // round, there is nothing further to drain.
+        if chunk.iter().all(|&b| b == 0x0A || b == 0xFF) {
+            break;
         }
     }
 
-    best
+    if !any {
+        return None;
+    }
+    newest
 }
 
 /// Offers the receiver's time to the clock at the rank its status deserves.
@@ -248,6 +259,19 @@ pub fn poll_time() -> Option<TimeReading> {
 pub fn submit_time() -> Option<clock::Source> {
     let r = poll_time()?;
     *LAST.lock() = Some(r);
+
+    // The pump runs on every net iteration, so a reading is offered far more
+    // often than the receiver produces a new one. Offering the same second
+    // repeatedly restarts the slew against a moving target, which is what made
+    // the correction oscillate; a second is offered once.
+    {
+        let mut last = LAST_SUBMITTED.lock();
+        if *last == Some(r.unix_secs) {
+            return None;
+        }
+        *last = Some(r.unix_secs);
+    }
+
     let src = if r.fix {
         clock::Source::GpsFix
     } else {
@@ -258,6 +282,9 @@ pub fn submit_time() -> Option<clock::Source> {
         Err(_) => None,
     }
 }
+
+/// The second last offered, so a repeated reading is not re-submitted.
+static LAST_SUBMITTED: Mutex<Option<u64>> = Mutex::new(None);
 
 /// Last reading seen by the pump, so a proc read reports rather than probes.
 /// Reading the bus from a proc handler would put I2C traffic on a read path and
