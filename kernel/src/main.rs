@@ -292,6 +292,18 @@ fn main() -> ! {
         println!("[kernel] warning: panel select/reset not configured: {:?}", e);
     }
 
+    // The panel is brought up here, before the card, on a bus nothing else has
+    // used yet. That is the cleanest possible first light: no card traffic has
+    // ever run on the shared clock and data lines, so if the screen stays dark
+    // there is nothing to blame but this driver.
+    //
+    // This also releases the reset the block above holds the panel in, which is
+    // the only thing that makes it visible at all.
+    match drivers::panel::bring_up() {
+        Ok(()) => println!("[panel] SSD1351 up, fill and bands drawn"),
+        Err(e) => println!("[panel] not brought up ({:?})", e),
+    }
+
     // The card is brought up here rather than on first use so a boot log says
     // whether storage exists. A missing card is not a warning: the socket is
     // empty by design most of the time, and a node with no card is a normal node.

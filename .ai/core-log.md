@@ -1117,3 +1117,35 @@ The outstanding work is unchanged and is now only proof and polish rather than d
 - User Test: NOT RUN
 
 ---
+
+## 36 COMMIT Unreleased 2026-12-11T00:37:09-07:00
+
+#### Coming From:
+
+Unreleased 5ed14c4
+
+#### Purpose:
+
+Give EspressoOS a driver for the fitted SSD1351 panel so the display lights under this kernel rather than only under TinyDesk.
+
+#### Outcome:
+
+A new driver at `kernel/src/drivers/panel.rs` owns the panel: a reset sequence, the full init register sequence ported byte for byte from TinyNode's `ports/nanoesp32/main/ssd1351.c`, a windowed fill, and an eight-band test pattern, registered in `drivers/mod.rs` and brought up in `main.rs` before the SD card so the shared clock and data lines are clean on first use. The sequence was checked opcode by opcode against the reference that drives this glass, including `SETCOL` 0x15 and `SETROW` 0x75 taking two bytes each, `WRITERAM` 0x5C, `COMMANDLOCK` 0xFD with 0x12 then 0xB1, `REMAP` 0x74, `SETVSL` A0 B5 55, `PRECHARGE2` 0x01, and `DISPLAYON` last after remap and startline. Build PASS, image 2276432 bytes with sha256 `8f417b19aa729eccf20bc379801983a0dee86e2c5e603b1786e0ea6de839f92f`, flashed at 0x20000 onto the running system rather than as a full image. Deployment PASS: the board boots to the shell, the microSD still mounts at 122070 MiB with a clean FAT32 state, and the shared bus is not disturbed. User Test FAIL: the operator reports the glass black. Three measurements now bound the fault, all from the flashed image. First, the three control pads are genuinely driven: the driver's `diag` reads GPIO 18, 17 and 10 back as MCU_SEL=0, OUT_SEL=128, EN=1 with their output latches following the driver, which rules out the entire class of "the write never reached the pad". Second, bytes are really clocked: a full white fill at 8 MHz measured 37690 us against 32768 us of pure wire time for 32768 bytes, and the same fill at 500 kHz measured 532714 us, so the transfer time tracks the byte count and the rate rather than returning early. Third, the SD card shares SCLK GPIO48 and MOSI GPIO38 and still reads after panel traffic, so clock and data reach the panel side of the harness. Two hypotheses were rejected and must not be revived. The first was that IO_MUX MCU_SEL left these pads off the GPIO peripheral, since esp-hal declares `GPIO_FUNCTION = AlternateFunction::_1` for this part; that is false here, because GPIO7 drives the card correctly at MCU_SEL=0, and forcing MCU_SEL=1 changed nothing on the glass, so `gpio::configure` was reverted unchanged and the fact is recorded as `API-011`. The second was the bit-bang transport written to bypass the SPI peripheral: it proved nothing twice, first because `1u32 << 38` wraps on pins at or above 32 so MOSI and SCLK never moved, and then because reading a pad back needs FUN_IE and the first attempt sampled pins that had not been configured at all. Earlier work in this session is also void for the same reason in reverse: the clock-rate sweep, the CS variants and the pixel-snow test were all run while the pad configuration was still being misdiagnosed, so their conclusions are not evidence. What remains unexcluded is the module itself or its power, which software cannot test because the SSD1351 exposes no readable state (`DEV-001`). The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 35 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible paths only and allowed Status values, confirmed the log holds thirty-six entries and is within the one-hundred limit, and confirmed the reference gained one record, `API-011`, taking it to 52 with all 52 indexed and none SOURCED.
+
+#### Next Steps:
+
+The next cycle should settle hardware against software before any more driver work, because the pin, timing and byte-sequence evidence above already excludes the software layer that can be inspected. The bounded test is to flash the verified TinyDesk backup from `/home/vash/tinynode-backups/tinynode-good-20261208-2118.bin` at 0x0, have the operator confirm the glass lights with the harness as it stands, and then restore `backups/esp32s3-flash-2026-12-10T2009.bin` at 0x0, noting that an app image alone will boot-loop because the TinyDesk write replaces the bootloader and partition table. If the glass lights under TinyDesk and not here, the one structural difference left between this driver and the reference is that ESP-IDF lets the SPI peripheral drive CS on GPIO 18 while this driver toggles it as a GPIO, so the next software experiment is esp-hal's `with_cs` on the shared bus, at 8 MHz, with the panel's CS held by the peripheral and the card's select left on GPIO 7. If the glass stays dark under TinyDesk, the fault is the module or its 3V3 and GND path and no kernel change will help. Also worth carrying forward: the driver currently prints three diagnostic lines per boot and holds the panel bring-up ahead of the card, and both should be reduced once the glass is confirmed working.
+
+#### Files Modified:
+
+- kernel/src/drivers/mod.rs
+- kernel/src/main.rs
+- kernel/src/drivers/panel.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: FAIL
+
+---

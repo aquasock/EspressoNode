@@ -133,6 +133,7 @@ rules:
 | Why does a UDP send fail when nothing was bound | `API-009` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 | Why must a full flash dump never be committed | `TOL-005` |
+| Why do GPIO writes not need MCU_SEL set on this part | `API-011`, `BRD-002` |
 
 ---
 
@@ -192,6 +193,7 @@ API-006: "A smoltcp SocketHandle is an index into the socket set, not an identit
 API-007: "smoltcp publishes its address list and route table through ip_addrs, routes and routes_mut with a public Route, but its neighbour cache is private with no accessor, so a real ARP table has to be learned from the ARP frames passing through QueuedDevice rather than mirrored from the stack"
 API-008: "A syscall handler cannot wait: sys_yield only sets need_resched and the actual switch happens at syscall exit in __exception, while calling yield_now from inside a handler would re-enter dispatch, so blocking belongs in libc where each retry is a separate syscall that returns normally"
 API-009: "smoltcp refuses to send on a UDP socket whose own endpoint port is still zero, returning SendError::Unaddressable from send() regardless of buffer space, so an unbound UDP socket cannot transmit and can_send() being true means nothing for it"
+API-011: "On this board a GPIO pad drives with IO_MUX MCU_SEL=0 as long as the GPIO-matrix OUT_SEL is 128 and the pad is enabled, so forcing MCU_SEL=1 is unnecessary; esp-hal declaring GPIO_FUNCTION as AlternateFunction::_1 for ESP32-S3 does not make that write mandatory"
 ```
 
 ---
@@ -944,6 +946,22 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/vfs/socket.rs: write_at falling through to WouldBlock when send_slice fails"
     - "Measurement on this bench 2026-12-10 (core-log entry 10)"
   verification: "Found on hardware while validating the blocking-socket change: `nslookup example.com` printed 'failed to send query packet' even after reads blocked correctly, because the datagram was never transmitted. Reading udp.rs showed the check is on the socket's own endpoint, not on the buffer, which also corrected an earlier guess that can_send was the gate. After binding an ephemeral port at creation the same command resolved example.com through 8.8.8.8 on the flashed image."
+
+- record_id: API-011
+  kind: EXTERNAL
+  topic_id: API
+  title: "A GPIO pad on this board drives with MCU_SEL=0, so the GPIO-matrix output selector alone is sufficient"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "esp-hal 0.23.1 declares GPIO_FUNCTION = AlternateFunction::_1 for the ESP32-S3, which reads as IO_MUX MCU_SEL = 1, but on this board a pad whose MCU_SEL is 0 still drives. The microSD select on GPIO 7 runs with MCU_SEL=0 while a card is mounted and read, and the panel's CS, DC and RST on GPIO 18, 17 and 10 each reach the pad with MCU_SEL=0, OUT_SEL=128 and EN=1."
+  consequence: "Writing the GPIO-matrix output selector to SIG_GPIO_OUT_IDX (128) and enabling the pad is sufficient for an output; forcing MCU_SEL to 1 changes nothing observable here. This matters because the opposite was believed to explain why the SSD1351 stayed dark and a cycle was spent on it, so a future agent should not reopen that theory. The registers involved are IO_MUX GPIO n at 0x6000_9000 + 4n with MCU_SEL at bit 12 and FUN_IE at bit 9, GPIO_FUNC n_OUT_SEL at 0x6000_4554 + 4n, and the output latches GPIO_OUT_W1TS and W1TC at 0x6000_4008 and 0x6000_400C for pins below 32 and 0x6000_4014 and 0x6000_4018 above it."
+  sources:
+    - "esp-hal 0.23.1 src/soc/esp32s3/gpio.rs line 57: pub(crate) const GPIO_FUNCTION: AlternateFunction = AlternateFunction::_1"
+    - "esp-hal 0.23.1 src/gpio/mod.rs: init_output and init_input writing mcu_sel, fun_ie and slp_sel together"
+    - "kernel/src/drivers/panel.rs: the diag helper and the pads it reports"
+    - "Measurement on this bench 2026-12-11 (core-log entry 36)"
+  verification: "Confirmed by reading the pads back through the IO_MUX registers and the GPIO enable and output latches on hardware. GPIO 7 reported MCU_SEL=0 throughout while the card mounted and read all eight entries. GPIO 18, 17 and 10 reported MCU_SEL=0 with OUT_SEL=128 and EN=1 once configured, and their latches moved with the driver. Setting MCU_SEL=1 changed none of that and did not alter the panel, so the change was reverted and gpio::configure is unchanged."
+
 ```
 
 ---
@@ -977,7 +995,7 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
 
 ```yaml
-last_reviewed: 2026-12-10
+last_reviewed: 2026-12-11
 ```
 
 ---
