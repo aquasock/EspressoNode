@@ -1379,6 +1379,61 @@ impl Inode for FatInode {
         Ok(written)
     }
 
+    /// Empties a file, which is what a client means by TRUNC followed by a
+    /// re-upload of the same name.
+    ///
+    /// The order is `FS-009` applied to data that already exists: the directory
+    /// entry is rewritten to name nothing FIRST, so the file is a complete and
+    /// valid empty file before any cluster is released, and only then is the old
+    /// chain freed. An interruption between the two leaves an empty file and an
+    /// unreferenced chain, which a checker reclaims; the reverse order would
+    /// leave an entry naming clusters the FAT already calls free, and a later
+    /// allocation could hand one of them to another file, which is the
+    /// cross-link that loses data silently.
+    ///
+    /// The old contents are gone from the moment the entry is cleared. That is
+    /// what truncation means, and it is why this is called only after the caller
+    /// has decided to replace the file.
+    fn truncate(&self, len: u64) -> KResult<()> {
+        if self.is_dir {
+            return Err(KError::IsADirectory);
+        }
+        // Only emptying is implemented. A partial truncate has to split a chain
+        // and nothing here asks for one, so it is refused rather than done
+        // approximately.
+        if len != 0 {
+            return Err(KError::NotSupported);
+        }
+        let loc = match self.entry_loc {
+            Some(v) => v,
+            None => return Err(KError::NotSupported),
+        };
+
+        let _g = self.fs.lock.lock();
+        self.fs.mark_dirty()?;
+
+        let mut st = self.wstate.lock();
+        let old_first = st.first;
+
+        // Cluster 0 with size 0 is how FAT represents an empty file, so this
+        // publishes a valid state rather than a half-updated one.
+        self.fs.lock_held_flush_entry(loc, 0, 0)?;
+        st.first = 0;
+        st.size = 0;
+        // The cached tail described a chain this file no longer owns. Leaving it
+        // would let the next write link into it.
+        st.last = 0;
+        st.chain = 0;
+        drop(st);
+
+        // The data is unreachable now, so the chain can go.
+        let freed = self.fs.free_chain(old_first)?;
+        self.fs.fsinfo_freed(freed);
+
+        self.fs.mark_clean()?;
+        Ok(())
+    }
+
     /// Creates a file in this directory.
     ///
     /// The long-name fragments are written first and the short entry last,

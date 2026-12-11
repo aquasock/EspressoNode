@@ -1,4 +1,4 @@
-//! A read-only SFTP version 3 server, served from the net task.
+//! An SFTP version 3 server for the SD card, served from the net task.
 //!
 //! Why it lives here and not in userland: the shell path spawns `/bin/sh` through
 //! `SessionShell`, which takes a userland slot and expects a terminal. SFTP is a
@@ -6,12 +6,20 @@
 //! cannot express. So the channel gets a second mode and this module drives it
 //! directly, sharing nothing with `SessionShell`.
 //!
-//! Scope: read-only, deliberately. OPEN with WRITE, CREAT, TRUNC or APPEND is
-//! answered with SSH_FX_PERMISSION_DENIED rather than closing the channel, and
-//! the mutating operations (REMOVE, MKDIR, RMDIR, RENAME, SETSTAT, SYMLINK) are
-//! answered with SSH_FX_OP_UNSUPPORTED. The card is mounted read-only by design
-//! (kernel/src/fs/fat32.rs returns NotSupported from write_at), so a client that
-//! believes uploads work would fail later and less clearly.
+//! What works: open, read, write, close; creating a file and re-uploading over an
+//! existing name (the client's CREAT, TRUNC and EXCL flags are honoured, and TRUNC
+//! empties first in the order `FS-009` requires); REMOVE, MKDIR, RMDIR, and
+//! RENAME within one directory; stat, lstat and readdir with real sizes.
+//!
+//! What is refused, and why rather than by omission: APPEND needs the current
+//! length and a seek the protocol does not express the same way; RENAME across
+//! directories is not attempted, because FAT has no atomic rename and a move
+//! would add a second interruption window to one that already has one; and
+//! SETSTAT, FSETSTAT and SYMLINK are unsupported because FAT has no permissions
+//! to set and no links to make.
+//!
+//! Every refusal is answered with a status rather than by closing the channel, so
+//! a client shows a clear error instead of a dropped connection.
 //!
 //! Framing: every packet is `uint32 length` followed by `length` bytes of
 //! payload, whose first byte is the type. A single SSH CHANNEL_DATA message may
@@ -78,6 +86,8 @@ const FXF_WRITE: u32 = 0x0000_0002;
 const FXF_APPEND: u32 = 0x0000_0004;
 const FXF_CREAT: u32 = 0x0000_0008;
 const FXF_TRUNC: u32 = 0x0000_0010;
+
+const FXF_EXCL: u32 = 0x0000_0020;
 
 /// Largest READ payload returned in one packet. The peer advertises a maximum
 /// packet size and a channel packet carrying more than it would be dropped, so
@@ -392,11 +402,9 @@ impl Sftp {
                 let wants_append = pflags & FXF_APPEND != 0;
                 let p = Self::absolute(&String::from_utf8_lossy(path));
 
-                // Scope of this cycle: creating a NEW file and writing it. An
-                // existing file is never modified, so there is no path here that
-                // can damage data already on the card. Append needs a read of the
-                // current length and a truncate needs a chain free; both are
-                // refused rather than half-supported.
+                // Append still needs a read of the current length and a seek the
+                // protocol does not express, so it is refused rather than
+                // half-supported.
                 if wants_append {
                     self.status(req_id, SSH_FX_OP_UNSUPPORTED, "append not supported");
                     return Ok(());
@@ -406,16 +414,28 @@ impl Sftp {
                         self.status(req_id, SSH_FX_PERMISSION_DENIED, "write disabled");
                         return Ok(());
                     }
-                    // Exclusive create: fails if the name exists, which is what
-                    // keeps an existing file from being truncated by a client that
-                    // sent CREAT|TRUNC.
+                    // The client's own flags are honoured instead of being
+                    // narrowed to exclusive-create. Re-uploading a name is the
+                    // commonest thing anyone does over SFTP, and it used to fail
+                    // with "overwriting an existing file is not supported" because
+                    // every write-open was forced to EXCL. Translating the flags
+                    // is the whole fix: CREAT creates, TRUNC empties first, and
+                    // EXCL is still passed through for a client that explicitly
+                    // asked to fail on an existing name.
+                    //
                     // OpenFlags is a bitfield wrapper without BitOr, so the bits
                     // are combined directly.
-                    let flags = vfs::OpenFlags(
-                        vfs::OpenFlags::WRONLY.0
-                            | vfs::OpenFlags::CREATE.0
-                            | vfs::OpenFlags::EXCL.0,
-                    );
+                    let mut bits = vfs::OpenFlags::WRONLY.0;
+                    if pflags & FXF_CREAT != 0 {
+                        bits |= vfs::OpenFlags::CREATE.0;
+                    }
+                    if pflags & FXF_TRUNC != 0 {
+                        bits |= vfs::OpenFlags::TRUNC.0;
+                    }
+                    if pflags & FXF_EXCL != 0 {
+                        bits |= vfs::OpenFlags::EXCL.0;
+                    }
+                    let flags = vfs::OpenFlags(bits);
                     match vfs::open(&p, flags) {
                         Ok(fd) => {
                             let h = self.alloc_handle(Handle::File { fd, writable: true });
@@ -429,11 +449,8 @@ impl Sftp {
                             self.emit(w.as_slice());
                         }
                         Err(KError::AlreadyExists) => {
-                            self.status(
-                                req_id,
-                                SSH_FX_PERMISSION_DENIED,
-                                "overwriting an existing file is not supported",
-                            );
+                            // Only reachable when the client asked for EXCL.
+                            self.status(req_id, SSH_FX_FAILURE, "file already exists");
                         }
                         Err(e) => self.status_for(req_id, e),
                     }
