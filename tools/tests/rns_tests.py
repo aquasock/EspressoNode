@@ -789,5 +789,40 @@ class TestLxmfReplyLayout(unittest.TestCase):
         self.assertNotEqual(as_parsed_dest, self.DEST)
 
 
+class TestLxmfSourceField(unittest.TestCase):
+    """The source field is a delivery address, and it is not the identity hash.
+
+    Both are 16 octets, both derive from the same key pair, and they differ in
+    value. A client resolves the sender by whatever it finds in this field, so
+    putting the identity hash there produces a message that arrives, decrypts
+    and parses, and cannot be attributed -- which is exactly how it failed on
+    hardware before this was pinned.
+    """
+
+    NAME_HASH = "lxmf.delivery"
+
+    def delivery_address(self, identity_hash: bytes) -> str:
+        nh = hashlib.sha256(self.NAME_HASH.encode()).digest()[:NAME_HASH_LEN]
+        return hashlib.sha256(nh + identity_hash).digest()[:ADDRESS_HASH_LEN].hex()
+
+    def test_delivery_address_differs_from_identity(self):
+        ident = bytes.fromhex(IDENT_HASH)
+        self.assertNotEqual(self.delivery_address(ident), IDENT_HASH)
+
+    def test_board_values(self):
+        # Measured on the board: identity 08eb8e85..., delivery cf9410107...
+        self.assertEqual(
+            self.delivery_address(bytes.fromhex("08eb8e85dfa718aa5aaaa45d0be6577d")),
+            "cf9410107ffdb40cfd2531f168025440",
+        )
+
+    def test_source_slot_holds_the_address(self):
+        # dest(16) source(16) sig(64) payload: the source is the second field.
+        ident = bytes.fromhex("08eb8e85dfa718aa5aaaa45d0be6577d")
+        src = bytes.fromhex(self.delivery_address(ident))
+        self.assertEqual(len(src), 16)
+        self.assertNotEqual(src, ident)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

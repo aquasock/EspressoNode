@@ -1438,3 +1438,34 @@ The operator should retry `ping` and the telemetry panel in Sideband, which is t
 - User Test: NOT RUN
 
 ---
+
+## 45 COMMIT Unreleased 2026-12-11T15:14:33-07:00
+
+#### Coming From:
+
+Unreleased b9b3c9d
+
+#### Purpose:
+
+Send replies from the address a client can attribute, after the operator reported that a reply arrived from a different address than the one it was sent to.
+
+#### Outcome:
+
+Replies now come from `cf9410107ffdb40cfd2531f168025440`, the node's `lxmf.delivery` address, and the operator confirmed the exchange in Sideband. The defect was one field: `pack_message` filled the message source with the node's **identity hash** rather than its delivery address. Both are 16 octets, both derive from the same key pair, and they differ in value, so the reply was delivered, decrypted, parsed and signed correctly -- and could not be attributed to a sender the client knew, because nothing had ever announced under that hash. Encryption is still salted with the identity hash, since it targets the identity rather than the address; only the addressing field changed. Confirmed twice rather than once: the operator saw it work in Sideband, and a scripted probe against a closed client reports `content='pong (re: probe)'`, `source_hash=cf9410107ffdb40cfd2531f168025440` against the expected value, and `signature_validated=True`, where before the fix the same probe read `08eb8e85` in that field. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 412 of 412 host tests including three new ones pinning that the delivery address differs from the identity hash and that this board's pair derives one from the other, and the image is 2404016 bytes with sha256 `e97cfafdc468651098e4b23adccaea16ec4151da9cf423e88ad6db17be15a1cc`, written at 0x20000 with a verified hash. Two process notes belong with the cycle. This change was flashed before it could be probed, because Sideband had re-taken port 4242, so its first verification was the operator's and the wire check came after; that ordering is the right way round for a fix the operator is waiting on but worth stating rather than leaving implicit. And the operator's own reading of the client found the fault, which no amount of side inspection had: three earlier cycles fixed real defects in the reply path without noticing that the sender it named was not the sender it was. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 44 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-five entries against the hundred allowed, and checked the new reference record, that the index and the record list agree at 73 lines each in the same order with no duplicate id, and that no record is SOURCED.
+
+#### Next Steps:
+
+The node now answers `ping`, `echo` and a telemetry request from a graphical client with the right identity on both ends, which closes the four cycles begun in entry 37 and the three repairs after them. What is worth doing next is breadth rather than repair: `FIELD_RESULTS` for the remaining Sideband command ids, `FIELD_TELEMETRY_STREAM` for a series rather than a single sample, and `FIELD_ICON_APPEARANCE` for the icon, all three documented in TinyNode's reference and none implemented here, with the caveat that the appearance field costs about 26 bytes and should stay off any reply whose purpose is fitting one packet. Two operational facts should be recorded where an operator will find them rather than only in a log: the DHCP reservation on 10.10.0.37, because Sideband's `forward_ip` is fixed and discovery fails silently when the lease moves, and that only one process may bind port 4242, so Sideband and any scripted probe cannot run at once. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/lxmf.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

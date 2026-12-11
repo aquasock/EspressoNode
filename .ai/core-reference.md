@@ -236,6 +236,7 @@ RNS-013: "This board has no RTC, so every wall-clock value after a power cycle i
 RNS-014: "A client asks for telemetry through FIELD_COMMANDS (0x09), a list of single-key dicts whose keys are Sideband command ids PING 0x02, ECHO 0x03, TELEMETRY_REQUEST 0x01, and the answer goes in FIELD_TELEMETRY (0x02) as a bin wrapping a msgpack map of sensor ids TIME 0x01, PRESSURE 0x03, TEMPERATURE 0x07, MAGNETIC_FIELD 0x09, INFORMATION 0x0F, RAM 0x14, with the message content left empty because body text makes a client show it as chat"
 RNS-015: "A reply needs the sender's identity public key only if it goes out as an opportunistic packet; answering over the link the peer opened needs no key at all, because the link already carries a derived key, so a client that connects and sends without announcing is answerable on that link"
 RNS-016: "A client wires its reply callback only after it receives the delivery proof, in a backchannel step that sends LINKIDENTIFY (context 0xFB) before registering the callback, so a reply sent earlier is decrypted correctly and then dropped because nothing is listening"
+RNS-017: "An LXMF message names its source by the sender's delivery address, not its identity hash: both are 16 octets from the same key pair and differ in value, and a client resolves the sender by what it finds in that field, so an identity hash there gives a reply that arrives, parses and cannot be attributed"
 DEV-006: "The BMP581 answers at I2C 0x47 with chip id 0x50; chip id is register 0x01, OSR_CONFIG 0x36 carries osr_t bits 2:0, osr_p bits 5:3 and press_en bit 6, ODR_CONFIG 0x37 carries odr_sel bits 6:2 and pwr_mode bits 1:0, and the data registers are temperature at 0x1D and pressure at 0x20, each three octets transmitted XLSB first so the most significant byte arrives last"
 API-013: "A boot step that runs longer than the watchdog timeout must feed it, because the RTC watchdog fires at 10 s and reboots the board; the espfs format loop erases roughly a thousand sectors and sits ahead of the first feed in the boot sequence, so without a feed inside the loop a board that needs to format boot-loops forever"
 ```
@@ -1282,6 +1283,22 @@ Records are grouped in the order of the topic catalog, and numbered within each 
   verification: "Found by instrumenting the client rather than the board. A probe that hooks Link.__receive showed the reply arriving with decrypt ok=True, its plaintext beginning 30 46 20 c9 -- a four-element array header and a float64 timestamp -- while has_cb=False, and Link.set_packet_callback printed after it. With replies gated on the 0xFB the same probe parsed the reply as pong (re: probe), and a telemetry request returned a map carrying TIME, INFORMATION, RAM, PRESSURE, TEMPERATURE and MAGNETIC_FIELD with readings matching what the board reports in /proc/net/rns."
 "
 
+- record_id: RNS-017
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "The source field is the sender's delivery address, not its identity hash"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "An LXMF message carries a destination address and a source address, both 16 octets, and both hold an `lxmf.delivery` destination address. A node's delivery address is derived from its identity hash but is a different value: SHA-256 of the name hash of lxmf.delivery followed by the identity hash, truncated to 16. Encryption to that node is still salted with its identity hash, because encryption targets the identity rather than the address."
+  consequence: "kernel/src/drivers/rns/lxmf.rs fills the source field with address(), the node's own delivery address, and refuses to build a message before that address exists. The two values look interchangeable -- same length, same key pair, one derived from the other -- and they are not. With the identity hash in the source field the reply was delivered, decrypted and parsed, and the client could not attribute it to a sender it knew: in the operator's words it arrived from a different address than the one the message had been sent to. The signature still verified, because the same key signed it, which is why nothing raised an error anywhere."
+  sources:
+    - "LXMF 1.2.1 LXMessage.py: pack, where source_hash comes from the source Destination rather than from its identity"
+    - "RNS 1.5.7 Destination.py: Destination.hash, the name-hash-plus-identity derivation"
+    - "kernel/src/drivers/rns/lxmf.rs: address(), and the source field in pack_message"
+    - "Measurement on this bench 2026-12-11 (core-log entry 45)"
+  verification: "Found by the operator reading the source address in the client, and confirmed on the wire afterwards. A probe that sends ping and inspects the reply reports content pong (re: probe), source_hash cf9410107ffdb40cfd2531f168025440 against the expected value, and signature_validated True; before the fix the same probe parsed the same reply with 08eb8e85 in that field. tools/tests/rns_tests.py pins that the delivery address differs from the identity hash and that this board's pair derives one from the other, so a future change that collapses them fails a test rather than a conversation."
+
+
 - record_id: DEV-006
   kind: DEVICE
   topic_id: DEV
@@ -1312,6 +1329,8 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/flash.rs: erase_sector"
     - "Measurement on this bench 2026-12-11 (core-log entry 43)"
   verification: "Found by making the condition happen: the espfs partition was erased and the board then failed to boot, stopping at the flash-size line with no further output, and a JTAG halt caught it inside esp_rom_spiflash_erase_sector with the same sector number on two samples a minute apart. The watchdog had reset it each time and the loop restarted. After adding the feed the same blank partition formatted on the first boot, which the console shows reaching the shell and the node then announcing on the network."
+
+
 
 ```
 

@@ -815,7 +815,16 @@ fn build_reply(ret: &Return, text: &str, fields: Option<&[u8]>) -> Option<Vec<u8
 /// Packs an LXMF message body: destination, source, signature and payload.
 fn pack_message(dest: [u8; HASH_LEN], text: &str, fields: Option<&[u8]>) -> Option<Vec<u8>> {
     let our_key = super::identity_key()?;
-    let our_ident = super::ident_hash()?;
+    // The source field is this node's *delivery address*, not its identity
+    // hash. They share a key pair and differ in value, and a client looks the
+    // sender up by the address it finds here: with the identity hash in this
+    // field the reply arrived and was attributed to a hash the client had never
+    // heard announce, so it could not place the sender. The identity hash still
+    // salts encryption; only the addressing field changes.
+    let our_source = address();
+    if our_source == [0u8; HASH_LEN] {
+        return None;
+    }
 
     let now = super::wall_secs_pub();
     if now < 1_577_836_800 {
@@ -848,7 +857,7 @@ fn pack_message(dest: [u8; HASH_LEN], text: &str, fields: Option<&[u8]>) -> Opti
 
     let mut hashed = Vec::with_capacity(2 * HASH_LEN + packed.len());
     hashed.extend_from_slice(&dest);
-    hashed.extend_from_slice(&our_ident);
+    hashed.extend_from_slice(&our_source);
     hashed.extend_from_slice(&packed);
     let message_hash = full_hash(&hashed);
 
@@ -871,7 +880,7 @@ fn pack_message(dest: [u8; HASH_LEN], text: &str, fields: Option<&[u8]>) -> Opti
     // the client showed the incoming message as delivered, and nothing arrived.
     let mut out = Vec::with_capacity(2 * HASH_LEN + SIG_LEN + packed.len());
     out.extend_from_slice(&dest);
-    out.extend_from_slice(&our_ident);
+    out.extend_from_slice(&our_source);
     out.extend_from_slice(&sig.to_bytes());
     out.extend_from_slice(&packed);
     Some(out)
