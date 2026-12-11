@@ -74,6 +74,9 @@ const DEST_LINK: u8 = 0x03;
 const CONTEXT_LRRTT: u8 = 0xFE;
 const CONTEXT_KEEPALIVE: u8 = 0xFA;
 const CONTEXT_LINKCLOSE: u8 = 0xFC;
+/// A peer naming itself on a link. LXMF sends this immediately after it wires
+/// its reply callback, so it marks the moment a reply becomes receivable.
+const CONTEXT_LINKIDENTIFY: u8 = 0xFB;
 const CONTEXT_LRPROOF: u8 = 0xFF;
 
 const HASH_LEN: usize = 16;
@@ -453,6 +456,14 @@ pub fn handle_link_packet(
     // hears nothing from.
     if context == CONTEXT_KEEPALIVE {
         touch_rx(dest);
+        return None;
+    }
+
+    // The peer naming itself. Its content is not needed: the signal matters,
+    // because it arrives exactly when the peer's reply callback is wired.
+    if context == CONTEXT_LINKIDENTIFY {
+        touch_rx(dest);
+        super::lxmf::peer_identified(dest);
         return None;
     }
 

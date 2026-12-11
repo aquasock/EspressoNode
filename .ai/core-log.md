@@ -1406,3 +1406,35 @@ The operator should ask the node for telemetry from Sideband's own panel and sen
 - User Test: NOT RUN
 
 ---
+
+## 44 COMMIT Unreleased 2026-12-11T14:55:24-07:00
+
+#### Coming From:
+
+Unreleased 0eb98e7
+
+#### Purpose:
+
+Make the node's answers actually reach a client, after the operator reported that a message was delivered while `ping` and telemetry both produced no reply.
+
+#### Outcome:
+
+Replies now arrive, and the cause was a race that no amount of reading the sender could have found. A client that sends a DIRECT message does not wire its reply callback when it opens the link: it does so in a backchannel step that runs only after the delivery proof has been accepted, and the first thing that step does is `identify()` on the link, which travels as a LINKIDENTIFY packet with context `0xFB`. This node was answering the instant the message arrived, so the reply overtook that setup. Instrumenting the client showed the reply arriving and decrypting correctly -- `decrypt ok=True`, plaintext beginning `30 46 20 c9`, a four-element array header and a float64 timestamp -- with `has_cb=False`, and the callback being registered a moment later. The reply was therefore built, encrypted, transmitted, decrypted and dropped, with `lxmf_replies_tx` counting it and nothing logged anywhere. Held replies now wait for the link to see an incoming `0xFB` and fall back to a timer so a peer that answers a proof without identifying is still served. Confirmed with the probe: a DIRECT `ping` returns `pong (re: probe)`, and a telemetry request returns a map carrying TIME, INFORMATION `EspressoNode, ESP32-S3, up 0h04m33s, lxmf cf9410107ffdb40cfd2531f168025440`, RAM `[271052, 6151476]`, PRESSURE 968.64, TEMPERATURE 24.58 and MAGNETIC_FIELD `[0.025, -0.320, -0.283]`. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 409 of 409 host tests, and the image is 2404096 bytes with sha256 `9fd53a9cbf491befb66344be8f21401251e3bf9d886ba391f49cb6e7c2ad0f72`. Two corrections belong with this cycle rather than after it. The previous entry's reply-layout fix, adding the destination hash to a link-carried message, was necessary but not sufficient, and the earlier record that the link path carried replies only at the transport level has been revised to what is now observed. And three things this cycle got wrong before the measurement: a delay of six hundred milliseconds was tried first on the theory that the client simply needed time, which moved the reply later without helping because the gate is a specific packet rather than an interval; a probe that bound port 4242 alongside RNS failed twice on that collision before the client's own interface was instrumented instead; and a slice edit duplicated seventy-five lines of the LXMF module, which the build caught immediately. What this does not establish is Sideband itself, which the operator has not retested since this fix. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 43 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds forty-four entries against the hundred allowed, and checked the new reference record and the revision to `RNS-015`, that the index and the record list agree at 72 lines each in the same order with no duplicate id, and that no record is SOURCED.
+
+#### Next Steps:
+
+The operator should retry `ping` and the telemetry panel in Sideband, which is the acceptance test this cycle could not run because the probe is not the client. If `ping` answers there, the command path is closed; if telemetry renders, the last open question from entry 43 is closed with it. Two things are worth doing next rather than leaving implicit. The reply gate depends on a peer sending `0xFB`, and the fallback timer covers a peer that does not, so the observable to watch is whether a reply ever takes the fallback path after eight seconds -- if it does, the peer's setup differs from the reference and the record needs revising. And the fields registry is now the natural place to grow: `FIELD_RESULTS` for the remaining command ids and `FIELD_TELEMETRY_STREAM` for a series rather than one sample, both already documented in TinyNode's reference and neither implemented here. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/link.rs
+- kernel/src/drivers/rns/lxmf.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

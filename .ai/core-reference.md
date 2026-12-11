@@ -235,6 +235,7 @@ RNS-012: "A reply to an LXMF message needs the sender's identity public key, and
 RNS-013: "This board has no RTC, so every wall-clock value after a power cycle is derived from an offset that starts at zero and reads 1970 until something sets it, which makes a Reticulum node silent because it refuses to announce with a timestamp it knows is wrong"
 RNS-014: "A client asks for telemetry through FIELD_COMMANDS (0x09), a list of single-key dicts whose keys are Sideband command ids PING 0x02, ECHO 0x03, TELEMETRY_REQUEST 0x01, and the answer goes in FIELD_TELEMETRY (0x02) as a bin wrapping a msgpack map of sensor ids TIME 0x01, PRESSURE 0x03, TEMPERATURE 0x07, MAGNETIC_FIELD 0x09, INFORMATION 0x0F, RAM 0x14, with the message content left empty because body text makes a client show it as chat"
 RNS-015: "A reply needs the sender's identity public key only if it goes out as an opportunistic packet; answering over the link the peer opened needs no key at all, because the link already carries a derived key, so a client that connects and sends without announcing is answerable on that link"
+RNS-016: "A client wires its reply callback only after it receives the delivery proof, in a backchannel step that sends LINKIDENTIFY (context 0xFB) before registering the callback, so a reply sent earlier is decrypted correctly and then dropped because nothing is listening"
 DEV-006: "The BMP581 answers at I2C 0x47 with chip id 0x50; chip id is register 0x01, OSR_CONFIG 0x36 carries osr_t bits 2:0, osr_p bits 5:3 and press_en bit 6, ODR_CONFIG 0x37 carries odr_sel bits 6:2 and pwr_mode bits 1:0, and the data registers are temperature at 0x1D and pressure at 0x20, each three octets transmitted XLSB first so the most significant byte arrives last"
 API-013: "A boot step that runs longer than the watchdog timeout must feed it, because the RTC watchdog fires at 10 s and reboots the board; the espfs format loop erases roughly a thousand sectors and sits ahead of the first feed in the boot sequence, so without a feed inside the loop a board that needs to format boot-loops forever"
 ```
@@ -1261,7 +1262,25 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/rns/link.rs: send_encrypted and is_active"
     - "kernel/src/drivers/rns/lxmf.rs: enum Return, build_reply and handle_link_message"
     - "Measurement on this bench 2026-12-11 (core-log entry 43)"
-  verification: "Confirmed by inspection of the two paths against the reference and by the failure that motivated it: before this change the board recorded `no public key for sender; reply skipped` with lxmf_messages_rx counting the arrival, which is the exact case the link path exists for. The link path itself is exercised at the transport level -- a link establishes and carries encrypted payloads in both directions -- but a full round trip of a reply over a link to a graphical client is not yet observed, so what is established here is the design and the reason, not a completed conversation."
+  verification: "Confirmed by inspection of the two paths against the reference and by the failure that motivated it: before this change the board recorded `no public key for sender; reply skipped` with lxmf_messages_rx counting the arrival, which is the exact case the link path exists for. The link path itself is exercised at the transport level -- a link establishes and carries encrypted payloads in both directions -- but a full round trip of a reply over a link to a graphical client is not yet observed, so what is established here is the design and the reason, not a completed conversation. Revised 2026-12-11 (core-log entry 44): the link path now carries a reply end to end -- an LXMF client received `pong (re: probe)` over the link it had opened -- but only once the reply waits for the peer's LINKIDENTIFY, because a client wires its reply callback after the delivery proof rather than when it opens the link (RNS-016). A reply sent immediately decrypted correctly and was discarded.
+
+- record_id: RNS-016
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A reply must wait for the peer's LINKIDENTIFY, which follows the delivery proof"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "Opening a link does not make a client ready to receive on it. An LXMF router that sends a DIRECT message wires its reply handling in a backchannel step that runs from its outbound-concluded handler, which fires when the delivery proof arrives, and that step calls identify() on the link before registering the packet callback. The identify travels as a LINKIDENTIFY packet with context 0xFB. A reply that arrives before that identify is decrypted successfully and then dropped, because the link's packet callback is still unset."
+  consequence: "kernel/src/drivers/rns/lxmf.rs holds a reply until its link has seen an incoming 0xFB, falling back to a timer so a peer that answers a proof without identifying is still served. Sending immediately is what this node did first, and the failure is invisible from the sender side: the reply is built, encrypted, transmitted, decrypted by the peer and discarded, with lxmf_replies_tx counting it and nothing logged anywhere. On a slow link such as LoRa the natural airtime hides the race; on a local UDP interface the reply can beat the peer's own setup by milliseconds. The general lesson is that a delivery proof means the message was accepted, not that the sender's link is ready to be answered on."
+  sources:
+    - "LXMF 1.2.1 LXMRouter.py: outbound_concluded's backchannel block, which calls direct_link.identify() and then delivery_link_established()"
+    - "LXMF 1.2.1 LXMRouter.py: delivery_link_established, which is what sets the link's packet callback"
+    - "RNS 1.5.7 Packet.py: LINKIDENTIFY = 0xFB"
+    - "kernel/src/drivers/rns/link.rs: CONTEXT_LINKIDENTIFY and its branch"
+    - "kernel/src/drivers/rns/lxmf.rs: peer_identified, queue_delayed and take_due_delayed"
+    - "Measurement on this bench 2026-12-11 (core-log entry 44)"
+  verification: "Found by instrumenting the client rather than the board. A probe that hooks Link.__receive showed the reply arriving with decrypt ok=True, its plaintext beginning 30 46 20 c9 -- a four-element array header and a float64 timestamp -- while has_cb=False, and Link.set_packet_callback printed after it. With replies gated on the 0xFB the same probe parsed the reply as pong (re: probe), and a telemetry request returned a map carrying TIME, INFORMATION, RAM, PRESSURE, TEMPERATURE and MAGNETIC_FIELD with readings matching what the board reports in /proc/net/rns."
+"
 
 - record_id: DEV-006
   kind: DEVICE

@@ -176,6 +176,92 @@ impl LxmfState {
 
 static STATE: Mutex<LxmfState> = Mutex::new(LxmfState::new());
 
+/// How long a reply waits before it is put on the wire, when the peer never
+/// identifies itself.
+///
+/// A client does not wire its reply callback when it opens a link. It does so
+/// only after it receives the delivery proof, in its "backchannel" step, and the
+/// first thing that step does is `identify()` -- a LINKIDENTIFY packet with
+/// context 0xfb. That packet is the signal this node waits for, because it
+/// arrives exactly when the peer is ready to receive a reply. The timer is a
+/// fallback for a peer that answers the proof without identifying.
+const REPLY_DELAY_MS: u32 = 600;
+const REPLY_FALLBACK_MS: u32 = 8_000;
+
+/// Replies waiting to go out, with the link they belong to.
+struct Delayed {
+    link_id: [u8; HASH_LEN],
+    ready_at_ms: u32,
+    fallback_at_ms: u32,
+    pkt: Vec<u8>,
+}
+
+const DELAYED_LEN: usize = 8;
+
+static DELAYED: Mutex<Vec<Delayed>> = Mutex::new(Vec::new());
+
+/// Links whose peer has identified itself, so a reply may be sent at once.
+static IDENTIFIED: Mutex<Vec<([u8; HASH_LEN], u32)>> = Mutex::new(Vec::new());
+const IDENTIFIED_LEN: usize = 4;
+
+/// Called when a peer identifies itself on a link (context 0xfb). This is the
+/// moment its reply callback is wired, so held replies for that link go now.
+pub fn peer_identified(link_id: &[u8; HASH_LEN]) {
+    let now = (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32;
+    let mut ids = IDENTIFIED.lock();
+    if ids.len() >= IDENTIFIED_LEN {
+        ids.remove(0);
+    }
+    ids.push((*link_id, now));
+    println!("[lxmf] peer identified on link {}, replies may go", hex(link_id));
+}
+
+fn link_is_identified(link_id: &[u8; HASH_LEN]) -> bool {
+    let now = (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32;
+    let ids = IDENTIFIED.lock();
+    ids.iter().any(|(id, at)| {
+        *id == *link_id && now.wrapping_sub(*at) < 60_000
+    })
+}
+
+/// Queues a reply for the given link.
+fn queue_delayed(link_id: [u8; HASH_LEN], pkt: Vec<u8>) {
+    let now = (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32;
+    let mut q = DELAYED.lock();
+    if q.len() >= DELAYED_LEN {
+        q.remove(0);
+    }
+    q.push(Delayed {
+        link_id,
+        ready_at_ms: now.wrapping_add(REPLY_DELAY_MS),
+        fallback_at_ms: now.wrapping_add(REPLY_FALLBACK_MS),
+        pkt,
+    });
+}
+
+/// Releases replies whose link has been identified, or whose fallback expired.
+fn take_due_delayed() -> Vec<Vec<u8>> {
+    let now = (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32;
+    let mut q = DELAYED.lock();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < q.len() {
+        let d = &q[i];
+        let past_min = now.wrapping_sub(d.ready_at_ms) < 0x8000_0000;
+        let past_fallback = now.wrapping_sub(d.fallback_at_ms) < 0x8000_0000;
+        let identified = link_is_identified(&d.link_id);
+        // An empty link id means the reply is not link-bound; send it when the
+        // minimum delay is up.
+        let unbound = d.link_id == [0u8; HASH_LEN];
+        if (past_min && (identified || unbound)) || past_fallback {
+            out.push(q.remove(i).pkt);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Set once the delivery destination has been announced.
 static ANNOUNCED: AtomicU32 = AtomicU32::new(0);
 
@@ -574,9 +660,15 @@ fn finish_message(msg: Message, id: [u8; 32], ret: Return) -> Option<Vec<u8>> {
 
     match build_reply(&ret, &reply_text, reply_fields.as_deref()) {
         Some(pkt) => {
+            // Held briefly rather than sent from here: see REPLY_DELAY_MS.
+            let link_id = match &ret {
+                Return::OnLink { link_id, .. } => *link_id,
+                Return::Opportunistic { .. } => [0u8; HASH_LEN],
+            };
+            queue_delayed(link_id, pkt);
             let mut st = STATE.lock();
             st.replies_tx = st.replies_tx.saturating_add(1);
-            Some(pkt)
+            None
         }
         None => {
             let mut st = STATE.lock();
@@ -770,11 +862,19 @@ fn pack_message(dest: [u8; HASH_LEN], text: &str, fields: Option<&[u8]>) -> Opti
         SigningKey::from_bytes(&signing_key).sign(&to_sign)
     };
 
-    let mut inside = Vec::with_capacity(HASH_LEN + SIG_LEN + packed.len());
-    inside.extend_from_slice(&our_ident);
-    inside.extend_from_slice(&sig.to_bytes());
-    inside.extend_from_slice(&packed);
-    Some(inside)
+    // The full message is destination, source, signature and payload. The
+    // destination is included here and stripped only by the opportunistic path,
+    // because that form carries it in the packet header instead. A reply sent
+    // over a link is parsed with no such header, so omitting it makes the
+    // receiver read the source hash as the destination and discard the message
+    // -- which is what happened on hardware: lxmf_replies_tx counted the reply,
+    // the client showed the incoming message as delivered, and nothing arrived.
+    let mut out = Vec::with_capacity(2 * HASH_LEN + SIG_LEN + packed.len());
+    out.extend_from_slice(&dest);
+    out.extend_from_slice(&our_ident);
+    out.extend_from_slice(&sig.to_bytes());
+    out.extend_from_slice(&packed);
+    Some(out)
 }
 
 /// Handles an LXMF message that arrived decrypted over a link. Unlike the
@@ -837,7 +937,11 @@ fn build_opportunistic_fields(
     text: &str,
     fields: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
-    let inside = pack_message(*peer_dest, text, fields)?;
+    let full = pack_message(*peer_dest, text, fields)?;
+    // An opportunistic packet carries the destination in its header and the
+    // receiver prepends it again, so the encrypted plaintext starts at the
+    // source hash rather than repeating the destination.
+    let inside = &full[HASH_LEN..];
 
     let peer_identity = {
         let mut h = [0u8; HASH_LEN];
@@ -845,7 +949,7 @@ fn build_opportunistic_fields(
         h
     };
 
-    let ciphertext = encrypt_to(peer_key, &peer_identity, &inside)?;
+    let ciphertext = encrypt_to(peer_key, &peer_identity, inside)?;
 
     // DATA packet to the peer's delivery destination, destination type SINGLE.
     let flags = (HEADER_1 << 6) | (DEST_SINGLE << 2) | TYPE_DATA;
@@ -920,16 +1024,18 @@ pub fn announced() -> bool {
 /// why losing the clock matters twice: the guard inside `announce()` refuses
 /// below 2020, so the timer is harmless before `sntp`.
 pub fn pump() -> Vec<Vec<u8>> {
+    let mut ready = take_due_delayed();
+
     // Check the clock BEFORE claiming the interval. The first version stored the
     // next slot and then bailed on an unset clock, so the first announce after
     // the clock was finally set waited a further full interval for nothing.
     if super::wall_secs_pub() < 1_577_836_800 {
-        return Vec::new();
+        return ready;
     }
 
     let now = (crate::arch::xtensa::timer::uptime_ms() & 0xFFFF_FFFF) as u32;
     if now < NEXT_ANNOUNCE_MS.load(Ordering::Relaxed) {
-        return Vec::new();
+        return ready;
     }
     NEXT_ANNOUNCE_MS.store(now.wrapping_add(ANNOUNCE_INTERVAL_MS), Ordering::Relaxed);
 
@@ -947,10 +1053,11 @@ pub fn pump() -> Vec<Vec<u8>> {
     match super::announce_for(APP_NAME, ASPECTS, Some(&app_data)) {
         Ok(bytes) => {
             ANNOUNCED.fetch_add(1, Ordering::Relaxed);
-            alloc::vec![bytes]
+            ready.push(bytes);
         }
-        Err(_) => Vec::new(),
+        Err(_) => {}
     }
+    ready
 }
 
 /// Message counters and the last message, for `/proc/net/rns`.

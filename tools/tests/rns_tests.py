@@ -747,5 +747,47 @@ class TestBmp581Scaling(unittest.TestCase):
         self.assertAlmostEqual(raw / 65536.0, 127.5, places=2)
 
 
+class TestLxmfReplyLayout(unittest.TestCase):
+    """Where the destination hash goes, and where it does not.
+
+    A message on the wire is destination, source, signature, payload. An
+    opportunistic packet carries the destination in its header and the receiver
+    prepends it, so its encrypted plaintext starts at the source. A reply over a
+    link has no such header, so it must keep the destination. Omitting it there
+    makes the receiver read the source hash as the destination: the reply is
+    sent, counted, and silently dropped by the client.
+    """
+
+    DEST = bytes.fromhex("aabbccddeeff00112233445566778899")
+    SRC = bytes.fromhex("112233445566778899aabbccddeeff00")
+    SIG = bytes(range(64))
+    PAYLOAD = bytes.fromhex("94cb41dad27480000000c400c40568656c6c6f80")
+
+    FULL = DEST + SRC + SIG + PAYLOAD
+
+    def test_full_message_starts_with_destination(self):
+        self.assertEqual(self.FULL[:16], self.DEST)
+
+    def test_full_message_field_order(self):
+        self.assertEqual(self.FULL[16:32], self.SRC)
+        self.assertEqual(self.FULL[32:96], self.SIG)
+        self.assertEqual(self.FULL[96:], self.PAYLOAD)
+
+    def test_opportunistic_plaintext_omits_the_destination(self):
+        # What the packet encrypts: everything after the destination.
+        inside = self.FULL[16:]
+        self.assertEqual(inside[:16], self.SRC)
+        self.assertNotEqual(inside[:16], self.DEST)
+        self.assertEqual(len(inside), len(self.FULL) - 16)
+
+    def test_reading_a_link_reply_without_destination_misparses(self):
+        # If the destination is omitted, the receiver takes the source as the
+        # destination, which is why this was invisible on the wire.
+        wrong = self.FULL[16:]
+        as_parsed_dest = wrong[:16]
+        self.assertEqual(as_parsed_dest, self.SRC)
+        self.assertNotEqual(as_parsed_dest, self.DEST)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
