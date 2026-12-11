@@ -238,6 +238,7 @@ RNS-015: "A reply needs the sender's identity public key only if it goes out as 
 RNS-016: "A client wires its reply callback only after it receives the delivery proof, in a backchannel step that sends LINKIDENTIFY (context 0xFB) before registering the callback, so a reply sent earlier is decrypted correctly and then dropped because nothing is listening"
 RNS-017: "An LXMF message names its source by the sender's delivery address, not its identity hash: both are 16 octets from the same key pair and differ in value, and a client resolves the sender by what it finds in that field, so an identity hash there gives a reply that arrives, parses and cannot be attributed"
 RNS-018: "A Reticulum signature proves an identity, never a permission: anyone can mint a keypair and announce, so authorisation is a separate decision the node must make, and this project fails closed with no list meaning nobody where the T-Watch list fails open when absent for backward compatibility"
+RNS-019: "An NMEA RMC sentence carries position as ddmm.mmmm with a separate hemisphere, latitude using two degree digits and longitude three, so the split depends on the field; this receiver also reports a battery-backed time and a position that agrees with its location, and the SHT4x needs 8.3 ms between the measure command and the read or it NACKs"
 TOL-007: "Wall time on this board is uptime plus an anchor plus a slew in progress, and only drivers/clock.rs may move it: sources rank GpsFix over Ntp over GpsRtc over Unset, a lower rank never overwrites a higher one, corrections never jump backwards, small ones are slewed over a bounded window and large forward ones are stepped"
 DEV-006: "The BMP581 answers at I2C 0x47 with chip id 0x50; chip id is register 0x01, OSR_CONFIG 0x36 carries osr_t bits 2:0, osr_p bits 5:3 and press_en bit 6, ODR_CONFIG 0x37 carries odr_sel bits 6:2 and pwr_mode bits 1:0, and the data registers are temperature at 0x1D and pressure at 0x20, each three octets transmitted XLSB first so the most significant byte arrives last"
 API-013: "A boot step that runs longer than the watchdog timeout must feed it, because the RTC watchdog fires at 10 s and reboots the board; the espfs format loop erases roughly a thousand sectors and sits ahead of the first feed in the boot sequence, so without a feed inside the loop a board that needs to format boot-loops forever"
@@ -1319,7 +1320,24 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/rns/allow.rs: Grant, permits, add, remove, set_open and the NVS record"
     - "kernel/src/drivers/rns/lxmf.rs: authorise, and its call at the top of finish_message"
     - "Measurement on this bench 2026-12-11 (core-log entry 49)"
-  verification: "Confirmed on hardware. A freshly flashed board reports `allow_mode: closed` and `allow_entries: 0`, so an unlisted peer is refused by default; adding an identity with `rns allow` moves it to `allow_mode: list` with the entry and its uid shown, and that survives a reset with the entry intact; `rns disallow` returns it to closed with no entries. The storage checksum has a host test that flips one octet and expects detection, and the 32-hex parser is tested against short, non-hex and uppercase input, because an entry that parsed to the wrong identity would grant the wrong peer."
+  verification: "Confirmed on hardware. A freshly flashed board reports `allow_mode: closed` and `allow_entries: 0`, so an unlisted peer is refused by default; adding an identity with `rns allow` moves it to `allow_mode: list` with the entry and its uid shown, and that survives a reset with the entry intact; `rns disallow` returns it to closed with no entries. The storage checksum has a host test that flips one octet and expects detection, and the 32-hex parser is tested against short, non-hex and uppercase input, because an entry that parsed to the wrong identity would grant the wrong peer.
+
+- record_id: RNS-019
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "RMC position is ddmm.mmmm with a hemisphere, and the SHT4x needs a settling delay"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "An NMEA RMC sentence carries latitude as ddmm.mmmm followed by N or S, and longitude as dddmm.mmmm followed by E or W. The degrees and decimal minutes are concatenated with no separator, so the split depends on the field: latitude has two degree digits and longitude three. Position is only meaningful when the status field is A; with V the receiver reports its last known or zeroed values. Separately, the SHT4x at I2C 0x44 is command-driven and needs up to 8.3 ms between a high-precision measure command (0xFD) and the read of its six-octet reply, which it NACKs if the read arrives early."
+  consequence: "kernel/src/drivers/gps.rs gained nmea_degrees and now returns latitude and longitude only when the fix is valid, because writing a position without one into telemetry would be a plausible lie rather than a missing value. kernel/src/drivers/sensors.rs gained the SHT4x humidity reader, which supplies SID_HUMIDITY 0x08 -- the one measurement the BMP581 cannot make -- and verifies both CRC-8 words before believing either number. The delay matters because the failure is silent: without it the command is accepted, the read is refused, and the field simply reports absent, which looks like a missing sensor rather than a timing fault. Both facts were found by running the code rather than by reading a datasheet first."
+  sources:
+    - "NMEA 0183 RMC sentence layout: time, status, latitude, N/S, longitude, E/W, speed, course, date"
+    - "Sensirion SHT4x datasheet: measure command 0xFD, maximum measurement duration 8.3 ms, CRC-8 polynomial 0x31"
+    - "kernel/src/drivers/gps.rs: nmea_degrees, TimeReading and last_fix"
+    - "kernel/src/drivers/sensors.rs: sht4x_humidity, delay_us and crc8"
+    - "Measurement on this bench 2026-12-11 (core-log entry 50)"
+  verification: "Confirmed on hardware. The board reports `gnss_position: 33.293780,-111.881018`, which is a location in Arizona and consistent with the project's America/Phoenix timezone, and it moves slightly between samples as a fix refines. `sensors_humidity` reads 33.36 percent against `sensors_temperature` 26.25 from the BMP581. Before the delay was added the humidity field reported `-` while temperature and pressure both worked, which is the silent-NACK symptom described above; with a 9 ms settle both CRCs verify and the value appears. tools/tests/rns_tests.py pins the two-digit against three-digit split, the sign convention, the rejection of minutes at or above sixty, and that an unknown hemisphere is refused."
+"
 
 
 - record_id: TOL-007

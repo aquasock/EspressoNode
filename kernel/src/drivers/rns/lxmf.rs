@@ -75,8 +75,10 @@ const CMD_ECHO: u64 = 0x03;
 
 /// Sideband's sensor ids for FIELD_TELEMETRY.
 const SID_TIME: u64 = 0x01;
+const SID_LOCATION: u64 = 0x02;
 const SID_PRESSURE: u64 = 0x03;
 const SID_TEMPERATURE: u64 = 0x07;
+const SID_HUMIDITY: u64 = 0x08;
 const SID_MAGNETIC_FIELD: u64 = 0x09;
 const SID_INFORMATION: u64 = 0x0F;
 const SID_RAM: u64 = 0x14;
@@ -765,6 +767,7 @@ fn telemetry_field() -> Option<Vec<u8>> {
 fn telemetry_map() -> Vec<u8> {
     let mut entries = 3usize; // TIME, INFORMATION, RAM
     let sensors = crate::drivers::sensors::snapshot();
+    let fix = crate::drivers::gps::last_fix();
     if sensors.pressure.is_some() {
         entries += 1;
     }
@@ -772,6 +775,12 @@ fn telemetry_map() -> Vec<u8> {
         entries += 1;
     }
     if sensors.magnetic.is_some() {
+        entries += 1;
+    }
+    if sensors.humidity.is_some() {
+        entries += 1;
+    }
+    if fix.is_some() {
         entries += 1;
     }
 
@@ -801,6 +810,19 @@ fn telemetry_map() -> Vec<u8> {
     if let Some(t) = sensors.temperature {
         e.uint(SID_TEMPERATURE);
         e.f64(t as f64);
+    }
+    if let Some(h) = sensors.humidity {
+        e.uint(SID_HUMIDITY);
+        e.f64(h as f64);
+    }
+    // LOCATION is a two-element array of latitude then longitude in decimal
+    // degrees, and is only written when there is a real fix: a position
+    // without one is the receiver's stale field and would be a plausible lie.
+    if let Some((lat, lon)) = fix {
+        e.uint(SID_LOCATION);
+        e.array_len(2);
+        e.f64(lat);
+        e.f64(lon);
     }
     if let Some(m) = sensors.magnetic {
         e.uint(SID_MAGNETIC_FIELD);

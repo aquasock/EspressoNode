@@ -37,6 +37,8 @@
 //! `*CS` checksum before believing anything — a half-read sentence is common
 //! because the poll can land mid-sentence.
 
+use core::sync::atomic::Ordering;
+
 use crate::arch::xtensa::sync::Mutex;
 use crate::drivers::{clock, i2c};
 use crate::prelude::*;
@@ -54,6 +56,32 @@ pub struct TimeReading {
     pub unix_secs: u64,
     /// True when the receiver reports a valid fix.
     pub fix: bool,
+    /// Decimal degrees, north positive. `None` without a fix.
+    pub latitude: Option<f64>,
+    /// Decimal degrees, east positive. `None` without a fix.
+    pub longitude: Option<f64>,
+}
+
+/// Converts an NMEA `ddmm.mmmm` field and its hemisphere into decimal degrees.
+///
+/// The field is degrees and decimal minutes concatenated with no separator, and
+/// the split depends on how many degree digits the coordinate has: latitude is
+/// two and longitude is three, which is the only reason this takes a width.
+pub fn nmea_degrees(field: &str, hemi: &str, deg_digits: usize) -> Option<f64> {
+    if field.len() < deg_digits + 2 {
+        return None;
+    }
+    let deg: f64 = field.get(..deg_digits)?.parse().ok()?;
+    let min: f64 = field.get(deg_digits..)?.parse().ok()?;
+    if !(0.0..60.0).contains(&min) {
+        return None;
+    }
+    let v = deg + min / 60.0;
+    Some(match hemi {
+        "S" | "W" => -v,
+        "N" | "E" => v,
+        _ => return None,
+    })
 }
 
 /// Converts a `ddmmyy` date and `hhmmss.sss` time to unix seconds.
@@ -133,15 +161,36 @@ pub fn parse_rmc(sentence: &str) -> Option<TimeReading> {
     }
     let time = parts.next()?;
     let status = parts.next()?;
-    // lat, N/S, lon, E/W, speed, course
-    for _ in 0..6 {
-        parts.next()?;
-    }
+    let lat = parts.next()?;
+    let lat_h = parts.next()?;
+    let lon = parts.next()?;
+    let lon_h = parts.next()?;
+    // speed, course
+    parts.next()?;
+    parts.next()?;
     let date = parts.next()?;
 
     let unix_secs = to_unix(date, time)?;
     let fix = status == "A";
-    Some(TimeReading { unix_secs, fix })
+
+    // A position without a fix is the receiver's last known or a zeroed field,
+    // and reporting either as a location would be a plausible lie. Only a valid
+    // fix yields coordinates.
+    let (latitude, longitude) = if fix {
+        (
+            nmea_degrees(lat, lat_h, 2),
+            nmea_degrees(lon, lon_h, 3),
+        )
+    } else {
+        (None, None)
+    };
+
+    Some(TimeReading {
+        unix_secs,
+        fix,
+        latitude,
+        longitude,
+    })
 }
 
 /// Accumulates octets from the receiver into whole sentences.
@@ -224,7 +273,12 @@ pub fn poll_time() -> Option<TimeReading> {
     // behind a sawtooth in the clock: 128 octets per pump is less than a second
     // of output, so the queue grew and every reading was progressively older,
     // which alternated the measured error between roughly two and five seconds.
-    for _ in 0..32 {
+    // Drain generously. A budget of 32 reads (1 KB) was measured to lag the
+    // receiver: the queue grew, the newest sentence in each window was seconds
+    // old, and the clock slewed against stale time in a 3-to-5 second sawtooth.
+    // The reads stop as soon as the receiver returns padding, so a larger bound
+    // costs nothing when the queue is already empty.
+    for _ in 0..256 {
         if i2c::read(GNSS_ADDR, &mut chunk).is_err() {
             break;
         }
@@ -272,6 +326,16 @@ pub fn submit_time() -> Option<clock::Source> {
         *last = Some(r.unix_secs);
     }
 
+    // A reading that is far behind our own clock is a stale buffer rather than a
+    // measurement. Correcting toward it would drag the clock backwards in
+    // several steps, which is worse than ignoring one sample: the next fresh
+    // sentence arrives within a second.
+    let now = clock::wall_secs();
+    if now >= clock::MIN_PLAUSIBLE_SECS && now.saturating_sub(r.unix_secs) > 3 {
+        STALE.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+
     let src = if r.fix {
         clock::Source::GpsFix
     } else {
@@ -283,6 +347,9 @@ pub fn submit_time() -> Option<clock::Source> {
     }
 }
 
+/// Readings discarded as stale, so a stuck queue is visible rather than silent.
+static STALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 /// The second last offered, so a repeated reading is not re-submitted.
 static LAST_SUBMITTED: Mutex<Option<u64>> = Mutex::new(None);
 
@@ -292,14 +359,32 @@ static LAST_SUBMITTED: Mutex<Option<u64>> = Mutex::new(None);
 /// fact just been set from it.
 static LAST: Mutex<Option<TimeReading>> = Mutex::new(None);
 
+/// The last position with a valid fix, if one has been seen. Used by telemetry,
+/// which runs on a client's request and must not drive the bus itself.
+pub fn last_fix() -> Option<(f64, f64)> {
+    let r = (*LAST.lock())?;
+    match (r.latitude, r.longitude) {
+        (Some(a), Some(b)) if r.fix => Some((a, b)),
+        _ => None,
+    }
+}
+
 /// State for `/proc/net/rns`.
 pub fn render() -> String {
     match *LAST.lock() {
-        Some(r) => alloc::format!(
-            "gnss_fix: {}\ngnss_time: {}\n",
-            if r.fix { "yes" } else { "no" },
-            r.unix_secs
-        ),
+        Some(r) => {
+            let pos = match (r.latitude, r.longitude) {
+                (Some(a), Some(b)) => alloc::format!("{:.6},{:.6}", a, b),
+                _ => String::from("-"),
+            };
+            alloc::format!(
+                "gnss_fix: {}\ngnss_time: {}\ngnss_position: {}\ngnss_stale: {}\n",
+                if r.fix { "yes" } else { "no" },
+                r.unix_secs,
+                pos,
+                STALE.load(Ordering::Relaxed)
+            )
+        }
         None => String::from("gnss_fix: unknown\ngnss_time: -\n"),
     }
 }

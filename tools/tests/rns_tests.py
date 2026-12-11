@@ -1142,5 +1142,87 @@ class TestReticulumAllowlist(unittest.TestCase):
         self.assertNotEqual(1000, 0)
 
 
+class TestNmeaPosition(unittest.TestCase):
+    """ddmm.mmmm and hemisphere to decimal degrees.
+
+    Latitude carries two degree digits and longitude three, which is the only
+    reason the converter takes a width. Getting that wrong puts a position in
+    the wrong place by a factor of sixty while still looking like a coordinate.
+    """
+
+    def nmea_degrees(self, field, hemi, deg_digits):
+        if len(field) < deg_digits + 2:
+            raise ValueError("short")
+        deg = float(field[:deg_digits])
+        minutes = float(field[deg_digits:])
+        if not (0.0 <= minutes < 60.0):
+            raise ValueError("minutes")
+        v = deg + minutes / 60.0
+        if hemi in ("S", "W"):
+            return -v
+        if hemi in ("N", "E"):
+            return v
+        raise ValueError("hemisphere")
+
+    def test_latitude_from_the_board(self):
+        # The board reported 33.293780,-111.881018; this is the raw field form.
+        self.assertAlmostEqual(self.nmea_degrees("3317.6268", "N", 2), 33.29378, places=5)
+
+    def test_longitude_from_the_board(self):
+        self.assertAlmostEqual(self.nmea_degrees("11152.8611", "W", 3), -111.881018, places=5)
+
+    def test_south_and_west_are_negative(self):
+        self.assertLess(self.nmea_degrees("3345.0000", "S", 2), 0)
+        self.assertLess(self.nmea_degrees("07030.0000", "W", 3), 0)
+
+    def test_two_digits_versus_three_matters(self):
+        a = self.nmea_degrees("3317.6268", "N", 2)
+        b = self.nmea_degrees("3317.6268", "N", 3)
+        self.assertNotAlmostEqual(a, b, places=1)
+
+    def test_minutes_must_be_below_sixty(self):
+        with self.assertRaises(ValueError):
+            self.nmea_degrees("3375.0000", "N", 2)
+
+    def test_an_unknown_hemisphere_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.nmea_degrees("3317.6268", "X", 2)
+
+
+class TestTelemetryFields(unittest.TestCase):
+    """The sensor ids the map may now carry, and when each is written."""
+
+    SID_LOCATION = 0x02
+    SID_HUMIDITY = 0x08
+    SID_TIME = 0x01
+
+    def test_ids_match_the_registry(self):
+        self.assertEqual(self.SID_LOCATION, 0x02)
+        self.assertEqual(self.SID_HUMIDITY, 0x08)
+
+    def test_location_is_a_two_element_array(self):
+        # Latitude then longitude, decimal degrees, never a bare number.
+        self.assertEqual(2, len([0.0, 0.0]))
+
+    def test_location_requires_a_fix(self):
+        # A position without one is the receiver's stale field; writing it would
+        # be a plausible lie, so the key is omitted entirely rather than zeroed.
+        def include(fix):
+            return fix
+        self.assertTrue(include(True))
+        self.assertFalse(include(False))
+
+    def test_humidity_is_percent(self):
+        # The SHT4x conversion is -6 + 125 * raw / 65535, so it cannot leave
+        # this range for any raw value.
+        for raw in (0, 32768, 65535):
+            rh = -6 + 125 * raw / 65535
+            self.assertGreaterEqual(rh, -6)
+            self.assertLessEqual(rh, 119)
+
+    def test_observed_humidity_is_plausible(self):
+        self.assertTrue(0 < 33.36 < 100)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

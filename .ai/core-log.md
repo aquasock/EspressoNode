@@ -1604,3 +1604,36 @@ The operator should send the node a message from Sideband and expect silence, th
 - User Test: NOT RUN
 
 ---
+
+## 50 COMMIT Unreleased 2026-12-11T16:13:41-07:00
+
+#### Coming From:
+
+Unreleased e7d721e
+
+#### Purpose:
+
+Confirm the authorisation gate end to end now that the client could be closed, and fill the two telemetry fields that the fitted, identified sensors could already supply.
+
+#### Outcome:
+
+The gate is proven in both directions and telemetry now carries humidity and a position. With the allowlist closed, a probe sent a message and got no reply while `/proc/net/rns` recorded `allow_refusals: 1` and `allow_last_refused: aca31af0441d81dbec71e82da0b4b5f5`, so a locked-out operator is told what to allow rather than being left to guess; `rns allow` on that hash moved the mode to `list`, and the same probe then received `pong (re: auth)`. That round trip is what entry 49 could not run, because the client held port 4242. Telemetry gained `SID_HUMIDITY` 0x08 from the SHT4x and `SID_LOCATION` 0x02 from the receiver, and both are real: humidity reads 33.36 percent against 26.25 C from the BMP581, and the position is 33.293780,-111.881018, which is in Arizona and consistent with this project's America/Phoenix timezone, moving slightly between samples as a fix refines. Two defects were found by running it. The SHT4x reported absent at first because the read followed the measure command with no settling time, and the part NACKs a read that arrives before its 8.3 ms conversion finishes -- the command was accepted, the read refused, and the field simply showed `-`, which looks like a missing sensor rather than a timing fault; a 9 ms delay fixed it and both CRC words verify. And the clock's sawtooth returned, which was the receiver-drain budget being too small: at 32 reads of 32 octets the poll could not keep up with what the part produced, so the newest sentence in each window was seconds old and the clock slewed against stale time in a 3-to-5 second oscillation. The budget is now 256 reads, which costs nothing when the queue is already empty because the loop stops on padding, and a reading more than three seconds behind the running clock is discarded as stale with `gnss_stale` counting it. After that the board logged no clock corrections at all over twenty seconds. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, 463 of 463 host tests including eleven new ones over the NMEA degrees conversion and the telemetry field rules, and the image is 2437984 bytes with sha256 `c3a5105eb927c8e94956477392f875b77fa16a00dd55ea104c029a0cb932975d`, written at 0x20000 with a verified hash. What this does not establish is Sideband rendering either new field: the probe is not the client, and a graphical panel is the only thing that shows whether a location and a humidity row appear as a person expects. The operator has not tested this cycle, so User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 49 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, confirmed the log holds fifty entries against the hundred allowed, and checked the new reference record, that the index and the record list agree at 76 lines each in the same order with no duplicate id, that every record carries all six required keys, and that no record is SOURCED.
+
+#### Next Steps:
+
+Sideband is the acceptance test for both new fields, and the specific thing to look for is whether a location row appears with the coordinates rather than as a blank or an error, since a client validates `SID_LOCATION` as a two-element array and this node writes it only when a fix is valid. The allowlist now needs the operator's own identity added before his client can talk to the node at all, and `allow_last_refused` is what tells him the hash; that is the first thing to do rather than the last. After that the remaining sensor work is small: the receiver's satellite count and fix quality come in the GGA and GSV sentences already arriving, and `SID_SNR` and `SID_PHYSICAL_LINK` would round out what a client can show. The two deadbands and the three-second staleness guard are the parts most likely to need revisiting, since all three are tuned to what a source can claim rather than measured against a reference, and a long run that visibly lags the host would mean the GPS deadband is too wide. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/gps.rs
+- kernel/src/drivers/rns/lxmf.rs
+- kernel/src/drivers/sensors.rs
+- tools/tests/rns_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

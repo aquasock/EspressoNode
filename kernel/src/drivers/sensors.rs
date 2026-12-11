@@ -70,6 +70,8 @@ pub struct Snapshot {
     pub pressure: Option<f32>,
     /// Gauss, x/y/z.
     pub magnetic: Option<[f64; 3]>,
+    /// Percent relative humidity, from the SHT4x. The BMP581 cannot measure it.
+    pub humidity: Option<f32>,
 }
 
 static LAST_GOOD: Mutex<Option<Snapshot>> = Mutex::new(None);
@@ -85,11 +87,12 @@ pub fn snapshot() -> Snapshot {
     s.temperature = bmp_temperature();
     s.pressure = bmp_pressure();
     s.magnetic = lis_magnetic();
+    s.humidity = sht4x_humidity();
 
     // Keep the last complete reading, so a transient I2C failure during a
     // telemetry request does not blank the whole map.
     let mut g = LAST_GOOD.lock();
-    if s.temperature.is_some() || s.pressure.is_some() || s.magnetic.is_some() {
+    if s.temperature.is_some() || s.pressure.is_some() || s.magnetic.is_some() || s.humidity.is_some() {
         *g = Some(s);
         s
     } else {
@@ -177,6 +180,64 @@ fn bmp_temperature() -> Option<f32> {
     Some(raw as f32 / 65536.0)
 }
 
+/// The SHT4x is command-driven, not a register file: a soft reset then a
+/// high-precision measurement, and the six octets that follow carry temperature,
+/// its CRC, humidity and its CRC. Both checks are verified, because an unchecked
+/// value from this part is indistinguishable from a plausible one -- a corrupted
+/// temperature is still a number in range.
+///
+/// One measurement costs about 8 ms at high precision, so this is called on the
+/// telemetry path rather than in a timer.
+fn sht4x_humidity() -> Option<f32> {
+    const SHT_ADDR: u8 = 0x44;
+    const CMD_MEASURE_HIGH: u8 = 0xFD;
+
+    if i2c::write(SHT_ADDR, &[CMD_MEASURE_HIGH]).is_err() {
+        return None;
+    }
+    // A high-precision measurement takes up to 8.3 ms, and the part NACKs a read
+    // that arrives before it has finished. Reading straight after the command was
+    // the reason humidity reported as absent while temperature and pressure both
+    // worked: the command was accepted and the read refused.
+    delay_us(9_000);
+    let mut b = [0u8; 6];
+    if i2c::read(SHT_ADDR, &mut b).is_err() {
+        return None;
+    }
+    if crc8(&b[0..2]) != b[2] || crc8(&b[3..5]) != b[5] {
+        return None;
+    }
+    let raw = ((b[3] as u32) << 8) | (b[4] as u32);
+    // Datasheet: RH = -6 + 125 * raw / 65535.
+    Some(-6.0 + 125.0 * raw as f32 / 65535.0)
+}
+
+/// Busy-wait, for the one command in this file that has a documented settling
+/// time. Short enough not to need the scheduler.
+fn delay_us(us: u32) {
+    let start = esp_hal::time::now().duration_since_epoch().to_micros();
+    while esp_hal::time::now().duration_since_epoch().to_micros().wrapping_sub(start) < us as u64 {
+        core::hint::spin_loop();
+    }
+}
+
+/// CRC-8 with polynomial 0x31 and initial value 0xFF, as both Sensirion
+/// sensors in this tree specify.
+fn crc8(data: &[u8]) -> u8 {
+    let mut crc: u8 = 0xFF;
+    for &byte in data {
+        crc ^= byte;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x31
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
 /// Reads the magnetometer. Little-endian 16-bit per axis at the reset full scale
 /// of +/-4 gauss, whose sensitivity is 6842 LSB/gauss.
 fn lis_magnetic() -> Option<[f64; 3]> {
@@ -207,9 +268,10 @@ fn lis_magnetic() -> Option<[f64; 3]> {
 pub fn render() -> String {
     let s = snapshot();
     alloc::format!(
-        "sensors_temperature: {}\nsensors_pressure: {}\nsensors_magnetic: {}\n",
+        "sensors_temperature: {}\nsensors_pressure: {}\nsensors_humidity: {}\nsensors_magnetic: {}\n",
         s.temperature.map(|v| alloc::format!("{:.2}", v)).unwrap_or_else(|| String::from("-")),
         s.pressure.map(|v| alloc::format!("{:.2}", v)).unwrap_or_else(|| String::from("-")),
+        s.humidity.map(|v| alloc::format!("{:.2}", v)).unwrap_or_else(|| String::from("-")),
         s.magnetic
             .map(|m| alloc::format!("{:.3},{:.3},{:.3}", m[0], m[1], m[2]))
             .unwrap_or_else(|| String::from("-")),
