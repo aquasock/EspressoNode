@@ -1668,3 +1668,33 @@ The operator should send `hello` again and expect `espressonode received: hello`
 - User Test: NOT RUN
 
 ---
+
+## 52 COMMIT Unreleased 2026-12-11T16:23:59-07:00
+
+#### Coming From:
+
+Unreleased f39aaa1
+
+#### Purpose:
+
+Record the operator's hardware result for the authorisation and telemetry cycle, whose entry could only report the agent-run evidence because the commit was made before the client had been pointed at the board.
+
+#### Outcome:
+
+The operator reported PASS against Sideband for both paths: `hello` is answered with `espressonode received: hello`, and telemetry arrives and renders. The board's own counters agree and are the independent half of it, reading `lxmf_messages_rx: 2`, `lxmf_replies_tx: 2` and `lxmf_telemetry_tx: 2`, with `allow_mode: list` holding one entry, `bf47faf8b2b9421f95781c49eda57600`, which is the client's own identity and nobody else's. That single-entry state is worth recording because it is the intended result of the cycle rather than an incidental one: a node that answers one client and refuses the rest, with the client able to see that everything it asked for came back. Two further readings from the same capture confirm the earlier cycles are still holding under ordinary use: `clock_source: gps_fix` with a position of 33.293848,-111.880940, and `sensors_humidity: 33.36`, so the clock, the fix, the SHT4x and the authorisation gate are all working at once rather than one at a time. No code changed in this cycle, so nothing was built or deployed and the image on the board is unchanged from `01766c738354a5047fac1eb627acc44aa4648070d57e38c82fab7d5e1c73bc8d`. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 51 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, confirmed the log holds fifty-two entries against the hundred allowed, and checked the revision to `RNS-018`, that the index and the record list agree at 76 lines each in the same order with no duplicate id, that every record carries all six required keys, and that no record is SOURCED.
+
+#### Next Steps:
+
+The node now does what the operator asked for at the start of this arc: it is found by Sideband, answers a message, reports the sensors it has, keeps correct time without a network, and refuses strangers. The remaining diagnostic gap is the one named in entry 51 and still open -- a message can also vanish for an unverified signature, a failed decrypt or a duplicate, and those three still increment counters nobody watches while only a refusal is now announced. The two natural extensions are `FIELD_RESULTS` for the remaining Sideband command ids and the GGA and GSV sentences for satellite count and fix quality, neither of which is implemented. Two operational facts should be acted on rather than carried forward again: a DHCP reservation on 10.10.0.37, since Sideband's `forward_ip` is fixed, and that only one process may bind 4242, so a scripted probe and the client cannot run together. Beyond Reticulum the queue is unchanged: the panel is still dark after entry 36, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
