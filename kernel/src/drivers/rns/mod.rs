@@ -418,6 +418,7 @@ pub fn render() -> String {
     out.push_str(&link::render());
     out.push_str(&lxmf::render());
     out.push_str(&crate::drivers::ntp::render());
+    out.push_str(&crate::drivers::sensors::render());
     out.push_str("paths:\n");
     out.push_str(&transport::render_paths());
 

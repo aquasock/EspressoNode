@@ -262,6 +262,9 @@ fn main() -> ! {
     if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO11, peripherals.GPIO12) {
         println!("[kernel] warning: i2c::init failed: {:?}", e);
     }
+
+    // Telemetry sources. A failure is reported and leaves the fields absent.
+    drivers::sensors::init();
     if let Err(e) = drivers::spi::init(
         peripherals.SPI2,
         peripherals.GPIO48,

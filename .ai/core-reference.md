@@ -154,6 +154,10 @@ rules:
 | Why does a sent message sit at 50 percent and never arrive | `RNS-011` |
 | Can the node reply to a peer that never announced | `RNS-012` |
 | Why is a Reticulum node silent after a power cycle | `RNS-013` |
+| How does a client ask an LXMF node for telemetry | `RNS-014` |
+| How does a node answer a peer that never announced | `RNS-015` |
+| What registers does the BMP581 need, and how are its counts scaled | `DEV-006` |
+| Why does a board boot-loop when espfs needs formatting | `API-013` |
 
 ---
 
@@ -229,6 +233,10 @@ RNS-010: "An LXMF delivery announce carries a three-element msgpack array of dis
 RNS-011: "Any packet addressed to a link id carries destination type LINK (0x03) in the flags byte, never SINGLE: RNS writes LINK for every link-addressed packet and its inbound proof path attaches a proof to the link only when the destination type says LINK, so a proof sent as SINGLE is well formed, verifies, and is dropped, leaving the sender stuck at sent-but-not-delivered"
 RNS-012: "A reply to an LXMF message needs the sender's identity public key, and the only place a peer publishes one is its announce, so a peer that opens a link and sends without announcing is readable and unanswerable from a stored key; the link it opened is the alternative return path"
 RNS-013: "This board has no RTC, so every wall-clock value after a power cycle is derived from an offset that starts at zero and reads 1970 until something sets it, which makes a Reticulum node silent because it refuses to announce with a timestamp it knows is wrong"
+RNS-014: "A client asks for telemetry through FIELD_COMMANDS (0x09), a list of single-key dicts whose keys are Sideband command ids PING 0x02, ECHO 0x03, TELEMETRY_REQUEST 0x01, and the answer goes in FIELD_TELEMETRY (0x02) as a bin wrapping a msgpack map of sensor ids TIME 0x01, PRESSURE 0x03, TEMPERATURE 0x07, MAGNETIC_FIELD 0x09, INFORMATION 0x0F, RAM 0x14, with the message content left empty because body text makes a client show it as chat"
+RNS-015: "A reply needs the sender's identity public key only if it goes out as an opportunistic packet; answering over the link the peer opened needs no key at all, because the link already carries a derived key, so a client that connects and sends without announcing is answerable on that link"
+DEV-006: "The BMP581 answers at I2C 0x47 with chip id 0x50; chip id is register 0x01, OSR_CONFIG 0x36 carries osr_t bits 2:0, osr_p bits 5:3 and press_en bit 6, ODR_CONFIG 0x37 carries odr_sel bits 6:2 and pwr_mode bits 1:0, and the data registers are temperature at 0x1D and pressure at 0x20, each three octets transmitted XLSB first so the most significant byte arrives last"
+API-013: "A boot step that runs longer than the watchdog timeout must feed it, because the RTC watchdog fires at 10 s and reboots the board; the espfs format loop erases roughly a thousand sectors and sits ahead of the first feed in the boot sequence, so without a feed inside the loop a board that needs to format boot-loops forever"
 ```
 
 ---
@@ -1224,6 +1232,67 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "kernel/src/drivers/ntp.rs: SERVER, service, apply_pending and render"
     - "Measurement on this bench 2026-12-11 (core-log entry 42)"
   verification: "Confirmed on hardware in both directions. After a reboot with no clock, /proc/net/rns read `announces_built: 0`, `last_error: clock unset`; the same board after the SNTP client landed set its own clock unattended, reporting `[ntp] clock set to 1797016130 (unix)` and then `announces_tx: 1`, `lxmf_announced: true`, `clock_sntp: synced`, `attempts: 1`, `last: applied`. The first attempt failed for a separate reason worth recording: the socket was bound to port 0 and smoltcp refuses to send from a zero-port UDP socket (API-009), which read as `attempts: 8`, `last: none`."
+
+- record_id: RNS-014
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "An LXMF client asks for telemetry in FIELD_COMMANDS and reads it from FIELD_TELEMETRY"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "Commands travel in LXMF field 0x09 as a list of single-key dicts, one command each, keyed by Sideband's command ids: TELEMETRY_REQUEST 0x01, PING 0x02, ECHO 0x03, and SIGNAL_REPORT 0x04. The answer goes back in field 0x02 as a telemetry map keyed by sensor ids: TIME 0x01, LOCATION 0x02, PRESSURE 0x03, TEMPERATURE 0x07, HUMIDITY 0x08, MAGNETIC_FIELD 0x09, INFORMATION 0x0F, RAM 0x14, NVM 0x15 and RNS_TRANSPORT 0x19. A reply that carries telemetry leaves the message content empty, because a client renders a message with body text as a chat message rather than as telemetry. The field value must itself be msgpack-encoded bytes wrapping the map; a bare map is parsed by the outer decoder into a dict and rejected with 'packed data must be type bytes'."
+  consequence: "kernel/src/drivers/rns/lxmf.rs parses the command list and answers ping, echo and a telemetry request, and it also answers free text, because a chat client's message arrives in the content with no command field at all and a node that only understood commands would look offline to whoever typed at it. The sensor ids are Sideband's, not this project's, so they are constants with the registry id beside each one rather than bare numbers; changing any of them silently breaks the panel without breaking delivery."
+  sources:
+    - "TinyNode .ai/core-reference.md LXMF-007, LXMF-008, LXMF-009, LXMF-010 and the vendored microLXMF"
+    - "TinyNode ports/nanoesp32/main/node.cpp: parse_commands, telemetry_pack and lxmf_send_telemetry"
+    - "kernel/src/drivers/rns/lxmf.rs: FIELD_COMMANDS, FIELD_TELEMETRY, CMD_*, SID_*, parse_commands, telemetry_map and telemetry_field"
+    - "Measurement on this bench 2026-12-11 (core-log entry 43)"
+  verification: "The field registry and the command ids are taken from TinyNode's own records and code rather than guessed, and this project's telemetry map is built with the same sensor ids. What is confirmed on this bench so far is the map's construction and content: /proc/net/rns reports the sensor readings that feed it, and tools/tests/rns_tests.py pins the bin-wrapped encoding, the field id, and the fact that a bare map would lose its header. The round trip through a graphical client's telemetry panel is not yet exercised, so the panel rendering is unproven here even though the wire format matches."
+
+- record_id: RNS-015
+  kind: PROTOCOL
+  topic_id: RNS
+  title: "A reply may travel back over the link the peer opened, needing no identity key"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "An LXMF message names its source by destination address, and encrypting an opportunistic reply to that address requires the peer's 64-octet identity public key, which only an announce carries. A peer that opens a link and sends without announcing publishes no key. The link itself is the alternative: it already holds a 64-octet derived key agreed during the handshake, so a reply encrypted with that key needs no identity lookup and no path table entry."
+  consequence: "kernel/src/drivers/rns/lxmf.rs chooses its return path explicitly rather than assuming one is available: a message that arrived over a link is answered on that link, and only a message that arrived as an opportunistic packet falls back to the sender's announced key. That closes the case a graphical client hits when it connects and sends in one gesture, which previously produced 'no public key for sender; reply skipped' while the message itself arrived and was read."
+  sources:
+    - "RNS 1.5.7 Link.py: the derived key from X25519 and HKDF, and encrypt/decrypt delegating to Token"
+    - "kernel/src/drivers/rns/link.rs: send_encrypted and is_active"
+    - "kernel/src/drivers/rns/lxmf.rs: enum Return, build_reply and handle_link_message"
+    - "Measurement on this bench 2026-12-11 (core-log entry 43)"
+  verification: "Confirmed by inspection of the two paths against the reference and by the failure that motivated it: before this change the board recorded `no public key for sender; reply skipped` with lxmf_messages_rx counting the arrival, which is the exact case the link path exists for. The link path itself is exercised at the transport level -- a link establishes and carries encrypted payloads in both directions -- but a full round trip of a reply over a link to a graphical client is not yet observed, so what is established here is the design and the reason, not a completed conversation."
+
+- record_id: DEV-006
+  kind: DEVICE
+  topic_id: DEV
+  title: "The BMP581 needs a specific register order, and its counts are XLSB-first"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "The fitted pressure sensor answers at I2C 0x47 with chip id 0x50 in register 0x01. Its configuration lives in two registers: OSR_CONFIG at 0x36, where bits 2:0 are the temperature oversampling, bits 5:3 the pressure oversampling and bit 6 enables pressure measurement; and ODR_CONFIG at 0x37, where bits 6:2 select the output data rate and bits 1:0 are the power mode, 00 standby, 01 normal, 10 forced. The data registers begin at 0x1D for temperature and 0x20 for pressure, three octets each, transmitted least significant octet first. Temperature in degrees Celsius is raw / 65536 and pressure in pascals is raw / 64."
+  consequence: "kernel/src/drivers/sensors.rs writes 0x40 to OSR_CONFIG and 0x01 to ODR_CONFIG and then reads both back, because a write that reports success is not a write that took. Three mistakes were made and corrected on this bench. The temperature and pressure registers were swapped, so temperature was read from 0x20 and pressure from 0x1D. The byte order was read big-endian, turning a plausible 27.3 degrees into a number that merely looked like one. And a soft reset was issued followed immediately by configuration writes, which were lost because the part was still resetting: both registers read back at their defaults (0x70 and 0x80, power mode standby) while every write returned success. Sending a soft reset and then writing without waiting is the specific hazard; reading the configuration back is what makes it visible."
+  sources:
+    - "Bosch BMP581 datasheet: register map, power modes, data register order and scaling"
+    - "Measurement on this bench 2026-12-11: register reads and writes through the userland i2c tool, and the resulting readings"
+    - "kernel/src/drivers/sensors.rs: BMP_OSR_CONFIG, BMP_ODR_CONFIG, BMP_TEMP_START, BMP_PRESS_START, bmp24 and the two readers"
+    - "TinyNode .ai/core-reference.md BRD-005 for the fitted part at 0x47"
+  verification: "Confirmed on hardware by reading the part directly rather than through the driver. Chip id answered 0x50. ODR_CONFIG read back 0x80 (reset default, power mode standby) after the first configuration attempt, which is how the lost writes were found. Writing 0x37=0x01 and reading the data registers produced 8c 44 1b, which decodes to 27.3 degrees; writing 0x36=0x40 enabled pressure and produced 31 c0 5e, decoding to 970.25 hPa. The driver now reports 27.03 degrees and 969.57 hPa on the live board, and the magnetometer at 0x1c reports a field of about 0.52 gauss, which is the expected magnitude of Earth's field."
+
+- record_id: API-013
+  kind: EXTERNAL
+  topic_id: API
+  title: "A boot step longer than the watchdog timeout must feed it, or the board boot-loops"
+  status: VERIFIED
+  verified_date: 2026-12-11
+  statement: "The RTC watchdog is armed at stage 0 with a reset-system action and a 10-second default (API-004). The boot sequence feeds it at each bounded step, but the feed for a step happens after that step returns. The espfs format loop erases roughly a thousand 4 KiB sectors to rebuild an 8 MiB image, which takes far longer than ten seconds, and it runs inside `EspFs::mount`, which is ahead of the first feed in `main`."
+  consequence: "A board whose espfs partition is blank therefore formats, is reset by the watchdog mid-format, finds no superblock on the next boot, and formats again: a boot loop with no output past the flash-size line and no network activity, which reads like a hang rather than a reboot cycle. kernel/src/fs/espfs/mod.rs now feeds inside the erase loop. The general rule, and the reason this is recorded rather than fixed quietly: a boot step that can exceed the timeout must feed from inside itself, because the outer feed can only run after it returns."
+  sources:
+    - "kernel/src/drivers/watchdog.rs: the stage 0 arm with a 10 s timeout, and feed"
+    - "kernel/src/main.rs: the boot feed points, the first of which follows EspFs::mount"
+    - "kernel/src/fs/espfs/mod.rs: format, its erase loop, and the added feed"
+    - "kernel/src/drivers/flash.rs: erase_sector"
+    - "Measurement on this bench 2026-12-11 (core-log entry 43)"
+  verification: "Found by making the condition happen: the espfs partition was erased and the board then failed to boot, stopping at the flash-size line with no further output, and a JTAG halt caught it inside esp_rom_spiflash_erase_sector with the same sector number on two samples a minute apart. The watchdog had reset it each time and the loop restarted. After adding the feed the same blank partition formatted on the first boot, which the console shows reaching the shell and the node then announcing on the network."
 
 ```
 

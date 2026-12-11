@@ -506,7 +506,7 @@ pub fn handle_link_packet(
                 super::transport::send_raw(p).ok();
             }
 
-            if let Some(r) = super::lxmf::handle_link_message(&plaintext) {
+            if let Some(r) = super::lxmf::handle_link_message(&plaintext, dest) {
                 let mut t = LINKS.lock();
                 t.bytes_out = t.bytes_out.saturating_add(r.len() as u32);
                 drop(t);
@@ -543,6 +543,54 @@ pub fn is_link(dest: &[u8; HASH_LEN]) -> bool {
     t.links
         .iter()
         .any(|l| l.valid && l.status == LinkStatus::Active && l.link_id == *dest)
+}
+
+/// Encrypts `plaintext` with a link's derived key and wraps it as a DATA packet
+/// addressed to that link. This is the return path for a peer that opened a link
+/// and sent without ever announcing: the link key is already agreed, so no
+/// identity public key is needed to answer.
+pub fn send_encrypted(link_id: &[u8; HASH_LEN], plaintext: &[u8]) -> Option<Vec<u8>> {
+    let key = {
+        let t = LINKS.lock();
+        let e = t
+            .links
+            .iter()
+            .find(|l| l.valid && l.status == LinkStatus::Active && l.link_id == *link_id)?;
+        e.derived_key
+    };
+
+    let mut rng = super::hw_rng();
+    let token = token_encrypt(&key, plaintext, &mut rng);
+    if token.is_empty() {
+        return None;
+    }
+
+    let flags = (HEADER_1 << 6) | (DEST_LINK << 2) | TYPE_DATA;
+    let mut pkt = Vec::with_capacity(2 + HASH_LEN + 1 + token.len());
+    pkt.push(flags);
+    pkt.push(0);
+    pkt.extend_from_slice(link_id);
+    pkt.push(0x00); // context NONE: application data, encrypted
+    pkt.extend_from_slice(&token);
+
+    {
+        let mut t = LINKS.lock();
+        if let Some(l) = t.links.iter_mut().find(|l| l.valid && l.link_id == *link_id) {
+            l.last_tx_ms = now_ms();
+            l.tx_packets = l.tx_packets.saturating_add(1);
+        }
+        t.bytes_out = t.bytes_out.saturating_add(pkt.len() as u32);
+    }
+    Some(pkt)
+}
+
+/// Whether a link id names a live link, so a caller can choose it as a return
+/// path before building anything.
+pub fn is_active(link_id: &[u8; HASH_LEN]) -> bool {
+    let t = LINKS.lock();
+    t.links
+        .iter()
+        .any(|l| l.valid && l.status == LinkStatus::Active && l.link_id == *link_id)
 }
 
 /// Sends a keepalive on a link so the peer's inactivity timer stays fed.

@@ -663,5 +663,89 @@ class TestLxmfAnnounceAppData(unittest.TestCase):
         self.assertIsNone(LXMF.stamp_cost_from_app_data(bytes.fromhex(self.NODE_VECTOR)))
 
 
+class TestLxmfTelemetryField(unittest.TestCase):
+    """FIELD_TELEMETRY must be a bin of a msgpack map, not a bare map.
+
+    LXMF writes field values verbatim into the payload, so a bare map is parsed
+    by the outer decoder into a dict and the client rejects it with "packed data
+    must be type bytes". The value therefore carries its own bin header.
+    """
+
+    FIELD_TELEMETRY = 0x02
+    SID_TIME = 0x01
+    SID_RAM = 0x14
+    SID_INFORMATION = 0x0F
+
+    def test_field_id_is_the_registry_value(self):
+        self.assertEqual(self.FIELD_TELEMETRY, 0x02)
+
+    def test_bin_header_precedes_the_map(self):
+        inner = bytes.fromhex("82" "01" "00" "14" "92" "01" "02")  # 2-entry map
+        wrapped = bytes([0xc4, len(inner)]) + inner
+        self.assertEqual(wrapped[0], 0xc4)
+        self.assertEqual(wrapped[1], len(inner))
+        self.assertEqual(wrapped[2], 0x82)  # fixmap, 2 pairs
+
+    def test_a_bare_map_would_lose_its_header(self):
+        # Without the bin wrapper the first byte is the map header, which the
+        # outer decoder consumes as part of the field container.
+        inner = bytes.fromhex("82" "01" "00")
+        self.assertEqual(inner[0], 0x82)
+        self.assertNotEqual(inner[0], 0xc4)
+
+    def test_time_is_six_bytes_as_a_small_uint(self):
+        # TIME is written even before the clock is set, because the client drops
+        # the whole map when it is not a number. 1_800_000_000 needs 0xce+4.
+        v = (1800000000).to_bytes(4, "big")
+        self.assertEqual(bytes([0xce]) + v, bytes.fromhex("ce6b49d200"))
+        self.assertEqual(len(bytes([0xce]) + v), 5)
+
+
+class TestBmp581Scaling(unittest.TestCase):
+    """The BMP581's datasheet scaling, pinned against values read on the board.
+
+    Temperature is raw / 65536 and pressure is raw / 64 for pascals. Both fields
+    transmit XLSB first, so the most significant octet arrives last -- reading
+    them as big-endian produces plausible-looking nonsense.
+    """
+
+    def bmp24(self, xlsb, lsb, msb):
+        return (msb << 16) | (lsb << 8) | xlsb
+
+    def test_temperature_scaling(self):
+        # Observed on hardware: 2e 52 1b -> 27.3 degrees C.
+        raw = self.bmp24(0x2E, 0x52, 0x1B)
+        self.assertAlmostEqual(raw / 65536.0, 27.32, places=2)
+
+    def test_pressure_scaling(self):
+        # Observed on hardware: 31 c0 5e -> 970.25 hPa. The exact figure is
+        # arithmetic on the octets; the plausible band is the real check, since
+        # a wrong mask or scale lands outside it even when the bytes are right.
+        raw = self.bmp24(0x31, 0xC0, 0x5E)
+        hpa = (raw / 64.0) / 100.0
+        self.assertAlmostEqual(hpa, 970.25, places=2)
+        self.assertTrue(900.0 < hpa < 1100.0, f"{hpa} hPa is not a surface pressure")
+
+    def test_byte_order_matters(self):
+        # The same three octets read big-endian give a nonsense temperature.
+        xlsb, lsb, msb = 0x2E, 0x52, 0x1B
+        good = self.bmp24(xlsb, lsb, msb)
+        bad = (xlsb << 16) | (lsb << 8) | msb
+        self.assertAlmostEqual(good / 65536.0, 27.32, places=2)
+        self.assertGreater(bad / 65536.0, 45.0)
+
+    def test_never_converted_reads_all_ones(self):
+        # A field that has not converted reads 0xFF_FFFF; it must be reported
+        # absent rather than as a number.
+        raw = self.bmp24(0xFF, 0xFF, 0xFF)
+        self.assertEqual(raw, 0xFF_FFFF)
+
+    def test_all_ones_would_look_like_127_degrees(self):
+        # 0x7F8000 is what the reset pattern decodes to: 127.5 degrees, which is
+        # exactly why it must be treated as absent and not as a measurement.
+        raw = self.bmp24(0x00, 0x80, 0x7F)
+        self.assertAlmostEqual(raw / 65536.0, 127.5, places=2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

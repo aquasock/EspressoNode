@@ -15,6 +15,7 @@ pub mod power;
 pub mod pwm;
 pub mod rns;
 pub mod sd;
+pub mod sensors;
 pub mod spi;
 pub mod ssh;
 pub mod uart;

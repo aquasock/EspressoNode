@@ -110,6 +110,13 @@ impl Encoder {
         self.out
     }
 
+    /// Appends bytes that are already msgpack-encoded. Used where a value
+    /// carries its own header, such as an LXMF field whose payload is a bin of
+    /// an inner map: re-encoding it would wrap it twice.
+    pub fn extend_raw(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+    }
+
     pub fn nil(&mut self) {
         self.out.push(0xc0);
     }

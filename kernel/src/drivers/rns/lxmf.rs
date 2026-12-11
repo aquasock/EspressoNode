@@ -63,6 +63,26 @@ pub const ASPECTS: &str = "delivery";
 const HASH_LEN: usize = 16;
 const SIG_LEN: usize = 64;
 
+/// LXMF message field ids. A numbered registry shared with every other LXMF
+/// implementation, so the numbers are the protocol's and not this project's.
+const FIELD_TELEMETRY: u64 = 0x02;
+const FIELD_COMMANDS: u64 = 0x09;
+
+/// Sideband's command ids, sent as single-key dicts inside FIELD_COMMANDS.
+const CMD_TELEMETRY_REQUEST: u64 = 0x01;
+const CMD_PING: u64 = 0x02;
+const CMD_ECHO: u64 = 0x03;
+
+/// Sideband's sensor ids for FIELD_TELEMETRY.
+const SID_TIME: u64 = 0x01;
+const SID_PRESSURE: u64 = 0x03;
+const SID_TEMPERATURE: u64 = 0x07;
+const SID_MAGNETIC_FIELD: u64 = 0x09;
+const SID_INFORMATION: u64 = 0x0F;
+const SID_RAM: u64 = 0x14;
+const SID_NVM: u64 = 0x15;
+const SID_RNS_TRANSPORT: u64 = 0x19;
+
 // Packet constants.
 const TYPE_DATA: u8 = 0x00;
 const HEADER_1: u8 = 0x00;
@@ -93,6 +113,24 @@ const MAX_REPLY_BYTES: usize = 200;
 /// answered again -- which a person sees as several identical replies.
 const MSG_SEEN_LEN: usize = 16;
 
+/// Where a reply goes back to.
+///
+/// A peer that announced can be answered by encrypting to its published identity
+/// key. A peer that only opened a link cannot, because it never published one,
+/// so the answer travels back on the link it opened, where the link's own
+/// derived key does the encryption. That distinction is what makes a client that
+/// connects and sends in one gesture answerable.
+enum Return {
+    Opportunistic {
+        peer_key: [u8; 64],
+        peer_dest: [u8; HASH_LEN],
+    },
+    OnLink {
+        link_id: [u8; HASH_LEN],
+        peer_dest: [u8; HASH_LEN],
+    },
+}
+
 struct LxmfState {
     seen: [[u8; 32]; MSG_SEEN_LEN],
     seen_next: usize,
@@ -108,6 +146,7 @@ struct LxmfState {
     messages_rx_bad: u32,
     duplicates: u32,
     replies_tx: u32,
+    telemetry_tx: u32,
     last_title: String,
     last_content: String,
     last_error: Option<String>,
@@ -127,6 +166,7 @@ impl LxmfState {
             messages_rx_bad: 0,
             duplicates: 0,
             replies_tx: 0,
+            telemetry_tx: 0,
             last_title: String::new(),
             last_content: String::new(),
             last_error: None,
@@ -442,7 +482,23 @@ pub fn handle_opportunistic(payload: &[u8]) -> Option<Vec<u8>> {
     };
 
     let id = msg.id;
-    finish_message(msg, id)
+    // An opportunistic message carries no link, so the answer needs the
+    // sender's published key. Without one the node records why rather than
+    // silently dropping the message.
+    let ret = match super::transport::peer_pubkey(&msg.source) {
+        Some(peer_key) => Return::Opportunistic {
+            peer_key,
+            peer_dest: msg.source,
+        },
+        None => {
+            let mut st = STATE.lock();
+            st.last_error = Some(String::from("no public key for sender; reply skipped"));
+            st.messages_rx = st.messages_rx.saturating_add(1);
+            st.last_content = String::from_utf8_lossy(&msg.content).into_owned();
+            return None;
+        }
+    };
+    finish_message(msg, id, ret)
 }
 
 /// `true` if this message id was already handled. The id is the LXMF message
@@ -460,7 +516,7 @@ fn message_is_duplicate(id: [u8; 32]) -> bool {
 }
 
 /// Records an accepted message, then builds a reply to its sender.
-fn finish_message(msg: Message, id: [u8; 32]) -> Option<Vec<u8>> {
+fn finish_message(msg: Message, id: [u8; 32], ret: Return) -> Option<Vec<u8>> {
     if message_is_duplicate(id) {
         let mut st = STATE.lock();
         st.duplicates = st.duplicates.saturating_add(1);
@@ -470,14 +526,33 @@ fn finish_message(msg: Message, id: [u8; 32]) -> Option<Vec<u8>> {
     let title = String::from_utf8_lossy(&msg.title).into_owned();
     let content = String::from_utf8_lossy(&msg.content).into_owned();
 
+    // Commands arrive in a field, not in the text; a person typing a chat
+    // message sends content with no command field at all. Both are answered,
+    // because a node that only understood one of them would look offline to
+    // whoever used the other.
+    let cmds = parse_commands(&msg.fields);
+
     println!(
-        "[lxmf] message from {} verified={} content={:?}",
+        "[lxmf] message from {} verified={} cmd(ping={} echo={} telemetry={}) content={:?}",
         hex(&msg.source),
         msg.verified,
+        cmds.ping,
+        cmds.echo.is_some(),
+        cmds.telemetry,
         content
     );
 
-    let reply_text = reply_to(&title, &content);
+    let (reply_text, reply_fields) = if cmds.telemetry {
+        // A telemetry answer carries no content: a client shows a message with
+        // body text as chat, and a telemetry reply is not chat.
+        (String::new(), telemetry_field())
+    } else if let Some(bytes) = cmds.echo {
+        (String::from_utf8_lossy(&bytes).into_owned(), None)
+    } else if cmds.ping {
+        (String::from("pong"), None)
+    } else {
+        (reply_to(&title, &content), None)
+    };
 
     {
         let mut st = STATE.lock();
@@ -489,36 +564,223 @@ fn finish_message(msg: Message, id: [u8; 32]) -> Option<Vec<u8>> {
         } else {
             st.last_error = None;
         }
-        // An LXMF message names its source by destination address, so the reply
-        // goes straight back to it. The identity hash that salts the encryption
-        // is derived from the public key instead.
         st.last_peer = msg.source;
         st.last_peer_delivery = msg.source;
         st.have_last_peer = true;
+        if cmds.telemetry {
+            st.telemetry_tx = st.telemetry_tx.saturating_add(1);
+        }
     }
 
-    // Answer the sender. A reply goes to the peer's delivery destination,
-    // encrypted to the peer's identity, as a single opportunistic packet.
-    let Some(peer_key) = super::transport::peer_pubkey(&msg.source) else {
-        let mut st = STATE.lock();
-        st.last_error = Some(String::from("no public key for sender; reply skipped"));
-        return None;
-    };
-
-    match build_opportunistic(&peer_key, &msg.source, &reply_text) {
+    match build_reply(&ret, &reply_text, reply_fields.as_deref()) {
         Some(pkt) => {
             let mut st = STATE.lock();
             st.replies_tx = st.replies_tx.saturating_add(1);
             Some(pkt)
         }
-        None => None,
+        None => {
+            let mut st = STATE.lock();
+            if st.last_error.is_none() {
+                st.last_error = Some(String::from("reply not built"));
+            }
+            None
+        }
     }
+}
+
+/// Commands understood from one message.
+struct Commands {
+    ping: bool,
+    telemetry: bool,
+    echo: Option<Vec<u8>>,
+}
+
+fn parse_commands(fields: &Value) -> Commands {
+    let mut c = Commands {
+        ping: false,
+        telemetry: false,
+        echo: None,
+    };
+    let Some(map) = fields.as_map() else {
+        return c;
+    };
+    for (k, v) in map {
+        if k.as_u64() != Some(FIELD_COMMANDS) {
+            continue;
+        }
+        // A list of single-key dicts, one command each. An entry that does not
+        // parse is skipped rather than aborting the list, so an unknown command
+        // does not cost the ones this node does understand.
+        let Some(list) = v.as_array() else { continue };
+        for entry in list {
+            let Some(em) = entry.as_map() else { continue };
+            for (ck, cv) in em {
+                match ck.as_u64() {
+                    Some(CMD_PING) => c.ping = true,
+                    Some(CMD_TELEMETRY_REQUEST) => c.telemetry = true,
+                    Some(CMD_ECHO) => c.echo = Some(cv.as_bytes().unwrap_or(b"").to_vec()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    c
+}
+
+/// The FIELD_TELEMETRY field value, ready to place in a message's field map.
+///
+/// The value has to be msgpack-encoded *bytes* wrapping the map, not the bare
+/// map. LXMF writes field values verbatim into the payload, so a bare map would
+/// be parsed by the outer decoder into a dict and the client rejects it with
+/// "packed data must be type bytes".
+fn telemetry_field() -> Option<Vec<u8>> {
+    let inner = telemetry_map();
+    let mut e = Encoder::with_capacity(inner.len() + 4);
+    e.bin(&inner);
+    Some(e.finish())
+}
+
+/// The telemetry map itself. Sensor ids are Sideband's.
+fn telemetry_map() -> Vec<u8> {
+    let mut entries = 3usize; // TIME, INFORMATION, RAM
+    let sensors = crate::drivers::sensors::snapshot();
+    if sensors.pressure.is_some() {
+        entries += 1;
+    }
+    if sensors.temperature.is_some() {
+        entries += 1;
+    }
+    if sensors.magnetic.is_some() {
+        entries += 1;
+    }
+
+    let mut e = Encoder::with_capacity(256);
+    e.map_len(entries);
+
+    // The client validates this one and drops the whole map when it is not a
+    // number, so it is always written, even before the clock is set.
+    e.uint(SID_TIME);
+    e.uint(super::wall_secs_pub());
+
+    e.uint(SID_INFORMATION);
+    e.str(&info_string());
+
+    // RAM is this kernel's heap, which is where small allocations come from.
+    let hs = crate::mm::heap::stats();
+    let (used, free) = (hs.used, hs.free);
+    e.uint(SID_RAM);
+    e.array_len(2);
+    e.uint(used as u64);
+    e.uint(free as u64);
+
+    if let Some(p) = sensors.pressure {
+        e.uint(SID_PRESSURE);
+        e.f64(p as f64);
+    }
+    if let Some(t) = sensors.temperature {
+        e.uint(SID_TEMPERATURE);
+        e.f64(t as f64);
+    }
+    if let Some(m) = sensors.magnetic {
+        e.uint(SID_MAGNETIC_FIELD);
+        e.array_len(3);
+        e.f64(m[0]);
+        e.f64(m[1]);
+        e.f64(m[2]);
+    }
+
+    e.finish()
+}
+
+/// One line a client shows as a copyable Information row: what this is, how long
+/// it has been up and the address to reach it on, so a remote operator does not
+/// have to infer it from telemetry.
+fn info_string() -> String {
+    let up = crate::arch::xtensa::timer::uptime_ms() / 1000;
+    let (h, m, s) = (up / 3600, (up % 3600) / 60, up % 60);
+    alloc::format!(
+        "EspressoNode, ESP32-S3, up {}h{:02}m{:02}s, lxmf {}",
+        h,
+        m,
+        s,
+        hex(&address())
+    )
+}
+
+/// Builds the reply on whichever path is available.
+fn build_reply(ret: &Return, text: &str, fields: Option<&[u8]>) -> Option<Vec<u8>> {
+    match ret {
+        Return::OnLink { link_id, peer_dest } => {
+            let inside = pack_message(*peer_dest, text, fields)?;
+            super::link::send_encrypted(link_id, &inside)
+        }
+        Return::Opportunistic { peer_key, peer_dest } => {
+            build_opportunistic_fields(peer_key, peer_dest, text, fields)
+        }
+    }
+}
+
+/// Packs an LXMF message body: destination, source, signature and payload.
+fn pack_message(dest: [u8; HASH_LEN], text: &str, fields: Option<&[u8]>) -> Option<Vec<u8>> {
+    let our_key = super::identity_key()?;
+    let our_ident = super::ident_hash()?;
+
+    let now = super::wall_secs_pub();
+    if now < 1_577_836_800 {
+        let mut st = STATE.lock();
+        st.last_error = Some(String::from("clock unset; reply not sent"));
+        return None;
+    }
+
+    let mut content = text;
+    if content.len() > MAX_REPLY_BYTES {
+        content = &text[..MAX_REPLY_BYTES];
+    }
+
+    let mut enc = Encoder::with_capacity(256);
+    enc.array_len(4);
+    enc.f64(now as f64);
+    enc.bin(b"");
+    enc.bin(content.as_bytes());
+    match fields {
+        Some(f) => {
+            // One field in the reply map: the value bytes already carry their
+            // own bin header, so they are appended verbatim.
+            enc.map_len(1);
+            enc.uint(FIELD_TELEMETRY);
+            enc.extend_raw(f);
+        }
+        None => enc.map_len(0),
+    }
+    let packed = enc.finish();
+
+    let mut hashed = Vec::with_capacity(2 * HASH_LEN + packed.len());
+    hashed.extend_from_slice(&dest);
+    hashed.extend_from_slice(&our_ident);
+    hashed.extend_from_slice(&packed);
+    let message_hash = full_hash(&hashed);
+
+    let mut to_sign = Vec::with_capacity(hashed.len() + 32);
+    to_sign.extend_from_slice(&hashed);
+    to_sign.extend_from_slice(&message_hash);
+
+    let signing_key: [u8; 32] = our_key[32..64].try_into().ok()?;
+    let sig = {
+        use ed25519_dalek::{Signer, SigningKey};
+        SigningKey::from_bytes(&signing_key).sign(&to_sign)
+    };
+
+    let mut inside = Vec::with_capacity(HASH_LEN + SIG_LEN + packed.len());
+    inside.extend_from_slice(&our_ident);
+    inside.extend_from_slice(&sig.to_bytes());
+    inside.extend_from_slice(&packed);
+    Some(inside)
 }
 
 /// Handles an LXMF message that arrived decrypted over a link. Unlike the
 /// opportunistic form the destination hash is already at the front, because
 /// LXMF packs the whole message for DIRECT delivery.
-pub fn handle_link_message(bytes: &[u8]) -> Option<Vec<u8>> {
+pub fn handle_link_message(bytes: &[u8], link_id: &[u8; HASH_LEN]) -> Option<Vec<u8>> {
     let msg = match Message::unpack(bytes) {
         Ok(m) => m,
         Err(e) => {
@@ -529,7 +791,14 @@ pub fn handle_link_message(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     };
     let id = msg.id;
-    finish_message(msg, id)
+    // The link is the return path even when a public key is known: it is the
+    // connection the peer is actually holding open, and answering on it needs
+    // no path lookup and no second delivery attempt.
+    let ret = Return::OnLink {
+        link_id: *link_id,
+        peer_dest: msg.source,
+    };
+    finish_message(msg, id, ret)
 }
 
 /// What to say back. The content carries whatever the peer typed, so a node that
@@ -557,70 +826,24 @@ fn reply_to(title: &str, content: &str) -> String {
     }
 }
 
-/// Builds a complete opportunistic packet: the LXMF message, signed with this
-/// node's identity, then encrypted to the peer.
-/// `peer_dest` is the peer's delivery destination, which is what the packet is
-/// addressed to; the identity hash used as the HKDF salt is derived from
-/// `peer_key`, because encryption targets the identity rather than the address.
-fn build_opportunistic(peer_key: &[u8; 64], peer_dest: &[u8; HASH_LEN], text: &str) -> Option<Vec<u8>> {
-    let Some(our_key) = super::identity_key() else {
-        return None;
-    };
-    let Some(our_ident) = super::ident_hash() else {
-        return None;
-    };
+/// Builds an opportunistic packet: the LXMF message signed with this node's
+/// identity, then encrypted to the peer. `peer_dest` is the peer's delivery
+/// destination, which is what the packet is addressed to; the identity hash used
+/// as the HKDF salt comes from `peer_key`, because encryption targets the
+/// identity rather than the address.
+fn build_opportunistic_fields(
+    peer_key: &[u8; 64],
+    peer_dest: &[u8; HASH_LEN],
+    text: &str,
+    fields: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    let inside = pack_message(*peer_dest, text, fields)?;
 
-    let mut content = text;
-    if content.len() > MAX_REPLY_BYTES {
-        content = &text[..MAX_REPLY_BYTES];
-    }
-
-    let dest = *peer_dest;
     let peer_identity = {
         let mut h = [0u8; HASH_LEN];
         h.copy_from_slice(&full_hash(peer_key)[..HASH_LEN]);
         h
     };
-
-    // Payload: [timestamp, title, content, fields]
-    let now = super::wall_secs_pub();
-    if now < 1_577_836_800 {
-        let mut st = STATE.lock();
-        st.last_error = Some(String::from("clock unset; reply not sent"));
-        return None;
-    }
-
-    let mut enc = Encoder::with_capacity(128);
-    enc.array_len(4);
-    enc.f64(now as f64);
-    enc.bin(b"");
-    enc.bin(content.as_bytes());
-    enc.map_len(0);
-    let packed = enc.finish();
-
-    // signed = dest ‖ source ‖ payload ‖ sha256(dest ‖ source ‖ payload)
-    let mut hashed = Vec::with_capacity(2 * HASH_LEN + packed.len());
-    hashed.extend_from_slice(&dest);
-    hashed.extend_from_slice(&our_ident);
-    hashed.extend_from_slice(&packed);
-    let message_hash = full_hash(&hashed);
-
-    let mut to_sign = Vec::with_capacity(hashed.len() + 32);
-    to_sign.extend_from_slice(&hashed);
-    to_sign.extend_from_slice(&message_hash);
-
-    let signing_key: [u8; 32] = our_key[32..64].try_into().ok()?;
-    let sig = {
-        use ed25519_dalek::{Signer, SigningKey};
-        SigningKey::from_bytes(&signing_key).sign(&to_sign)
-    };
-
-    // Message = dest ‖ source ‖ signature ‖ payload. The packet carries
-    // source ‖ signature ‖ payload, with the destination prepended on receipt.
-    let mut inside = Vec::with_capacity(HASH_LEN + SIG_LEN + packed.len());
-    inside.extend_from_slice(&our_ident);
-    inside.extend_from_slice(&sig.to_bytes());
-    inside.extend_from_slice(&packed);
 
     let ciphertext = encrypt_to(peer_key, &peer_identity, &inside)?;
 
@@ -629,7 +852,7 @@ fn build_opportunistic(peer_key: &[u8; 64], peer_dest: &[u8; HASH_LEN], text: &s
     let mut pkt = Vec::with_capacity(2 + HASH_LEN + 1 + ciphertext.len());
     pkt.push(flags);
     pkt.push(0);
-    pkt.extend_from_slice(&dest);
+    pkt.extend_from_slice(peer_dest);
     pkt.push(CONTEXT_NONE);
     pkt.extend_from_slice(&ciphertext);
     Some(pkt)
@@ -648,7 +871,7 @@ pub fn reply_last(text: &str) -> KResult<usize> {
     let _ = peer_delivery;
 
     let key = super::transport::peer_pubkey(&peer).ok_or(KError::NotFound)?;
-    let pkt = build_opportunistic(&key, &peer, text).ok_or(KError::IoError)?;
+    let pkt = build_opportunistic_fields(&key, &peer, text, None).ok_or(KError::IoError)?;
     super::transport::send_raw(pkt)?;
     let mut st = STATE.lock();
     st.replies_tx = st.replies_tx.saturating_add(1);
@@ -734,7 +957,7 @@ pub fn pump() -> Vec<Vec<u8>> {
 pub fn render() -> String {
     let st = STATE.lock();
     let mut out = alloc::format!(
-        "lxmf_display_name: {}\nlxmf_delivery: {}\nlxmf_announced: {}\nlxmf_messages_rx: {}\nlxmf_messages_rx_bad: {}\nlxmf_duplicates: {}\nlxmf_replies_tx: {}\n",
+        "lxmf_display_name: {}\nlxmf_delivery: {}\nlxmf_announced: {}\nlxmf_messages_rx: {}\nlxmf_messages_rx_bad: {}\nlxmf_duplicates: {}\nlxmf_replies_tx: {}\nlxmf_telemetry_tx: {}\n",
         DISPLAY_NAME,
         if st.have_delivery { hex(&st.delivery) } else { String::from("-") },
         announced(),
@@ -742,6 +965,7 @@ pub fn render() -> String {
         st.messages_rx_bad,
         st.duplicates,
         st.replies_tx,
+        st.telemetry_tx,
     );
     if let Some(e) = &st.last_error {
         out.push_str(&alloc::format!("lxmf_last_error: {}\n", e));

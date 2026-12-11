@@ -913,6 +913,14 @@ impl FsState {
         while o < end {
             flash::erase_sector(o)?;
             o += SEC;
+            // Feeding here is not optional. Formatting erases ~4 MB of flash one
+            // 4 KiB sector at a time, which takes far longer than the 10 s RTC
+            // watchdog, and this loop sits ahead of the first feed in the boot
+            // sequence. Without this the timer resets the board mid-format, the
+            // next boot finds no superblock and starts formatting again, and the
+            // node boot-loops forever -- observed on this bench after the espfs
+            // partition was erased. A boot step that runs long must feed.
+            crate::drivers::watchdog::feed();
         }
         let enc = encode_super(SuperBlock {
             generation: 1,
