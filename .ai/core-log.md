@@ -2317,3 +2317,33 @@ The prompt is now derived from the machine's own name, which means the remaining
 - User Test: PASS
 
 ---
+
+## 72 COMMIT Unreleased 2026-12-12T00:31:11-07:00
+
+#### Coming From:
+
+Unreleased de44419
+
+#### Purpose:
+
+Make every glyph the panel can draw inspectable, both the subset committed to the table and the whole Lumen face as it would rasterise, so a welcome message can be designed against what the hardware can actually render.
+
+#### Outcome:
+
+`tools/font_sheet.py` renders two sheets, both generated rather than drawn by hand because a reference sheet that disagrees with the driver is worse than none. The first reads `kernel/src/drivers/font_lumen.rs` and parses it, taking the cell height, the cell width and each codepoint from the file itself -- from `FONT_CELL_H`, `FONT_CELL_W` and the `/* 0xNN */` comment on each glyph's line -- rather than restating them, so the sheet cannot drift from the table. It shows all 95 committed glyphs labelled by codepoint and name, plus a strip at one dot per pixel in 24 columns, which is the panel's real column count; that strip is the legibility check, and it is the reason the sheet answers "can a person read this?" as well as "what shape is it?". The second sheet takes the typeface at `/tmp/lumen.ttf`, checks it against the digest recorded in `font_lumen.rs` -- `91b8bc1327b7b0b060a520c0c6debcc14dd47227a2a160a28301f1829947dd4c`, a match -- and rasterises all 169 codepoints at em 10, wght 900, ROND 0, the settings `mkfont.py` uses, so what it shows is what would appear if a codepoint were added rather than an idealised rendering. The face carries 95 ASCII plus a degree sign, 51 Latin-1 letters, 7 Central European letters, 7 combining marks, and 8 symbols being a bullet, an ellipsis, four arrows, a star and a heart. Three findings came out of the second sheet and the operator ruled on all of them: five accented capitals -- A-diaeresis, E-diaeresis, I-diaeresis, O-diaeresis and U-diaeresis -- rasterise identically to their base letter because the diaeresis sits above cap height and the cell is ten rows with the baseline at eight, which is the dangerous class of failure since the glyph renders, looks correct alone, and silently says the wrong letter; the symbols reduce to unrecognisable blobs at five by seven, with the star and the heart indistinguishable from each other; and the combining marks render empty in isolation because they are zero-width and the driver has no composition mechanism. The finding is detected rather than eyeballed: `fidelity_losses` compares every precomposed glyph against its decomposition base and reports those that rasterise identically, which is what produced the count of five, and the sheet outlines them in red. A licence question was settled from the font's own metadata rather than from the comment in our source: the name table records the SIL Open Font License 1.1 with copyright held by The Lumen Project Authors, `fsType` is 0 meaning installable embedding with no restriction, and no Reserved Font Name is declared, so modification and redistribution of a changed version are permitted with the notice travelling alongside; `THIRD_PARTY.md` already carries the full licence text and the source digest, and OFL imposes nothing on the host software, so the kernel's GPLv3 is unaffected. The operator accepted the 95 committed glyphs as correct as they stand and ruled the remaining codepoints acceptable, to be revisited if they come up in use, so no glyph was changed and `mkfont.py` was not re-run. Both PNGs are written under `ci-artifacts/`, which is gitignored, and only the generator is committed, which is the arrangement core.md asks for with generated artifacts produced by deterministic scripts under `tools`. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 71 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds seventy-two entries against the hundred allowed.
+
+#### Next Steps:
+
+The glyph inventory is settled and the welcome message is the next piece of work, and the sheets narrow what it can be rather than just describing it. Uppercase and digits are the strong glyphs; lowercase is cramped at this size, with `r`, `s`, `t`, `f` and `k` the weakest; there are no box-drawing characters and no block elements, so frames must be built from hyphen, pipe and plus, with slash and backslash available as true diagonals. The operator raised adding glyphs for drawing, and the shipped table is already a Modified Version of the face in the OFL's sense, so drawing glyphs of our own invention sit on established ground: they are new artwork rather than a modification of Lumen, they need no permission from anyone, and they belong in a separate table with their own provenance record rather than in the generated one, because `font_lumen.rs` is regenerated wholesale by `mkfont.py` and anything hand-added to it is destroyed on the next run and flagged by `--check` in the meantime. That boundary is the decision this cycle leaves open: whether drawing glyphs live in a hand-authored table addressed above 0x7E, which keeps the generated table reproducible, or whether the generator learns to emit them, which keeps one table but means the artwork is described in the tool rather than drawn. Beyond the welcome message the queue is unchanged from entry 71: the unreproducible notification difference with shallower discovery than entry 66, no line editor, the 32-byte key ring in `att.rs` that drops silently, the counters reachable through `ble hci` but not `/proc/net/rns`, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential at `a5d0161`.
+
+#### Files Modified:
+
+- tools/font_sheet.py
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---
