@@ -108,16 +108,11 @@ static CUR_COL: AtomicU32 = AtomicU32::new(0);
 /// redraw started on the row below and the prompt marched down the glass
 /// (core-log entry 87).
 static SPAN: AtomicU32 = AtomicU32::new(1);
-/// A bare carriage return seen on a line that had wrapped, holding the span it
-/// had at that moment.
+/// Rows taken back off the ring by a cursor-up, since boot.
 ///
-/// The rewind cannot happen at the `\r` itself, because `\r` is also the first
-/// half of a CRLF line ending, and rewinding on that would erase the line
-/// instead of ending it. The next byte decides: `\n` means the carriage return
-/// was punctuation, anything else means it was the start of a redraw.
-static CR_SPAN: AtomicU32 = AtomicU32::new(0);
-/// Rows taken back off the ring because a redraw rewound a wrapped line.
-static WRAPS_REWOUND: AtomicU32 = AtomicU32::new(0);
+/// A cursor-up is a redraw asking to start higher, so this counts redraws of
+/// wrapped lines the way `panel_redraws` counts redraws of ordinary ones.
+static ROWS_UP: AtomicU32 = AtomicU32::new(0);
 /// The colour new glyphs are drawn in, set by SGR and surviving across feeds.
 static CUR_COLOUR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(FG_WHITE);
 
@@ -408,36 +403,53 @@ fn shell_entry(arg: usize) {
     }
 }
 
-/// Takes a wrapped logical line back to its first row, discarding its wraps.
+/// Moves the cursor up `n` rows, un-committing the rows it passes.
 ///
-/// Called when a redraw begins on a line that had already wrapped. The rows the
-/// line pushed while wrapping are dropped from the ring rather than blanked:
-/// the redraw is about to write the whole line again from column zero, so those
-/// rows are about to be rewritten, and their old contents are exactly the stale
-/// prompt that made the line appear to move down.
+/// This is `ESC [ A`, and it replaces the inference that stood here until now: the
+/// panel used to guess that a carriage return on a wrapped line meant a redraw, and
+/// rewind the line on the strength of the guess. It guessed correctly for one line
+/// editor and would have been wrong for any program that ended a wrapped line with
+/// `\r\n`. With the shell now counting its own rows and asking explicitly, the
+/// guess is gone and the panel treats `\r` the way a terminal does -- column zero of
+/// the current physical row.
 ///
-/// This is the one place the panel departs from a real terminal, which would
-/// treat `\r` as column zero of the current physical row and leave the rows
-/// above it alone. Doing that here would be faithful to a terminal and wrong for
-/// the only line editor this system runs: a real one tracks how many rows its
-/// prompt and input occupy and moves the cursor up with an explicit sequence,
-/// which needs a screen width the shell does not have and a cursor-up the panel
-/// does not implement. Rewinding on the carriage return gets the same picture
-/// with no new protocol, and the bound is stated here rather than discovered.
-fn rewind(cur: &mut Line, curfg: &mut LineFg) {
-    let span = CR_SPAN.swap(0, Ordering::Relaxed);
-    if span <= 1 {
-        return;
+/// There is no pixel cursor here, so "up" has a concrete meaning: the last row this
+/// logical line pushed into the ring becomes the line in progress again. Popping it
+/// back into `CUR` and stepping `HEAD` down one is display-neutral -- the window
+/// slides down by a row and the row that left it reappears as `CUR` at the bottom --
+/// so a redraw does not flicker on its way to rewriting itself.
+///
+/// Bounded by `SPAN`: up past the first row of the logical line does nothing at all.
+/// That bound is what stops a stray `ESC [ A` from eating scrollback the user wanted
+/// to keep, and it means a program that asks for more rows than it owns gets the
+/// rows it owns rather than an error.
+fn cursor_up(n: usize, cur: &mut Line, curfg: &mut LineFg) {
+    for _ in 0..n {
+        if SPAN.load(Ordering::Relaxed) <= 1 {
+            break;
+        }
+        let h = HEAD.load(Ordering::Relaxed) as usize;
+        if h == 0 {
+            break;
+        }
+        let idx = (h - 1) % SCROLL_ROWS;
+        {
+            let s = SCROLL.lock();
+            *cur = s[idx];
+        }
+        {
+            let s = SCROLL_FG.lock();
+            *curfg = s[idx];
+        }
+        HEAD.store((h - 1) as u32, Ordering::Relaxed);
+        SPAN.fetch_sub(1, Ordering::Relaxed);
+        // The restored row is full, and a terminal would leave the cursor at its
+        // end: a `\r` then takes it to column zero, and text with no `\r` wraps
+        // again, which is what writing past the end of a full row does anywhere.
+        CUR_COL.store(GRID_COLS as u32, Ordering::Relaxed);
+        ROWS_UP.fetch_add(1, Ordering::Relaxed);
+        DIRTY.store(true, Ordering::Release);
     }
-    let wrapped = span - 1;
-    let h = HEAD.load(Ordering::Relaxed);
-    HEAD.store(h.saturating_sub(wrapped), Ordering::Relaxed);
-    *cur = [SPACE; GRID_COLS];
-    *curfg = [FG_WHITE; GRID_COLS];
-    CUR_COL.store(0, Ordering::Relaxed);
-    SPAN.store(1, Ordering::Relaxed);
-    WRAPS_REWOUND.fetch_add(wrapped, Ordering::Relaxed);
-    DIRTY.store(true, Ordering::Release);
 }
 
 /// Places one codepoint at the cursor, wrapping to a new line when full.
@@ -473,15 +485,6 @@ fn feed(bytes: &[u8]) {
     let mut cur = CUR.lock();
     let mut curfg = CUR_FG.lock();
     for &b in bytes {
-        // A pending rewind is settled by this byte: `\n` makes the carriage
-        // return that set it part of a CRLF, and anything else makes it the
-        // start of a redraw. This has to run before the escape parser, because
-        // a redraw can begin `\r\x1b[K` and the ESC would otherwise be
-        // consumed with the rewind still owed.
-        if b != b'\n' && CR_SPAN.load(Ordering::Relaxed) > 0 {
-            rewind(&mut cur, &mut curfg);
-        }
-
         // Escape sequences are consumed before anything else looks at the byte.
         // This is not decoration: the userland shell redraws its input line with
         // `\r` + prompt + text + `ESC[K` on every keystroke, and the previous
@@ -532,6 +535,17 @@ fn feed(bytes: &[u8]) {
                         }
                         ESC_STATE.store(ESC_NONE, Ordering::Relaxed);
                     }
+                    b'A' => {
+                        // Cursor up by N, which a line editor emits before redrawing
+                        // a line that has wrapped. See `cursor_up()`.
+                        let n = if CSI_HAS_ARG.load(Ordering::Relaxed) {
+                            core::cmp::max(1, CSI_ARG.load(Ordering::Relaxed)) as usize
+                        } else {
+                            1
+                        };
+                        cursor_up(n, &mut cur, &mut curfg);
+                        ESC_STATE.store(ESC_NONE, Ordering::Relaxed);
+                    }
                     b'D' => {
                         // Cursor left by N, used to position after an echo.
                         let n = if CSI_HAS_ARG.load(Ordering::Relaxed) {
@@ -574,20 +588,18 @@ fn feed(bytes: &[u8]) {
                 // Dropping it turned every line-editor redraw into another append,
                 // so the row grew instead of being rewritten.
                 //
-                // On a line that had wrapped there is more to do than move the
-                // column, because column zero of the *last* row is not the start
-                // of the line. The span is recorded and settled by the next byte;
-                // see `CR_SPAN` and `rewind()`.
-                let span = SPAN.load(Ordering::Relaxed);
-                if span > 1 {
-                    CR_SPAN.store(span, Ordering::Relaxed);
-                }
+                // Column zero of the current physical row, which is what a
+                // terminal does with `\r` and is no longer inferred to mean
+                // anything more: a program that wants to redraw a line that has
+                // wrapped says so with `ESC [ A`. Guessing here was the previous
+                // design and it would have been wrong for anything that ended a
+                // wrapped line with `\r\n`.
                 CUR_COL.store(0, Ordering::Relaxed);
             }
             b'\n' => {
-                // A newline ends the logical line whatever its span was, so a
-                // CRLF that follows a wrap commits as it always did.
-                CR_SPAN.store(0, Ordering::Relaxed);
+                // A newline ends the logical line whatever its span was, so the
+                // rows a wrapped line already pushed stay where they are and the
+                // final row is committed beneath them.
                 commit(&mut cur, &mut curfg);
                 SPAN.store(1, Ordering::Relaxed);
             }
@@ -675,11 +687,17 @@ fn redraw() {
     REDRAWS.fetch_add(1, Ordering::Relaxed);
     let h = HEAD.load(Ordering::Relaxed) as usize;
     let visible = core::cmp::min(TEXT_ROWS, SCROLL_ROWS);
-    let s = SCROLL.lock();
-    let sfg = SCROLL_FG.lock();
-    // The last row of the visible area shows the line still being typed.
+    // `CUR` before `SCROLL`, the same order `feed()` takes them. The opposite order
+    // was a deadlock waiting for a second core: `feed()` holds `CUR` and reaches for
+    // `SCROLL` inside `commit()` and `cursor_up()`, so a reader holding `SCROLL` and
+    // reaching for `CUR` here would spin against it forever. These are spinlocks, so
+    // that is a hang rather than a stall, and `ring_lines()` below can be reached
+    // from another task entirely -- `ble panel` renders through it -- which is what
+    // made the inversion reachable rather than theoretical.
     let cur = CUR.lock();
     let curfg = CUR_FG.lock();
+    let s = SCROLL.lock();
+    let sfg = SCROLL_FG.lock();
     for i in 0..visible {
         let row = TEXT_FIRST_ROW + i;
         if row > TEXT_LAST_ROW {
@@ -779,8 +797,9 @@ fn window_index(h: usize, visible: usize, i: usize) -> usize {
 fn ring_lines(n: usize) -> alloc::string::String {
     let h = HEAD.load(Ordering::Relaxed) as usize;
     let visible = core::cmp::min(n, SCROLL_ROWS);
-    let s = SCROLL.lock();
+    // `CUR` before `SCROLL`, for the reason given in `redraw()`.
     let cur = CUR.lock();
+    let s = SCROLL.lock();
     let cur_col = CUR_COL.load(Ordering::Relaxed) as usize;
     let mut out = alloc::string::String::new();
     for i in 0..visible {
@@ -806,7 +825,7 @@ fn ring_lines(n: usize) -> alloc::string::String {
 
 pub fn render() -> alloc::string::String {
     let mut out = alloc::format!(
-        "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\npanel_line_span: {}\npanel_wraps_rewound: {}\n",
+        "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\npanel_line_span: {}\npanel_rows_up: {}\n",
         RUNNING.load(Ordering::Acquire),
         session::PANEL_SESSION,
         HEAD.load(Ordering::Relaxed),
@@ -815,7 +834,7 @@ pub fn render() -> alloc::string::String {
         KEYS_TAKEN.load(Ordering::Relaxed),
         KEYS_DROPPED.load(Ordering::Relaxed),
         SPAN.load(Ordering::Relaxed),
-        WRAPS_REWOUND.load(Ordering::Relaxed),
+        ROWS_UP.load(Ordering::Relaxed),
     );
     out.push_str("--- panel screen ---\n");
     out.push_str(&ring_lines(TEXT_ROWS));

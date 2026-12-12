@@ -3406,9 +3406,14 @@ VISIBLE = 30  # TEXT_ROWS en st7789.rs
 class PanelRows(object):
     """Modelo de las filas del panel: anillo, linea en curso y su span.
 
-    Espeja feed(), put_cp(), commit() y rewind() de panelterm.rs. Lo que se
+    Espeja feed(), put_cp(), commit() y cursor_up() de panelterm.rs. Lo que se
     comprueba aqui es aritmetica de filas, que es justo lo que no se puede ver
     en el cristal cuando falla.
+
+    El panel ya NO adivina: no hay rewind disparado por un `\r`. El cursor arriba
+    es `ESC [ A` explicito, limitado por el span de la linea logica. Un modelo que
+    siguiera implementando la inferencia probaria codigo que ya no existe, que es
+    peor que un test que falla.
     """
 
     def __init__(self, cols=COLS, ring=RING):
@@ -3418,8 +3423,7 @@ class PanelRows(object):
         self.cur = [" "] * cols
         self.col = 0
         self.span = 1
-        self.cr_span = 0
-        self.rewound = 0
+        self.rows_up = 0
 
     def commit(self):
         self.ring[self.head % len(self.ring)] = list(self.cur)
@@ -3427,17 +3431,17 @@ class PanelRows(object):
         self.cur = [" "] * self.cols
         self.col = 0
 
-    def rewind(self):
-        span = self.cr_span
-        self.cr_span = 0
-        if span <= 1:
-            return
-        wrapped = span - 1
-        self.head = max(0, self.head - wrapped)
-        self.cur = [" "] * self.cols
-        self.col = 0
-        self.span = 1
-        self.rewound += wrapped
+    def cursor_up(self, n=1):
+        """Espeja cursor_up(): descomitea filas, acotado por el span."""
+        for _ in range(n):
+            if self.span <= 1 or self.head == 0:
+                break
+            idx = (self.head - 1) % len(self.ring)
+            self.cur = list(self.ring[idx])
+            self.head -= 1
+            self.span -= 1
+            self.col = self.cols
+            self.rows_up += 1
 
     def put(self, ch):
         if self.col < self.cols:
@@ -3450,23 +3454,39 @@ class PanelRows(object):
             self.col = 1
 
     def feed(self, data):
-        for b in data:
-            ch = chr(b) if isinstance(b, int) else b
-            if ch != "\n" and self.cr_span > 0:
-                self.rewind()
+        i = 0
+        data = "".join(chr(b) if isinstance(b, int) else b for b in data)
+        while i < len(data):
+            ch = data[i]
+            if ch == "\x1b" and data[i + 1:i + 2] == "[":
+                # CSI: parametros numericos y luego un byte final.
+                j = i + 2
+                num = ""
+                while j < len(data) and data[j].isdigit():
+                    num += data[j]
+                    j += 1
+                final = data[j:j + 1]
+                if final == "A":
+                    self.cursor_up(int(num) if num else 1)
+                elif final == "D":
+                    # Cursor izquierda: no afecta al span.
+                    self.col = max(0, self.col - (int(num) if num else 1))
+                elif final == "K":
+                    for c in range(self.col, self.cols):
+                        self.cur[c] = " "
+                i = j + 1
+                continue
             if ch == "\r":
-                if self.span > 1:
-                    self.cr_span = self.span
                 self.col = 0
             elif ch == "\n":
-                self.cr_span = 0
                 self.commit()
                 self.span = 1
             else:
                 self.put(ch)
+            i += 1
 
     def lines(self):
-        return self.ring[: min(self.head, len(self.ring))]
+        return [l for l in self.ring[: min(self.head, len(self.ring))]]
 
     def screen(self, visible=VISIBLE):
         """Las filas que de verdad se pintan, segun window_index().
@@ -3490,83 +3510,224 @@ def window_index(h, visible, i, ring=RING):
     """Espeja window_index() de panelterm.rs."""
     return (h + ring + 1 - visible + i) % ring
 
+class ShellEditor(object):
+    """Modelo del editor de linea de sh (redraw_line) sobre un panel.
+
+    Espeja lo que hace el shell ahora: contar filas con la geometria real y pedir
+    cursor arriba explicito con ESC [ n A. Lo que se prueba es la pareja
+    shell+panel, porque el fallo original vivia en el desacuerdo entre las dos.
+    """
+
+    def __init__(self, panel, prompt="esp32s3:~$ ", cols=None):
+        self.panel = panel
+        self.prompt = prompt
+        self.cols = cols if cols is not None else panel.cols
+        self.prev_rows = 0
+        self.text_len = 0
+
+    def redraw(self, text, pos=None):
+        pos = len(text) if pos is None else pos
+        up = max(0, self.prev_rows - 1)
+        out = ""
+        if self.cols > 0 and up > 0:
+            out += "\x1b[%dA" % up
+        out += "\r" + self.prompt + text + "\x1b[K"
+        if pos < len(text):
+            out += "\x1b[%dD" % (len(text) - pos)
+        self.panel.feed(out)
+        self.text_len = len(text)
+        if self.cols > 0:
+            self.prev_rows = rows_used(visible_width(self.prompt) + len(text), self.cols)
+        else:
+            self.prev_rows = 0
+
+    def fast_type(self, ch, account=True):
+        """Camino rapido de sh: escribe el caracter sin redibujar la linea.
+
+        `account` reproduce el defecto: sin contabilidad, la fila que el terminal
+        pudo haber envuelto no se anota en prev_rows, y el siguiente backspace sube
+        una fila de menos.
+        """
+        self.panel.feed(ch)
+        self.text_len += 1
+        if account and self.cols > 0:
+            self.prev_rows = rows_used(visible_width(self.prompt) + self.text_len, self.cols)
+
+    def enter(self):
+        self.panel.feed("\n")
+        self.prev_rows = 0
+
+
+def visible_width(text):
+    """Espeja visible_width(): las SGR no ocupan celda."""
+    w = 0
+    i = 0
+    while i < len(text):
+        if text[i] == "\x1b" and text[i + 1:i + 2] == "[":
+            i += 2
+            while i < len(text) and not ("@" <= text[i] <= "~"):
+                i += 1
+            i += 1
+        else:
+            w += 1
+            i += 1
+    return w
+
+
+def rows_used(cells, cols):
+    """Espeja rows_used(): una linea de exactamente `cols` celdas ocupa una fila."""
+    if cols == 0 or cells == 0:
+        return 1
+    return (cells + cols - 1) // cols
+
+
 class TestWrappedLineRedraw(unittest.TestCase):
     """Un comando que envuelve no puede arrastrar el prompt hacia abajo."""
 
     PROMPT = "esp32s3:~$ "
 
-    def setup_panel(self):
-        p = PanelRows()
-        p.feed(self.PROMPT)
-        return p
+    def editor(self, cols=None):
+        panel = PanelRows()
+        ed = ShellEditor(panel, self.PROMPT, cols)
+        ed.redraw("")
+        return ed
 
     def test_una_linea_corta_no_envuelve(self):
-        p = self.setup_panel()
-        p.feed("ls")
-        self.assertEqual(p.head, 0)
-        self.assertEqual(p.span, 1)
+        ed = self.editor()
+        ed.redraw("ls")
+        self.assertEqual(ed.panel.head, 0)
+        self.assertEqual(ed.panel.span, 1)
 
     def test_una_linea_larga_envuelve_una_vez(self):
-        p = self.setup_panel()
-        p.feed("x" * 20)  # prompt de 11 + 20 = 31 > 24
-        self.assertEqual(p.head, 1, "la primera fila va al anillo al envolver")
-        self.assertEqual(p.span, 2, "la linea logica ocupa dos filas")
+        ed = self.editor()
+        ed.redraw("x" * 20)  # prompt 11 + 20 = 31 > 24
+        self.assertEqual(ed.panel.head, 1, "la primera fila va al anillo al envolver")
+        self.assertEqual(ed.panel.span, 2, "la linea logica ocupa dos filas")
+        self.assertEqual(ed.prev_rows, 2)
 
     def test_el_redibujado_no_baja_la_linea(self):
-        """El sintoma: recuperar del historial hacia bajar el prompt una fila."""
-        p = self.setup_panel()
+        """El sintoma original: recordar del historial bajaba el prompt una fila."""
+        ed = self.editor()
         cmd = "x" * 20
-        p.feed(cmd)
-        head_tras_teclear = p.head
-        # El shell responde a cada flecha con \r + prompt + linea + ESC[K.
+        ed.redraw(cmd)
+        head_tras_teclear = ed.panel.head
         for _ in range(5):
-            p.feed("\r" + self.PROMPT + cmd + "\x1b[K")
-        self.assertEqual(p.head, head_tras_teclear,
+            ed.redraw(cmd)  # lo que hace sh por cada pulsacion de flecha
+        self.assertEqual(ed.panel.head, head_tras_teclear,
                          "cinco redibujados no deben anadir ninguna fila")
+        self.assertEqual(ed.panel.rows_up, 5, "cada redibujado pide un cursor arriba")
 
     def test_el_redibujado_devuelve_la_fila_prestada(self):
-        p = self.setup_panel()
-        base = p.head
-        p.feed("x" * 20)
-        self.assertEqual(p.head, base + 1)
-        p.feed("\r" + self.PROMPT + "x" * 20)
-        self.assertEqual(p.span, 2, "tras redibujar sigue envolviendo")
-        self.assertEqual(p.head, base + 1, "una sola fila envuelta, no dos")
-        self.assertEqual(p.rewound, 1)
+        ed = self.editor()
+        base = ed.panel.head
+        ed.redraw("x" * 20)
+        self.assertEqual(ed.panel.head, base + 1)
+        ed.redraw("x" * 20)
+        self.assertEqual(ed.panel.span, 2, "tras redibujar sigue envolviendo")
+        self.assertEqual(ed.panel.head, base + 1, "una sola fila envuelta, no dos")
+        self.assertEqual(ed.panel.rows_up, 1)
 
     def test_una_linea_mas_corta_libera_la_fila(self):
-        p = self.setup_panel()
-        base = p.head
-        p.feed("x" * 20)      # envuelve: una fila al anillo
-        p.feed("\r" + self.PROMPT + "ls")
-        self.assertEqual(p.head, base, "al acortarse no debe quedar fila envuelta")
-        self.assertEqual(p.span, 1)
+        """Acortar tiene que reclamar las filas, no solo no pedir mas."""
+        ed = self.editor()
+        base = ed.panel.head
+        ed.redraw("x" * 20)   # envuelve: una fila al anillo
+        self.assertEqual(ed.panel.head, base + 1)
+        ed.redraw("ls")
+        self.assertEqual(ed.panel.head, base, "al acortarse no debe quedar fila envuelta")
+        self.assertEqual(ed.panel.span, 1)
+        self.assertEqual(ed.prev_rows, 1)
 
-    def test_crlf_conserva_la_linea(self):
-        """\\r\\n es un fin de linea, no un redibujado: no debe borrarse nada."""
-        p = self.setup_panel()
-        p.feed("y" * 20)
-        p.feed("\r\n")
-        self.assertEqual(p.span, 1)
-        self.assertEqual(p.head, 2, "las dos filas de la linea quedan en el anillo")
-        self.assertEqual("".join(p.lines()[0]).rstrip(), (self.PROMPT + "y" * 13))
-        self.assertEqual("".join(p.lines()[1]).rstrip(), "y" * 7)
+    def test_no_queda_texto_viejo_bajo_la_linea_corta(self):
+        """El anillo devuelve filas: el texto obsoleto no puede sobrevivir."""
+        ed = self.editor()
+        ed.redraw("y" * 30)
+        ed.redraw("ls")
+        rows = [r for r in ed.panel.screen() if r]
+        self.assertEqual(rows[-1], self.PROMPT + "ls")
+        for r in rows[:-1]:
+            self.assertNotIn("y", r, "ninguna fila visible debe conservar el comando viejo")
 
-    def test_el_enter_sobre_una_linea_envuelta_no_pierde_texto(self):
-        p = self.setup_panel()
-        p.feed("z" * 20)
-        p.feed("\n")
-        joined = "".join("".join(l) for l in p.lines())
+    def test_el_enter_conserva_una_linea_envuelta(self):
+        ed = self.editor()
+        ed.redraw("z" * 20)
+        ed.enter()
+        joined = "".join("".join(l) for l in ed.panel.lines())
         self.assertEqual(joined.count("z"), 20, "ningun caracter se pierde al comitear")
 
-    def test_una_sola_fila_no_se_rebobina(self):
-        """Sin envolver, \\r es solo columna cero: no debe tocar el anillo."""
-        p = self.setup_panel()
-        p.feed("abc")
-        antes = p.head
-        p.feed("\rabc")
-        self.assertEqual(p.head, antes)
-        self.assertEqual(p.rewound, 0)
+    def test_sin_geometria_no_se_pide_cursor_arriba(self):
+        """Sin ancho conocido el shell no puede saber donde empezar: no adivina."""
+        ed = self.editor(cols=0)
+        ed.redraw("x" * 20)
+        self.assertEqual(ed.prev_rows, 0)
+        self.assertEqual(ed.panel.rows_up, 0)
+
+    def test_teclear_al_final_no_desincroniza_las_filas(self):
+        """El defecto: el camino rapido escribia el char sin anotar las filas.
+
+        Teclear al final de la linea escribe directo (sin redibujar). Si eso no
+        actualiza la cuenta de filas, el backspace siguiente sube una fila de menos
+        y cada ciclo empuja la pantalla una fila hacia arriba.
+        """
+        ed = self.editor()
+        ed.redraw("x" * 13)          # 11 + 13 = 24 celdas: una fila
+        base = ed.panel.head
+        for _ in range(6):
+            ed.fast_type("y")        # 25 celdas: envuelve
+            ed.redraw("x" * 13)      # backspace vuelve a 24 celdas
+            self.assertEqual(ed.panel.head, base,
+                             "el ciclo teclear/borrar no puede mover la pantalla")
+
+    def test_sin_contabilidad_el_defecto_se_reproduce(self):
+        """Prueba de la prueba: con el defecto, la pantalla sube una fila por ciclo."""
+        ed = self.editor()
+        ed.redraw("x" * 13)
+        base = ed.panel.head
+        for _ in range(4):
+            ed.fast_type("y", account=False)   # como estaba antes del arreglo
+            ed.redraw("x" * 13)
+        self.assertGreater(ed.panel.head, base,
+                           "sin actualizar prev_rows el ciclo deriva hacia arriba")
+
+    def test_teclear_al_final_cruza_el_envoltorio_una_vez(self):
+        ed = self.editor()
+        ed.redraw("x" * 13)          # 24 celdas
+        base = ed.panel.head
+        ed.fast_type("y")            # 25: el panel envuelve por su cuenta
+        self.assertEqual(ed.panel.head, base + 1)
+        self.assertEqual(ed.panel.span, 2)
+        self.assertEqual(ed.prev_rows, 2, "la cuenta debe seguir al envoltorio")
+        ed.redraw("x" * 13)
+        self.assertEqual(ed.panel.head, base, "y el backspace debe deshacerlo")
+
+    def test_el_cursor_arriba_no_come_historial(self):
+        """Un ESC [ A de mas no puede comerse el scrollback."""
+        p = PanelRows()
+        p.feed("linea uno\nlinea dos\n")
+        head0 = p.head
+        p.feed("\x1b[99A")  # span es 1 aqui: no hay fila propia que descomitear
+        self.assertEqual(p.head, head0, "el span acota el cursor arriba")
+        self.assertEqual(p.rows_up, 0)
+
+    def test_el_span_acota_aunque_haya_envuelto(self):
+        p = PanelRows()
+        p.feed("a" * 60)  # tres filas de span
+        self.assertEqual(p.span, 3)
+        p.feed("\x1b[99A")
+        self.assertEqual(p.span, 1, "baja hasta la primera fila de la linea, ni mas")
+
+    def test_visible_width_ignora_las_sgr(self):
+        """El prompt verde son nueve bytes y cero celdas."""
+        self.assertEqual(visible_width("\x1b[32mesp32s3:~$ \x1b[0m"), 11)
+        self.assertEqual(visible_width("abc"), 3)
+        self.assertEqual(visible_width("\x1b[0m"), 0)
+
+    def test_rows_used_coincide_con_el_panel(self):
+        for cells in range(0, 80):
+            expect = 1 if cells == 0 else (cells + 23) // 24
+            self.assertEqual(rows_used(cells, 24), expect, f"cells={cells}")
+        self.assertEqual(rows_used(24, 24), 1, "exactamente el ancho es una fila")
+        self.assertEqual(rows_used(25, 24), 2, "una celda mas empieza la segunda")
 
 
 class TestVisibleWindow(unittest.TestCase):

@@ -3,6 +3,7 @@
 
 use libc::{
     arg, chdir, close, dup2, getcwd, getpid, open, pipe, read, readdir, setpgid, spawn, tcsetpgrp,
+    winsize, Winsize,
     umask, uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
     PATH_MAX, WNOHANG,
 };
@@ -105,6 +106,12 @@ fn puts(s: &[u8]) {
 fn putln(s: &[u8]) {
     puts(s);
     let _ = write(1, b"\n");
+    // A newline ends whatever the line editor was tracking. Any redraw after this
+    // starts at the cursor's own row, so the count of rows the previous render
+    // occupied is no longer true and must not be used to move up.
+    unsafe {
+        TERM_PREV_ROWS = 0;
+    }
 }
 
 #[inline(never)]
@@ -1112,6 +1119,32 @@ fn hostname(out: &mut [u8]) -> usize {
     bcopy(out, 0, sub(raw, s, k))
 }
 
+/// Text columns of the terminal on stdin, or 0 when it cannot say.
+///
+/// Queried once per command through `TC_WINSIZE`. The panel answers 24 because the
+/// kernel owns that display; a serial console answers unknown, because its width
+/// belongs to whatever emulator is on the far end of the cable. Zero therefore means
+/// "do not attempt wrap accounting" rather than "zero columns", and the redraw path
+/// degrades to the bare-`\r` behaviour that predates all of this instead of guessing
+/// a width and wrapping at the wrong column.
+static mut TERM_COLS: usize = 0;
+
+/// Visible cells the prompt occupies, measured once per line.
+///
+/// Cached because measuring it means building the prompt, and building the prompt
+/// reads `/etc/hostname` and calls `getcwd` -- four or five syscalls. Typing at the
+/// end of a line now recounts rows on every keystroke, so measuring there would put
+/// that whole sequence on the latency of each character. The prompt cannot change
+/// while a line is being edited, so once per `read_line` is both cheaper and more
+/// correct than once per render.
+static mut TERM_PROMPT_W: usize = 0;
+
+/// Rows the previous render occupied, or 0 when there is nothing to move up over.
+///
+/// Reset by every newline: once a line is committed, the cursor is wherever the
+/// newline left it and the old row count describes nothing on screen.
+static mut TERM_PREV_ROWS: usize = 0;
+
 fn prompt_bytes(out: &mut [u8]) -> usize {
     let mut cwd = [0u8; PATH_MAX];
     let mut o = 0;
@@ -1147,9 +1180,96 @@ fn print_prompt() {
     puts(sub(&buf, 0, n));
 }
 
+/// Cells a byte string occupies on the screen, counting only what is drawn.
+///
+/// The prompt is green because a prompt is furniture, and the colour travels as
+/// SGR before the text and a reset after it -- nine bytes that occupy no cell.
+/// Counting them as characters would overstate the prompt by nine, and every
+/// wrapped redraw would then ask for one row too many. Escapes are skipped rather
+/// than counted, by walking CSI sequences to their final byte.
+fn visible_width(bytes: &[u8]) -> usize {
+    let mut w = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            // Parameter and intermediate bytes, then one final byte in 0x40..=0x7e.
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            w += 1;
+            i += 1;
+        }
+    }
+    w
+}
+
+/// Rows a line of `cells` cells occupies at `cols` columns.
+///
+/// A terminal wraps when the next character would not fit, so a line of exactly
+/// `cols` cells fills one row and the first cell past it needs a second. This has
+/// to agree with the panel's `put_cp`, which writes while the column is below
+/// `GRID_COLS` and wraps on the first cell that is not -- the arithmetic below is
+/// that rule written once instead of traced.
+fn rows_used(cells: usize, cols: usize) -> usize {
+    if cols == 0 || cells == 0 {
+        return 1;
+    }
+    (cells + cols - 1) / cols
+}
+
+/// Records how many rows the screen now shows for a line of `len` bytes.
+///
+/// Both render paths have to call this, and the reason is the bug this comment
+/// replaces. Typing at the end of the line takes a fast path that writes the
+/// single character straight to the terminal instead of redrawing the line --
+/// cheaper, and worth keeping on a 240 MHz core. But the terminal still moved its
+/// cursor, and may still have wrapped, so the row count changed underneath. With
+/// the fast path not updating it, `TERM_PREV_ROWS` described a render that had
+/// already been overwritten: the next backspace moved up by one row too few, the
+/// line ended up one row higher, and repeating type-then-backspace at the wrap
+/// boundary walked the previous entries up the screen a row at a time.
+fn note_rows(len: usize, cols: usize) {
+    unsafe {
+        if cols == 0 {
+            // No width means no wrap accounting: a redraw cannot know which row it
+            // started on, so it must not try to move up.
+            TERM_PREV_ROWS = 0;
+            return;
+        }
+        TERM_PREV_ROWS = rows_used(TERM_PROMPT_W + len, cols);
+    }
+}
+
 fn redraw_line(buf: &[u8], len: usize, pos: usize) {
     let mut scratch = [0u8; 384];
     let mut o = 0;
+
+    // Move to the first row of what the previous render drew, before rewriting it.
+    //
+    // This is the only way to redraw a line that has wrapped. `\r` reaches column
+    // zero of the current physical row, so without an explicit cursor-up every
+    // redraw would begin one row lower and the prompt would walk down the screen --
+    // which is exactly what happened, and what the panel used to paper over by
+    // inferring a redraw from a bare `\r`. Now the shell says what it means.
+    //
+    // Going up by the *previous* count and not the new one is what lets a line get
+    // shorter: recalling a long command and then erasing it has to reclaim the rows
+    // the long one used. On the panel that is not erasure at all but the ring
+    // giving rows back, so stale text cannot survive underneath.
+    let cols = unsafe { TERM_COLS };
+    let up = unsafe { TERM_PREV_ROWS.saturating_sub(1) };
+    if cols > 0 && up > 0 {
+        let mut num_buf = [0u8; 16];
+        let nbytes = fmt_usize(up, &mut num_buf);
+        o += bcopy(&mut scratch, o, b"\x1b[");
+        o += bcopy(&mut scratch, o, nbytes);
+        o += bcopy(&mut scratch, o, b"A");
+    }
     o += bcopy(&mut scratch, o, b"\r");
     o += prompt_bytes(&mut scratch[o..]);
     let chunk = len.min(LINE).min(scratch.len().saturating_sub(o + 24));
@@ -1163,6 +1283,7 @@ fn redraw_line(buf: &[u8], len: usize, pos: usize) {
         o += bcopy(&mut scratch, o, b"D");
     }
     puts(sub(&scratch, 0, o));
+    note_rows(len, cols);
 }
 
 fn try_read_byte() -> Option<u8> {
@@ -1264,6 +1385,20 @@ fn handle_tab_completion(buf: &mut [u8], len: &mut usize, pos: &mut usize) {
 fn read_line(buf: &mut [u8]) -> usize {
     let mut len = 0usize;
     let mut pos = 0usize;
+
+    // One ioctl per command. The panel's geometry cannot change under us, and the
+    // serial console's answer cannot change at all, so re-asking is cheaper than
+    // caching and cannot go stale.
+    unsafe {
+        TERM_COLS = match winsize(0) {
+            Winsize::Known(cols, _rows) => cols as usize,
+            _ => 0,
+        };
+        TERM_PREV_ROWS = 0;
+        let mut pb = [0u8; 128];
+        let pn = prompt_bytes(&mut pb);
+        TERM_PROMPT_W = visible_width(sub(&pb, 0, pn));
+    }
 
     unsafe {
         let mut history_idx = HISTORY_COUNT;
@@ -1386,6 +1521,10 @@ fn read_line(buf: &mut [u8]) -> usize {
                         len += 1;
                         pos += 1;
                         let _ = write(1, &[ch]);
+                        // The character was written without a redraw, but the
+                        // terminal's cursor moved and may have wrapped, so the row
+                        // count is stale the moment this returns. See `note_rows`.
+                        note_rows(len, unsafe { TERM_COLS });
                     } else {
                         bshift(buf, pos, pos + 1, len - pos);
                         buf[pos] = ch;
