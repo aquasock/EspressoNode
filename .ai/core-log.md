@@ -2704,3 +2704,33 @@ None.
 - User Test: N/A
 
 ---
+
+## 84 COMMIT Unreleased 2026-12-12T11:32:24-07:00
+
+#### Coming From:
+
+Unreleased 4194510
+
+#### Purpose:
+
+Stop the PWM driver from being pointed at a pad another driver or a fitted part already owns, which rebooted the board when the pin happened to be a live bus line.
+
+#### Outcome:
+
+PWM now refuses a pin it does not own and says who does, and the operator accepted it. The defect was not in the disable path, where the log had carried it: `disable_channel` in `kernel/src/drivers/pwm.rs` has no panic, no unwrap and bounds-checks its channel first. The fault was confinement. `configure_channel` accepted any pin up to 48 and never asked whether something was already on it, so `pwm config 0 4 1000 50` pointed the LEDC block at I2C SDA and succeeded, and `pwm disable 0` then left the board in an RTC watchdog reset three times out of three with no panic text, while the same sequence on GPIO 6 was clean. A `CLAIMED` table of 25 pins with their owners is now checked in `configure_channel` before any register is written, because a refusal that had already written CONF0 would report damage rather than prevent it; a compile-time assertion rejects a pin listed twice, the same shape as the SLOT assertions in `drivers::statusled`; the status readout lists the claimed pins so an operator can see what is free without reading source; and the text-command handler no longer answers `Ok` for a verb, field count or number it could not parse, which had made `pwm nonsense` and a truncated `pwm config` print success for work that never happened. The first version of the table was incomplete and the board proved it: 47, 48, 17, 18 and 1 were omitted, and `pwm config 0 48` was accepted, although BRD-001 puts the onboard QMI8658 IMU on 47 and 48 and BRD-003 puts the TF slot's D1 and D2 on 18 and 17. Being fitted matters as much as being configured, and the table now says so. Verified on hardware: all 25 claimed pins refused with their owner named, including the four that had been wrongly free; the eight genuinely free header pins 2, 3, 6, 7, 8, 9, 10 and 11 each accepted, configured, disabled and left the board up; pin 49 rejected as out of range; uptime monotonic through every test with no reset in any of them; the I2C sensors still reading, `rnsh -- uname -a` still answering and LXMF `ping` still returning `pong` on the same image. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings and 468 of 468 host tests; the image is 2535168 bytes, 60.44 percent of the 4 MB slot, sha256 `660d1edea39399434108d338a7d8ec19eccbb6a0922bd4672d02d9cf1a8a1228`, and re-flashing reported the app segment already matched it, so the board runs the artifact described here. One fault is recorded as unreproduced rather than fixed: about a minute after an early test on this image the board took an RTC Watchdog Reset, and it did not recur across 190 seconds of idle polling, three repetitions of the refused-configure-then-`cat /proc/net/rns` sequence, or any later test, while the console moved from `/dev/ttyACM0` to `/dev/ttyACM1` at that point as it has after every flash this session. One consequence is deliberate and worth naming: the table refuses GPIO 46, so the parked LEDC backlight work needs the panel to stop claiming it first, which is an ownership change and not something PWM should skip. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 83 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-four entries against the hundred allowed.
+
+#### Next Steps:
+
+The board can no longer be crashed by a PWM command, so the pins that remain interesting are the ones this table now guards: the LEDC backlight on GPIO 46 is the parked item that needs the panel to release it, and no driver in this tree drives GPIO 2 to 11 yet, which is where a header output belongs. The unreproduced reset after flashing is worth one deliberate attempt before it is forgotten, since a watchdog reset with no panic text is the same signature as the BLE scan defect in entry 80 and may not be a second fault at all. Everything else is unchanged from entry 83: the PTY question for interactive `rnsh`, stdin being discarded, stdout and stderr sharing one ring, the uid on an allow entry being reported but not enforced, the 32-byte key ring in `kernel/src/drivers/att.rs` that drops keystrokes silently, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, no line editor, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, and the decision about where a sixth NVS record goes now that `FLS-003` records only one free sector.
+
+#### Files Modified:
+
+- kernel/src/drivers/pwm.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

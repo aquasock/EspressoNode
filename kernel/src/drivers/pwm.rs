@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+use esp_println::println;
+
 use crate::arch::xtensa::sync::Mutex;
 use crate::prelude::*;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -54,6 +56,82 @@ const SIG_GPIO_OUT_IDX: u32 = 256;
 const MAX_CHANNELS: usize = 8;
 const MAX_PINS: u8 = 48;
 const APB_CLK_HZ: u32 = 80_000_000;
+
+/// Pins another driver in this kernel has already taken, and which one.
+///
+/// The LEDC block can be pointed at any pad, and it does not ask: point channel
+/// 0 at GPIO 4 and the I2C bus loses its data line while the PWM block reports
+/// itself perfectly configured. `pwm config 0 4 1000 50` then `pwm disable 0`
+/// put this board into an RTC watchdog reset three times out of three, with no
+/// panic text -- the command succeeded and the machine went down (core-log
+/// entry 84). The same sequence on GPIO 6, which nothing owns, was clean.
+///
+/// So this table is the answer to "may PWM have this pin", and it is the whole
+/// answer. It is hand-maintained against `kernel/src/main.rs`, one entry per pin
+/// another driver configures, and it must be edited deliberately when ownership
+/// changes rather than extended to make a call succeed. GPIO 46 is here because
+/// the panel owns the backlight today; moving the backlight to LEDC means the
+/// panel stops claiming it first, not that PWM starts ignoring the table.
+///
+/// Pins deliberately absent -- 2, 3, 6, 7, 8, 9, 10 and 11 -- are the header
+/// pins with nothing on the other end, which is what a header pin is for. GPIO 3
+/// is a strapping pin (JTAG source) reachable there, so it is usable as an
+/// ordinary output after reset and not before.
+///
+/// Being fitted matters as much as being configured. GPIO 47 and 48 are the
+/// on-board QMI8658 IMU's I2C bus and GPIO 1 is BAT_ADC; no driver in this tree
+/// touches any of them, but a real part is soldered to each, so PWM driving one
+/// would fight silicon rather than fill a gap. The first version of this table
+/// omitted all three and the board accepted `pwm config 0 48` without complaint,
+/// which is how the omission was found.
+const CLAIMED: &[(u8, &str)] = &[
+    (0, "BOOT button"),
+    (1, "BAT_ADC"),
+    (4, "I2C SDA"),
+    (5, "I2C SCL"),
+    (12, "IMU INT2"),
+    (13, "IMU INT1"),
+    (14, "SD CLK"),
+    (15, "SD CMD/MOSI"),
+    (16, "SD D0/MISO"),
+    (17, "SD D2"),
+    (18, "SD D1"),
+    (19, "USB D-"),
+    (20, "USB D+"),
+    (21, "SD D3/CS"),
+    (38, "RGB bead (RMT)"),
+    (39, "LCD reset"),
+    (40, "LCD SCLK"),
+    (41, "LCD DC"),
+    (42, "LCD CS"),
+    (43, "UART0 TXD"),
+    (44, "UART0 RXD"),
+    (45, "LCD MOSI"),
+    (46, "LCD backlight"),
+    (47, "IMU SCL"),
+    (48, "IMU SDA"),
+];
+
+// A pin listed twice would make `claimed_by` answer with whichever entry came
+// first, which is a silent wrong answer rather than a wrong table. Caught at
+// compile time, the way the SLOT assertions in `drivers::statusled` are.
+const _: () = {
+    let t = CLAIMED;
+    let mut i = 0;
+    while i < t.len() {
+        let mut j = i + 1;
+        while j < t.len() {
+            assert!(t[i].0 != t[j].0, "CLAIMED lists the same pin twice");
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+/// The driver that owns `pin`, or `None` if PWM may use it.
+pub fn claimed_by(pin: u8) -> Option<&'static str> {
+    CLAIMED.iter().find(|(p, _)| *p == pin).map(|(_, owner)| *owner)
+}
 
 #[inline(always)]
 unsafe fn reg_read(addr: usize) -> u32 {
@@ -180,6 +258,15 @@ pub fn configure_channel(ch: usize, pin: u8, freq_hz: u32, duty_percent: u8) -> 
     if ch >= MAX_CHANNELS || pin > MAX_PINS || duty_percent > 100 {
         return Err(KError::InvalidArgument);
     }
+    // Refuse a pin another driver owns, before touching any register. Doing this
+    // first is the point: a refusal that has already written CONF0 has taken the
+    // pad off the bus it was on, and the error would then be a report of damage
+    // rather than a prevention of it.
+    if let Some(owner) = claimed_by(pin) {
+        println!("[pwm] refusing pin {}: it belongs to {}", pin, owner);
+        return Err(KError::PermissionDenied);
+    }
+
     let freq = if freq_hz == 0 { 1000 } else { freq_hz.min(40_000_000) };
     init();
 
@@ -343,6 +430,14 @@ impl crate::vfs::devfs::Device for PwmDevice {
             }
         }
 
+        // Which pins are spoken for. An operator reaching for a header pin needs
+        // this more than the channel table above, because the refusal is the one
+        // answer this driver gives that depends on something outside itself.
+        s.push_str("\nclaimed by other drivers:\n");
+        for (pin, owner) in CLAIMED {
+            s.push_str(&alloc::format!("  {:2}  {}\n", pin, owner));
+        }
+
         let bytes = s.as_bytes();
         let off = off as usize;
         if off >= bytes.len() {
@@ -399,8 +494,15 @@ impl crate::vfs::devfs::Device for PwmDevice {
                     _ => {}
                 }
             }
+            // Reaching here means a verb, field count or number did not parse.
+            // This used to return Ok, so `pwm config 0` and `pwm nonsense` both
+            // made the tool print success for a command that did nothing --
+            // the same "reports success on refusal" family as the pin check
+            // above (core-log entry 84).
+            println!("[pwm] unparseable command; see 'pwm help'");
+            return Err(KError::InvalidArgument);
         }
-        Ok(buf.len())
+        Err(KError::InvalidArgument)
     }
 
     fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
