@@ -315,6 +315,14 @@ fn main() -> ! {
         Err(e) => println!("[lcd] not brought up ({:?})", e),
     }
 
+    // The RGB bead on GPIO 38, a single WS2812B-class pixel driven by RMT
+    // channel 0. init sends one black frame, so a failure here means the RMT
+    // path itself did not complete a frame.
+    match drivers::rgb::init(peripherals.RMT, peripherals.GPIO38) {
+        Ok(()) => println!("[rgb] bead on GPIO{} ready as /dev/rgb0", drivers::rgb::RGB_GPIO),
+        Err(e) => println!("[kernel] warning: rgb::init failed: {:?}", e),
+    }
+
     // No panel is brought up, and no panel pin is touched.
     //
     // On the carrier the SSD1351 shared SCLK and MOSI with the card, so its

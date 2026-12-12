@@ -64,6 +64,11 @@ esp-backtrace = { version = "0.15.0", features = ["esp32s3", "panic-handler", "p
 #     lleva CH343. Conservamos critical-section + colors.
 esp-println   = { version = "0.13.0", default-features = false, features = ["esp32s3", "jtag-serial", "critical-section", "colors"] }
 esp-alloc     = { version = "0.6.0" }
+# The PAC esp-hal 0.23.1 itself builds on, pinned to the same 0.30.0 so no
+# second copy is resolved. A direct dependency because esp-hal keeps
+# `peripherals::GPIO` private, and drivers::rgb reads the GPIO matrix and pad
+# for its status readout through the PAC rather than at hand-written offsets.
+esp32s3       = { version = "=0.30.0" }
 
 # --- Tiempo / frecuencias ---------------------------------------------------
 # `fugit::HertzU32` lo usa drivers::spi directamente (Config::with_frequency).

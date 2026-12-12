@@ -2441,3 +2441,40 @@ None.
 - User Test: N/A
 
 ---
+
+## 76 COMMIT Unreleased 2026-12-12T03:02:00-07:00
+
+#### Coming From:
+
+Unreleased 2bb3ad5
+
+#### Purpose:
+
+Drive the onboard RGB bead on GPIO 38 from RMT channel 0 and expose it through devfs and an `led` userland tool, so the first RMT output in this kernel is confirmed by eye and BRD-006 can move to VERIFIED.
+
+#### Outcome:
+
+The bead works and BRD-006 is VERIFIED, with one correction to it: the fitted bead takes its colour bytes red, green, blue, not the green, red, blue of the Worldsemi V5 sheet and Espressif's led_strip WS2812 model. The new `kernel/src/drivers/rgb.rs` builds esp-hal 0.23.1's `Rmt` at 80 MHz from APB with a channel divider of 1, so a tick is 12.5 ns, and sends each colour as one 26-entry frame of a 350 us low lead, 24 data bits at T0H 300 ns, T0L 800 ns, T1H 800 ns and T1L 800 ns, and a 350 us low tail ending in the zero length that stops the transmitter, every interval placed mid-window because the bead runs at 3.3 V. The channel idles low because R21 pulls DIN high until the RMT claims the pin. The kernel mutex is held only to take the channel out and put it back, so interrupts are not masked for the roughly 0.74 ms a frame takes. `init` sends one black frame, so a failure at boot means the RMT path itself did not complete a frame. The device is `/dev/rgb0`, with ioctls 0x5201 to set a 0x00RRGGBB colour, 0x5202 to read it back and 0x5203 for off, plus the text verbs `set RRGGBB` and `off`; `userland/apps/src/bin/led.rs` wraps them as `led <r> <g> <b>`, `led #RRGGBB`, `led off`, `led get` and `led status`, and is listed in `kernel/build.rs`. `led status` prints the driver counters and reads back the RMT, SYSTEM, GPIO-matrix and IO_MUX registers next to the value each should hold, as entry 74 asked for before a first flash. Reading GPIO and IO_MUX required `esp32s3 = "=0.30.0"` as a direct dependency in `kernel/Cargo.toml`, because esp-hal keeps `peripherals::GPIO` private; the pin to the version esp-hal already resolves adds one line to `Cargo.lock` and no second copy of the crate. The build used esp-16.1.0_20260609 as the xtensa GCC, because the esp-13.2.0_20240530 directory TOL-006 named is no longer installed, so TOL-006 now names the path pattern instead of one version. The final image is 2515648 bytes, 59.98 percent of the 4 MB slot, sha256 `4e19472e241a9cf9bd104a58e8c0e5818db63818dc003fc254999c983daa7c4c`, written by esptool at 0x20000 with a verified hash. After boot the readout showed the black frame complete with one frame and no errors, `rmt_clk_en` 1, `sclk_sel` 1, `div_cnt` 1, idle output enabled at level 0, the transmitter's read address at 26, GPIO 38 routed to `RMT_SIG_0` as `out_sel` 81 with output enabled, IO_MUX function 1, and the pad low at idle. The first image sent green first, and the operator reported that `led 255 0 0`, which put `00 FF 00` on the wire, lit the bead solid green; `led 0 255 0`, putting `FF 00 00` on the wire, then lit it red, which shows the bead reads its first byte as red. Waveshare's demos could not have shown the swap, because both cycle a colour table through a GRB encoder and never display a named colour. The driver now holds the order in an `ORDER` constant set to RGB, and `led status` prints it. With the rebuilt image the operator confirmed red, green, blue, white, a dim magenta at 20 0 20 and off, each by eye. That confirms the timing works at 3.3 V on this unit; it is not a measurement of the bead's thresholds, which were not probed. One limit remains in the driver: esp-hal's `SingleShotTxTransaction::wait` spins with no timeout, so a frame that never completed would hang the caller until the 10 s RTC watchdog reset the board, and that is the one failure the counters cannot record. During the cycle the operator rewired the board and it re-enumerated from `/dev/ttyACM0` to `/dev/ttyACM1`, identified as the same unit by MAC `7c:0c:5f:4a:2b:94`. A console opened on `ttyACM0` during that reset captured an `IllegalInstruction` register dump with PC `0x42088e11` and every address register zero. The next boot and every boot after it were clean, so the dump is noted and not explained. In `.ai/core-reference.md`, BRD-006 is moved to VERIFIED with the byte-order finding and its evidence, its fast-index line and the section-7 SOURCED note are updated, and TOL-006 is revised for the GCC version; the index and the 77 records still agree in order, and both revised records parse as YAML. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 75 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and seventy-six entries against the hundred allowed.
+
+#### Next Steps:
+
+The RMT path is now a confirmed reference for this kernel: a peripheral claimed through esp-hal with its clock gated on by the driver, its output routed through the GPIO matrix, and its configuration read back through the PAC. That makes it the comparison to make against the parked LEDC backlight, whose own-register configuration entry 74 left failing to reach GPIO 46, alongside the Waveshare ESP-IDF configuration BRD-002 records. If the unbounded `wait` is ever observed to hang, bound it by polling the channel's done flag against a tick deadline rather than calling `wait`. The `IllegalInstruction` dump has not recurred; if it does, resolve its PC against the ELF of the image then on the board before guessing at a cause. Otherwise the queue is unchanged from entry 75: TOL-001's espflash claim, the dead `panel.rs` and the seven unparseable reference records are candidates for a cleanup cycle, then `pwm disable` panics, the backlight has two owners, the shell's startup line duplicates the banner, the heavy and double box sets have never been seen on the panel, the banner asserts `ready` unconditionally, there is no line editor, the 32-byte key ring in `att.rs` drops keys silently, the counters are absent from `/proc/net/rns`, the Reticulum shell has two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/rgb.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/vfs/devfs.rs
+- kernel/src/main.rs
+- kernel/build.rs
+- kernel/Cargo.toml
+- Cargo.lock
+- userland/apps/src/bin/led.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

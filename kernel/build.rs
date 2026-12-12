@@ -42,7 +42,7 @@ const APPS: &[&str] = &[
     "pstree", "pidof", "killall", "pmap", "pwdx",
     "findmnt", "mountpoint", "lsblk", "lslocks", "uuidgen", "ss",
     "gzip", "awk",
-    "sdprobe", "sdread", "button", "lcd",
+    "sdprobe", "sdread", "button", "lcd", "led",
 ];
 
 // Every binary links at the same address and the loader relocates it into whatever
