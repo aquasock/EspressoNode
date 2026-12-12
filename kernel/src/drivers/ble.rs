@@ -179,6 +179,8 @@ pub const BLE_SEEN: u32 = 10;
 pub const BLE_CONNECT_INDEX: u32 = 11;
 pub const BLE_WATCH: u32 = 12;
 pub const BLE_WATCH_STOP: u32 = 13;
+pub const BLE_ATT_STATUS: u32 = 14;
+pub const BLE_KEY_READ: u32 = 15;
 /// DIAGNÓSTICO temporal (experimento de hipótesis de pila). Solo existe bajo la
 /// feature `diag-ble-sync`; el build por defecto NO lo compila (0xD1A6 cae en
 /// InvalidArgument). QUITAR el código tras cerrar el experimento.
@@ -232,6 +234,14 @@ impl crate::vfs::devfs::Device for BleDevice {
             BLE_HCI_PENDING => Ok(crate::drivers::ble_hci::hci_data_pending() as usize),
             BLE_HCI_DRAIN => Ok(crate::drivers::ble_hci::drain_all()),
             BLE_SCAN_STEP => Ok(crate::drivers::ble_hci::step_number()),
+            BLE_ATT_STATUS => {
+                esp_println::print!("{}", crate::drivers::att::render());
+                Ok(0)
+            }
+            BLE_KEY_READ => {
+                // Next decoded character, or usize::MAX when the queue is empty.
+                Ok(crate::drivers::att::read_char().map(|c| c as usize).unwrap_or(usize::MAX))
+            }
             BLE_WATCH => {
                 // The name rides in the ioctl argument as bytes, low first. Four
                 // bytes fit, which is enough for a substring like "K06"; a longer

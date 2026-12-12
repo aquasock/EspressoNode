@@ -187,11 +187,15 @@ pub fn poll() -> usize {
     }
 
     let step = *STEP.lock();
-    if step == Step::Idle {
+    // Idle is only a reason to stop when there is also no link. A live link
+    // outlives the scan state -- `Connected` is not the only way to have a
+    // handle, and returning here on Idle stopped every ACL packet from being
+    // read, so ATT notifications were never delivered while the link looked
+    // healthy. The handle, not the scan state, decides whether there is traffic
+    // to collect.
+    if step == Step::Idle && handle().is_none() {
         return 0;
     }
-    // A connected link must keep draining events even though no scan is running:
-    // that is where notifications arrive from here on.
 
     let mut conn = match take_connector() {
         Some(c) => c,
@@ -216,6 +220,18 @@ pub fn poll() -> usize {
                     _ => {}
                 }
                 note_event(&ev);
+            }
+            Ok(ControllerToHostPacket::Acl(acl)) => {
+                consumed += 1;
+                // ATT traffic arrives here once a link is up. Anything that is not
+                // ATT is counted rather than dropped silently, because a keyboard
+                // may send other L2CAP channels and their absence would be
+                // invisible otherwise.
+                if crate::drivers::att::handle_acl(acl.data()) {
+                    ACL_TO_ATT.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    ACL_OTHER.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Ok(_) => {
                 consumed += 1;
@@ -271,6 +287,18 @@ pub fn poll() -> usize {
             }
             _ => {}
         }
+    }
+
+    // ATT discovery for a link that just came up, then whatever the ATT state
+    // machine asked for last time it advanced. Both need the connector this call
+    // already holds.
+    if PENDING_ATT_BEGIN.swap(false, Ordering::AcqRel) {
+        if let Some(h) = handle() {
+            let _ = crate::drivers::att::begin(&mut conn, h);
+        }
+    }
+    if let Some(h) = handle() {
+        crate::drivers::att::service(&mut conn, h);
     }
 
     // A watch that has found its device stops scanning and connects. Done after
@@ -337,6 +365,10 @@ fn note_event(ev: &bt_hci::event::Event<'_>) {
         Event::Le(LeEvent::LeConnectionComplete(cc)) => {
             if cc.status == bt_hci::param::Status::SUCCESS {
                 *HANDLE.lock() = Some(cc.handle.into_inner());
+                // Discovery begins here rather than from the caller: the link is
+                // only usable for ATT once this event has arrived, and starting
+                // it anywhere else would race the handle's existence.
+                PENDING_ATT_BEGIN.store(true, Ordering::Release);
                 // The peer address the controller reports is authoritative: it is
                 // what the link is actually bound to, which for a random address
                 // need not be byte-identical to what the scan saw if the device
@@ -351,6 +383,7 @@ fn note_event(ev: &bt_hci::event::Event<'_>) {
         }
         Event::DisconnectionComplete(dc) => {
             *HANDLE.lock() = None;
+            crate::drivers::att::reset();
             if dc.status == bt_hci::param::Status::SUCCESS {
                 // The keyboard went away or was hung up. Hand back to the watch,
                 // which will resume scanning after its retry interval; if nothing
@@ -417,6 +450,13 @@ pub fn drain_all() -> usize {
 /// so a caller can scan, pick a report and connect to it without re-encoding.
 static HANDLE: Mutex<Option<u16>> = Mutex::new(None);
 static PEER: Mutex<Option<([u8; 6], u8)>> = Mutex::new(None);
+
+/// Set when a connection completes, so ATT discovery starts on a poll where the
+/// link exists rather than inside the event handler.
+static PENDING_ATT_BEGIN: AtomicBool = AtomicBool::new(false);
+/// ACL packets handed to ATT, and ACL packets that were not ATT.
+static ACL_TO_ATT: AtomicU32 = AtomicU32::new(0);
+static ACL_OTHER: AtomicU32 = AtomicU32::new(0);
 
 /// Up to this many distinct advertisers are remembered, with the name from
 /// their advertising data when one is present.

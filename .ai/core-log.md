@@ -2121,3 +2121,37 @@ ATT is still the next layer and still entirely absent: no L2CAP framing, no MTU 
 - User Test: N/A
 
 ---
+
+## 66 COMMIT Unreleased 2026-12-11T22:44:28-07:00
+
+#### Coming From:
+
+Unreleased e313626
+
+#### Purpose:
+
+Bring up ATT over the BLE link and decode keyboard reports, so typed characters reach the kernel.
+
+#### Outcome:
+
+Typing on the K06 produces decoded ASCII in the kernel, confirmed twice on hardware: the operator typed `this is a test` and the board returned exactly that, then `still testing` in a second run after a reflash. The layer is new and complete for this purpose: `kernel/src/drivers/att.rs` implements ATT over L2CAP on channel 0x0004, wrapped in ACL packets, and drives discovery as a state machine on the same principle as the HCI layer above it -- one request in flight, advance only on the matching response -- because ATT has no transaction id and a response is identified only by its opcode and position. Discovery reached step 6 with 12 attributes and zero errors and settled on HID service `0x0011..0x0034`, which matches what TinyTang's `bt-profiles` capture of this keyboard records, so the far end behaves as documented. Four defects were mine and three of them were the same mistake in different clothes: a gate or a field that was subtly wrong and produced silence rather than an error. First, `poll` returned early when the HCI step was Idle, before draining ACL packets; with a link up but the scan state Idle, every ATT packet was discarded while the link looked healthy, and the gate now keys on the presence of a connection handle instead. Second, the first version subscribed to a single CCCD, chosen as whichever Report characteristic discovery reached first, and this keyboard has four of them -- keyboard `0x01`, consumer `0x02`, touchpad `0x03` and system `0x06` -- so the subscription landed on the wrong one and produced 27 notifications on a handle that was not the keyboard's. Rather than identify the right characteristic, every CCCD in the HID service is now subscribed to and the keyboard's report is recognised by shape: eight bytes is the boot layout, and nine beginning `0x01` is the same layout behind a report id. Third, the notification handler gated decoding on the value handle matching the one Report characteristic it had recorded, which reinforced the second defect by discarding exactly the reports that would have revealed it. Fourth, several compile-level mistakes -- a constant name colliding with an opcode, a missing trait import, a shifted type -- which cost cycles but taught nothing. Two facts about the report were settled by measurement rather than assumption: the notification arrives as eight bytes with no report-id prefix, observed as `hid_last_ntf: 00 00 00 00 00 00 00 00`, and the negotiated MTU is 23, the BLE minimum, which is sufficient because a keyboard report is eight bytes. What is not established is anything beyond typing: no key release has been acted on, since only presses are queued and the previous report is diffed to detect them, and modifier handling is limited to shift for ASCII case; there is no backspace semantics, no line editing, and nothing consumes `att::read_char()` except the `ble keys` command. Health checked after the work: the clock still reads correct UTC from GNSS, the node still reports `announced: true`, and the link is still `handle 0x0001`. Build PASS. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 65 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-six entries against the hundred allowed.
+
+#### Next Steps:
+
+The keyboard reaches the kernel but nothing reads it in a form a person can use, so the next piece is a line editor: something that pulls from `att::read_char()`, echoes to the panel through the character path from entry 62, handles backspace and newline, and hands a completed line to the shell. That is where the two halves of this work meet -- characters out on the glass and characters in from the air -- and it is the first point at which the panel and the keyboard are useful together rather than separately. Two design questions belong to that work rather than to ATT. The serial console and the on-screen line editor need a decision about whether they share one input stream or remain separate, since merging them means one editor serving two transports and keeping them apart means two. And the queue in `att.rs` is a 32-byte ring that drops on overflow, which is right for input but silently loses characters if a burst outruns the reader; that is worth a counter so a dropped keystroke is visible rather than mysterious. Worth doing alongside: expose the watch counters from entry 65, which are still unexposed, and the ATT counters are now grouped under `ble att` but still not in `/proc/net/rns`. Beyond that the queue is unchanged: the Reticulum shell is unblocked with two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/att.rs
+- kernel/src/drivers/ble_hci.rs
+- kernel/src/drivers/ble.rs
+- kernel/src/drivers/mod.rs
+- userland/apps/src/bin/ble.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

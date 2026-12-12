@@ -18,6 +18,8 @@ const BLE_SEEN: u32 = 10;
 const BLE_CONNECT_INDEX: u32 = 11;
 const BLE_WATCH: u32 = 12;
 const BLE_WATCH_STOP: u32 = 13;
+const BLE_ATT_STATUS: u32 = 14;
+const BLE_KEY_READ: u32 = 15;
 const BLE_ADVERTISE_SYNC_DIAG: u32 = 0xD1A6; // DIAGNÓSTICO temporal (experimento de pila)
 
 /// ble(1): `ble status` (lee `/dev/ble0`, D-3) o `ble advertise` (ioctl → anuncia como
@@ -200,6 +202,29 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             let rc = ioctl(fd, BLE_WATCH_STOP, 0);
             if rc < 0 { println!("ble unwatch: failed ({})", rc); 1 }
             else { println!("BLE: watch stopped"); 0 }
+        }
+        "att" => {
+            ioctl(fd, BLE_ATT_STATUS, 0);
+            0
+        }
+        "keys" => {
+            // Drain and print whatever has been decoded, then stop.
+            let mut n = 0;
+            let mut line = [0u8; 32];
+            loop {
+                let rc = ioctl(fd, BLE_KEY_READ, 0);
+                if rc < 0 || rc == usize::MAX as isize { break; }
+                let c = rc as u8;
+                let shown = if c == b'\n' { '.' } else if c < 0x20 { '?' } else { c as char };
+                if n < 32 { line[n] = shown as u8; n += 1; }
+                if n >= 31 { break; }
+            }
+            if n == 0 {
+                println!("(no keys queued)");
+            } else {
+                println!("keys: {}", core::str::from_utf8(&line[..n]).unwrap_or("?"));
+            }
+            0
         }
         "seen" => {
             ioctl(fd, BLE_SEEN, 0);
