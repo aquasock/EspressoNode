@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod device;
 pub mod fb;
 pub mod flash;
+pub mod font_lumen;
 pub mod gpio;
 pub mod gps;
 pub mod i2c;

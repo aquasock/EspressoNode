@@ -1985,3 +1985,38 @@ The GPIO driver being sound unblocks things that were quietly broken rather than
 - User Test: PASS
 
 ---
+
+## 62 COMMIT Unreleased 2026-12-11T21:03:42-07:00
+
+#### Coming From:
+
+Unreleased 06e5bc8
+
+#### Purpose:
+
+Give the panel a character path using the Lumen face from TinyNode, so text can be drawn without a framebuffer, and record the rows the bezel clips.
+
+#### Outcome:
+
+Text renders and the operator accepted it, with one hardware finding that shapes every future layout. The driver composes one panel scanline at a time into a 344-byte stack buffer and pushes it, so the largest allocation on a kernel whose SRAM heap is 128 KB is a stack array rather than the 107 KB a full-screen RGB565 framebuffer would need; `/dev/fb0` is untouched and still its 128x64 one-bit buffer, so nothing depended on it changing. The face is Lumen, chosen because TinyNode used it and the operator approved it there, and the metrics are what make 1:1 rasterisation possible: 1000-unit em, 100-unit dot pitch, 700-unit advance, so em size 10 puts exactly one font dot on one panel pixel and the advance becomes a 7-pixel cell. That gives a 24-column by 32-row grid in a 7x10 cell, 168 of the panel's 172 columns used with 2 on each side, which is a wider grid than TinyNode's 18 columns though at half its physical text height because this glass is 247 ppi against its 121. The Weight axis had to be pinned: at the font's default 400 the dots are thin enough to antialias away entirely and every glyph rasterises blank at em size 10, so the table is generated at 900. Roundness makes no visible difference at one pixel per dot and is pinned to 0 so the choice is recorded rather than inherited. The results are in the same style as earlier cycles, with the method worth stating. The operator's acceptance was by eye on a full screen of printable ASCII, which is the only test available since the glass has no MISO and no readable GRAM, and their verdict was that it looks good; that is a judgement and not a measurement, and it says nothing about legibility at a distance or in poor light. The finding is that the first and last grid rows are partly behind the bezel and cannot be read, which was only discoverable by filling all 32 rows and looking -- no document states it. Those two rows are now encoded as `RESERVED_TOP_ROW` and `RESERVED_BOTTOM_ROW` with `TEXT_FIRST_ROW`, `TEXT_LAST_ROW` and `TEXT_ROWS` derived from them, so a later layout cannot silently put text where it will be clipped, and the character test now fills only the 30 clear rows and blanks the reserved pair. They are reserved rather than abandoned: the operator intends them for status information, which tolerates clipping in a way a shell does not. Provenance required work that had not been done before the table could be committed honestly. Lumen is SIL OFL 1.1 with no Reserved Font Name, so rasterising it to a table is a permitted Modified Version and the name may be kept, but OFL condition 2 requires the copyright notice and licence to travel with it; `THIRD_PARTY.md` now carries the copyright line, the source URL, the file version, the source sha256 `91b8bc13...` and the full OFL 1.1 text, and states that the OFL and this project's GPL-3.0-or-later coexist rather than replace one another. The digest matches the build TinyNode recorded, so the table derives from the same font version that face was approved from. The font binary itself is not vendored, only the derived table, and the notice says so. `tools/mkfont.py` is the committed producer, as the project's rule on generated artifacts requires: it rasterises the face with Pillow and fontTools, writes the table with the source digest in the header, supports `--check` to fail on a stale or hand-edited table, and `--ascii` to print glyphs as dots without writing. Regenerating from the same source produced a file whose glyph data is byte-identical to the table already on the board, differing only in header prose, and `--check` now passes against the committed copy. What was not established: whether the table is correct for every glyph rather than merely present for all 95, since the operator judged the grid as a whole and no per-character comparison against the source font was made; and whether 1x is comfortable for prolonged shell use, which the operator accepted for a test screen but has not typed into. Verified after flashing: the clock still reads correct UTC from GNSS and the node still reports `announced: true`. Build PASS, image sha256 `557c0dd58e1a5a1439eef7cb889e47fa56a5e0d23d630f2286616931f3956b31`, written at 0x20000 with a verified hash. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 61 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-two entries against the hundred allowed.
+
+#### Next Steps:
+
+The character path is a renderer, not yet a terminal: there is `draw_text_row` and `draw_text_line` but no scroll, no cursor, no line editor and nothing reading a keystroke, so a shell needs those before it can exist. The grid is 24 columns by 30 usable rows, which is the budget every screen design has to fit, and the two reserved rows are held for status that tolerates clipping. The Bluetooth keyboard the operator ultimately wants is the longest pole and is not close: `kernel/src/drivers/ble.rs` is 162 lines that only advertise, with no GATT client, no HID host and no central role, and whether esp-wifi 0.23.1 supports the central role at all has not been checked -- that should be established before any promise is made about a wireless keyboard. A nearer-term target that needs no new hardware is composition: a status frame drawing hostname, address, identity, sensor readings and uptime into the grid, which is what the previous panel did and what this hardware move was for. Two facts about the panel remain unmeasured and would inform both: the maximum SPI clock it accepts cleanly, since 8 MHz was chosen conservatively for bring-up and a higher rate would make full-screen redraws viable, and whether the 30 clear rows are all equally clear or the bezel clips some at the sides too, which a fill of the full width would show. The Reticulum shell remains the larger open item and is unblocked, with the shape agreed in conversation and two facts still to settle: whether Sideband offers arbitrary command ids to an ordinary peer, and that `parse_commands` matches keys with `as_u64` so a plugin-style string command name is currently skipped. Beyond that the queue is unchanged: the SSH reconnect floor after a session closes is still characterised but unexplained, the espfs corruption seen in entry 59 is unexplained and would present again as a boot loop a reflash of the app partition does not fix, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/font_lumen.rs
+- kernel/src/drivers/st7789.rs
+- kernel/src/drivers/mod.rs
+- userland/apps/src/bin/lcd.rs
+- tools/mkfont.py
+- THIRD_PARTY.md
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

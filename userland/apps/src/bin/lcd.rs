@@ -18,6 +18,7 @@ const LCD_IOC_FILL: u32 = 0x4C01;
 const LCD_IOC_BANDS: u32 = 0x4C02;
 const LCD_IOC_INFO: u32 = 0x4C03;
 const LCD_IOC_BACKLIGHT: u32 = 0x4C04;
+const LCD_IOC_CHARS: u32 = 0x4C05;
 
 fn usage() {
     println!("Usage: lcd <info|bands|fill RRGGBB|on|off>");
@@ -25,6 +26,7 @@ fn usage() {
     println!("  bands        reset, init, and draw five colour bands");
     println!("  fill RRGGBB  fill the whole panel with a colour");
     println!("  on | off     backlight");
+    println!("  chars        fill the grid with printable ASCII (legibility test)");
 }
 
 fn parse_hex(s: &str) -> Option<usize> {
@@ -128,6 +130,16 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
                 1
             } else {
                 println!("lcd: filled with #{:06x}", rgb);
+                0
+            }
+        }
+        "chars" => {
+            let rc = query(LCD_IOC_CHARS, 0);
+            if rc < 0 {
+                println!("lcd: chars failed ({})", rc);
+                1
+            } else {
+                println!("lcd: char grid drawn -- look at the panel");
                 0
             }
         }

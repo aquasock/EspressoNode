@@ -373,6 +373,143 @@ pub fn band(y0: usize, y1: usize, colour: u16) -> KResult<()> {
     })
 }
 
+// --- text ------------------------------------------------------------------
+//
+// A character path, not a framebuffer. The panel is 172x320 with a 7x10 cell, so
+// the grid is 24 columns by 32 rows and every dot in the font is exactly one
+// panel pixel. Nothing is buffered: a text row is composed one pixel row at a
+// time into a single scanline and pushed, so the largest allocation is 344 bytes
+// rather than the 107 KB a full-screen framebuffer would need on a kernel whose
+// SRAM heap is 128 KB.
+
+pub const GRID_COLS: usize = 24;
+pub const GRID_ROWS: usize = 32;
+
+/// The grid is 32 rows, but the first and last are partly behind the bezel and
+/// cannot be read. Measured on this unit rather than assumed: a full-screen fill
+/// put glyphs in every row and the operator reported rows 0 and 31 clipped at the
+/// top and bottom edges.
+///
+/// They are reserved rather than abandoned. A row that is half visible is still
+/// readable enough for a status line the operator glances at -- an address, a
+/// signal indicator -- and giving up two rows of a 32-row grid costs little next
+/// to leaving 320 pixels of hardware unused. Text that must be read reliably goes
+/// in `TEXT_FIRST_ROW..=TEXT_LAST_ROW`; the two reserved rows are for state that
+/// can tolerate clipping.
+pub const RESERVED_TOP_ROW: usize = 0;
+pub const RESERVED_BOTTOM_ROW: usize = GRID_ROWS - 1;
+
+/// First and last rows that are fully clear of the bezel.
+pub const TEXT_FIRST_ROW: usize = RESERVED_TOP_ROW + 1;
+pub const TEXT_LAST_ROW: usize = RESERVED_BOTTOM_ROW - 1;
+
+/// Rows available for text that must not be clipped.
+pub const TEXT_ROWS: usize = TEXT_LAST_ROW - TEXT_FIRST_ROW + 1;
+
+/// 24 cells of 7 pixels is 168, leaving 4 of the panel's 172 columns. Two are put
+/// on each side rather than all four on the right, so the text block is centred.
+const GRID_X_ORIGIN: usize = 2;
+
+fn glyph(ch: u8) -> &'static [u8; crate::drivers::font_lumen::FONT_CELL_H] {
+    use crate::drivers::font_lumen::{FONT, FONT_FIRST, FONT_LAST};
+    let c = if ch < FONT_FIRST || ch > FONT_LAST { b'?' } else { ch };
+    &FONT[(c - FONT_FIRST) as usize]
+}
+
+/// Draws one row of characters into the given grid row.
+///
+/// Composes a single panel scanline at a time. `chars` is padded with spaces or
+/// truncated to the grid width; a byte outside printable ASCII renders as `?`
+/// rather than as nothing, so a bad string is visible instead of silently blank.
+pub fn draw_text_row(row: usize, chars: &[u8], fg: u16, bg: u16) -> KResult<()> {
+    use crate::drivers::font_lumen::{FONT_CELL_H, FONT_CELL_W};
+    if row >= GRID_ROWS {
+        return Err(KError::InvalidArgument);
+    }
+    let fg_hi = (fg >> 8) as u8;
+    let fg_lo = fg as u8;
+    let bg_hi = (bg >> 8) as u8;
+    let bg_lo = bg as u8;
+
+    with_bus(|spi| {
+        // Window: the full panel width, this row's ten pixel rows.
+        let x0 = X_OFFSET;
+        let x1 = X_OFFSET + (LCD_W as u16 - 1);
+        cmd(spi, CMD_CASET)?;
+        data(spi, &[(x0 >> 8) as u8, x0 as u8, (x1 >> 8) as u8, x1 as u8])?;
+        let ya = (row * FONT_CELL_H) as u16;
+        let yb = ya + (FONT_CELL_H as u16 - 1);
+        cmd(spi, CMD_RASET)?;
+        data(spi, &[(ya >> 8) as u8, ya as u8, (yb >> 8) as u8, yb as u8])?;
+        cmd(spi, CMD_RAMWR)?;
+
+        let mut line = [0u8; LCD_W * 2];
+        for py in 0..FONT_CELL_H {
+            // Background everywhere, then the glyph's dots on top.
+            let mut x = 0;
+            while x < LCD_W {
+                line[x * 2] = bg_hi;
+                line[x * 2 + 1] = bg_lo;
+                x += 1;
+            }
+            for ci in 0..GRID_COLS {
+                let ch = chars.get(ci).copied().unwrap_or(b' ');
+                let g = glyph(ch);
+                let bits = g[py];
+                if bits == 0 {
+                    continue;
+                }
+                for px in 0..FONT_CELL_W {
+                    if bits & (1 << (FONT_CELL_W - 1 - px)) != 0 {
+                        let gx = GRID_X_ORIGIN + ci * FONT_CELL_W + px;
+                        if gx < LCD_W {
+                            line[gx * 2] = fg_hi;
+                            line[gx * 2 + 1] = fg_lo;
+                        }
+                    }
+                }
+            }
+            data(spi, &line)?;
+        }
+        Ok(())
+    })
+}
+
+/// Fills every grid cell with printable ASCII, cycling from 32 to 126.
+///
+/// This is a legibility test rather than content: it puts every glyph the table
+/// carries on the glass at maximum density, so the operator can judge at a glance
+/// whether a 7x10 cell on a 247 ppi panel is readable. Nothing is asserted about
+/// whether it is -- that is a judgement only an eye can make.
+pub fn char_test() -> KResult<()> {
+    // Only the rows clear of the bezel, so the test shows what text will actually
+    // look like where text will actually go; the reserved rows are left blank
+    // rather than filled with glyphs the operator cannot judge.
+    let mut row = TEXT_FIRST_ROW;
+    while row <= TEXT_LAST_ROW {
+        let mut line = [b' '; GRID_COLS];
+        let mut col = 0;
+        while col < GRID_COLS {
+            let idx = (row * GRID_COLS + col) % 95;
+            line[col] = 32 + idx as u8;
+            col += 1;
+        }
+        draw_text_row(row, &line, COLOUR_WHITE, COLOUR_BLACK)?;
+        row += 1;
+    }
+    // Blank the two reserved rows so a previous frame cannot linger there.
+    draw_text_row(RESERVED_TOP_ROW, b"", COLOUR_WHITE, COLOUR_BLACK)?;
+    draw_text_row(RESERVED_BOTTOM_ROW, b"", COLOUR_WHITE, COLOUR_BLACK)?;
+    Ok(())
+}
+
+/// Draws a string at one grid row, padded to the grid width with spaces.
+pub fn draw_text_line(row: usize, text: &str, fg: u16, bg: u16) -> KResult<()> {
+    let b = text.as_bytes();
+    let n = core::cmp::min(b.len(), GRID_COLS);
+    draw_text_row(row, &b[..n], fg, bg)
+}
+
 /// Turns the backlight on or off. Called last by `bring_up` so the glass never
 /// reveals a half-finished sequence.
 pub fn set_backlight(on: bool) -> KResult<()> {
@@ -404,6 +541,7 @@ pub const LCD_IOC_FILL: u32 = 0x4C01;
 pub const LCD_IOC_BANDS: u32 = 0x4C02;
 pub const LCD_IOC_INFO: u32 = 0x4C03;
 pub const LCD_IOC_BACKLIGHT: u32 = 0x4C04;
+pub const LCD_IOC_CHARS: u32 = 0x4C05;
 
 pub struct LcdDevice;
 
@@ -454,6 +592,9 @@ impl crate::vfs::devfs::Device for LcdDevice {
                 "off" => {
                     let _ = set_backlight(false);
                 }
+                "chars" => {
+                    let _ = char_test();
+                }
                 _ => {}
             }
         }
@@ -476,6 +617,10 @@ impl crate::vfs::devfs::Device for LcdDevice {
             LCD_IOC_INFO => Ok(((LCD_W as usize) << 16) | (LCD_H as usize)),
             LCD_IOC_BACKLIGHT => {
                 set_backlight((arg & 1) != 0)?;
+                Ok(0)
+            }
+            LCD_IOC_CHARS => {
+                char_test()?;
                 Ok(0)
             }
             _ => Err(KError::InvalidArgument),
