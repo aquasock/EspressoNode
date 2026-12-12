@@ -915,6 +915,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
+ "bt-hci",
  "cbc",
  "chacha20",
  "ed25519-dalek",

@@ -1,5 +1,6 @@
 pub mod adc;
 pub mod ble;
+pub mod ble_hci;
 pub mod button;
 pub mod clock;
 pub mod crypto;

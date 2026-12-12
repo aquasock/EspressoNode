@@ -91,6 +91,14 @@ embedded-io      = "0.6.1"
 # (feature `esp-alloc`, activa por defecto) — el heap ya está listo en `main`.
 esp-wifi = { version = "0.12.0", features = ["esp32s3", "wifi", "ble", "utils", "smoltcp"] }
 
+# `bt-hci` is the packet layer between the controller in esp-wifi and a host
+# stack above it. esp-wifi already depends on it optionally (feature `ble`), so
+# this declares the same crate as a direct dependency to reach its types without
+# pulling in a second copy: Cargo resolves both to one instance, which is the
+# property that matters -- two `bt_hci::Transport` traits in a build would not
+# unify. Version pinned to the range esp-wifi 0.12 states.
+bt-hci = "0.2.0"
+
 # smoltcp 0.12 usa `core::net` para direcciones. Solo lo que el driver necesita.
 # (esp-wifi también trae smoltcp como dep opcional con sus propias features; Cargo
 # unifica el conjunto — misma versión 0.12, sin conflicto.)

@@ -15,6 +15,11 @@ static CONNECTOR: Mutex<Option<BleConnector<'static>>> = Mutex::new(None);
 /// net_task = wifi/SSH — por eso la matriz R5 exige verificar coexistencia, no solo `Ok`.)
 static ADVERTISE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// Pending scan request: 0 none, 1 start, 2 stop. Deferred to the net task for
+/// the same reason advertising is -- the HCI writes need the esp-wifi runtime
+/// live, and doing them in the caller's context hangs the board.
+static SCAN_REQUEST: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 pub fn init(
     bt_periph: esp_hal::peripherals::BT,
     init_ref: &'static esp_wifi::EspWifiController<'static>,
@@ -78,6 +83,21 @@ pub fn start_advertising() {
     esp_println::println!("[ble] BLE advertising started as 'EspressoOS'");
 }
 
+/// Takes the connector out of its mutex for an operation that needs it with no
+/// lock held.
+///
+/// The mutex here masks interrupts, and HCI traffic needs them to complete, so
+/// anything talking to the controller must do it on a connector it owns for the
+/// duration. `put_connector` must be called to return it; the BLE stack is
+/// unusable while it is out.
+pub fn take_connector() -> Option<BleConnector<'static>> {
+    CONNECTOR.lock().take()
+}
+
+pub fn put_connector(c: BleConnector<'static>) {
+    *CONNECTOR.lock() = Some(c);
+}
+
 pub fn is_advertising() -> bool {
     *ADVERTISING.lock()
 }
@@ -94,11 +114,33 @@ pub fn poll_advertise() {
     if ADVERTISE_REQUESTED.swap(false, Ordering::AcqRel) {
         start_advertising();
     }
+    match SCAN_REQUEST.swap(0, Ordering::AcqRel) {
+        1 => match crate::drivers::ble_hci::start_scan() {
+            Ok(()) => esp_println::println!("[ble] scanning started"),
+            Err(e) => esp_println::println!("[ble] scan start failed: {:?}", e),
+        },
+        2 => match crate::drivers::ble_hci::stop_scan() {
+            Ok(()) => esp_println::println!("[ble] scanning stopped"),
+            Err(e) => esp_println::println!("[ble] scan stop failed: {:?}", e),
+        },
+        _ => {}
+    }
+}
+
+/// Asks the net task to begin or end a scan. Non-blocking, like `request_advertise`.
+pub fn request_scan(start: bool) {
+    SCAN_REQUEST.store(if start { 1 } else { 2 }, Ordering::Release);
 }
 
 // ---- /dev/ble0: estado por read (D-3), advertise por ioctl (SP2 R5). ----
 
 pub const BLE_ADVERTISE: u32 = 0;
+pub const BLE_SCAN_START: u32 = 1;
+pub const BLE_SCAN_STOP: u32 = 2;
+pub const BLE_SCAN_STATUS: u32 = 3;
+pub const BLE_HCI_PENDING: u32 = 4;
+pub const BLE_HCI_DRAIN: u32 = 5;
+pub const BLE_SCAN_STEP: u32 = 6;
 /// DIAGNÓSTICO temporal (experimento de hipótesis de pila). Solo existe bajo la
 /// feature `diag-ble-sync`; el build por defecto NO lo compila (0xD1A6 cae en
 /// InvalidArgument). QUITAR el código tras cerrar el experimento.
@@ -135,6 +177,24 @@ impl crate::vfs::devfs::Device for BleDevice {
                 request_advertise();
                 Ok(0)
             }
+            BLE_SCAN_START => {
+                request_scan(true);
+                Ok(0)
+            }
+            BLE_SCAN_STOP => {
+                request_scan(false);
+                Ok(0)
+            }
+            // Report count only. An earlier version packed the scanning flag into
+            // bit 31, which is the sign bit of the usize a userland ioctl returns
+            // on this 32-bit target, so a scanning device reported a negative
+            // value and the tool printed a failure. Scanning state has its own
+            // ioctl (`BLE_SCAN_STEP`) and does not need to ride along here.
+            BLE_SCAN_STATUS => Ok(crate::drivers::ble_hci::report_count() as usize),
+            BLE_HCI_PENDING => Ok(crate::drivers::ble_hci::hci_data_pending() as usize),
+            BLE_HCI_DRAIN => Ok(crate::drivers::ble_hci::drain_all()),
+            BLE_SCAN_STEP => Ok(crate::drivers::ble_hci::step_number()),
+
             #[cfg(feature = "diag-ble-sync")]
             BLE_ADVERTISE_SYNC_DIAG => {
                 // DIAGNÓSTICO (hipótesis: desbordamiento de la pila de userland por los

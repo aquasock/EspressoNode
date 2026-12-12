@@ -2020,3 +2020,39 @@ The character path is a renderer, not yet a terminal: there is `draw_text_row` a
 - User Test: PASS
 
 ---
+
+## 63 COMMIT Unreleased 2026-12-11T21:29:40-07:00
+
+#### Coming From:
+
+Unreleased 9f01630
+
+#### Purpose:
+
+Add BLE central-role scanning so a wireless keyboard can eventually drive the shell, which required first establishing what BLE support this kernel actually had.
+
+#### Outcome:
+
+The board scans and receives advertising reports, 463 of them across one run, which is the first central-role BLE traffic this project has ever produced. Establishing the starting point mattered as much as the code, because the assumption behind the request was wrong in a specific way: the kernel has no BLE host stack at all. `drivers/ble.rs` advertises by writing raw HCI command bytes by hand -- LE Set Advertising Parameters, LE Set Advertising Data, LE Set Advertising Enable -- and that is the whole of BLE support, all peripheral role. There is no framework waiting to be used, and the README is accurate when it says "BLE advertiser" in one line and says nothing about a host. The survey of what exists elsewhere found `trouble-host` as the only mature Rust host, but the version speaking the bt-hci 0.2 that esp-wifi 0.12 requires is 0.1.0 from March 2025, async throughout with embassy-time underneath, against a kernel that is a preemptive scheduler with no executor; `bleps` describes itself as peripheral-only; the esp-idf bindings need a different toolchain entirely. So the host logic here is this project's own, driving the controller directly. The property that makes that work without an executor is that `esp_wifi::ble::have_hci_read_data()` is public and `ControllerToHostPacket::read_hci` is a synchronous parser, so a poll is "is a packet queued, and if so parse it", with no future and no waker. Three defects were mine and each cost a cycle. First, commands were written without the HCI packet-kind indicator: `Cmd::write_hci` emits only opcode and parameters, while the wire format begins with a 0x01 byte, so every scan command went out malformed and the controller dropped it silently -- no reply, no error, and a state machine waiting for an acknowledgement that could not arrive. Advertising had never hit this because its byte arrays type the leading 0x01 by hand. Second, the first design ran each command synchronously, writing it and spinning for its Command Complete; that starved the net task, and since replies are only delivered while that task runs, the wait blocked the very thing it was waiting for. It was replaced with a state machine that issues one command, returns, and observes the reply on a later poll. Third, the first status encoding packed the scanning flag into bit 31 of the usize an ioctl returns, which is the sign bit on this 32-bit target, so a device that was scanning successfully reported a negative value and the tool printed a failure; the count and the state are now separate ioctls. The diagnostic that unblocked all of this is worth keeping: `ble pending` and `ble drain` proved the read path itself worked by showing that advertising leaves exactly three Command Completes queued and that draining consumed exactly three, which separated "the controller is silent" from "this driver cannot see it" and stopped a third wrong hypothesis. Verified on hardware: after the indicator fix the state machine reached its scanning state, reports accumulated at roughly twenty per second to 463, and `ble scanstop` returned the machine to idle. What is not established is anything above scanning: no connection has been attempted, no ATT traffic exists, and the keyboard path still needs LE Create Connection, MTU exchange, service discovery, the HID service at 0x1812 with its Report characteristic, and report parsing. Two smaller gaps are recorded rather than papered over: the BLE counters are rendered by `ble_hci::render()` but that function is not wired into `/proc/net/rns`, so the counters are visible only through the `ble` tool; and the added `bt-hci` dependency was checked to resolve to a single shared instance rather than a second copy, because two `bt_hci::Transport` traits in one build would not unify. Build PASS, image written at 0x20000 with a verified hash. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 62 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-three entries against the hundred allowed.
+
+#### Next Steps:
+
+Connection is the next HCI step and it is a different shape from scanning: `LE Create Connection` names a peer address taken from a report this driver already parses, so the pieces exist, but a connection then produces asynchronous events the state machine must follow rather than acknowledge, which is a wider surface than the three commands proven here. After that the ATT layer is the substance of a keyboard and none of it exists: MTU exchange, primary service discovery, characteristic discovery, writing the CCCD to subscribe, and parsing HID input reports into keycodes. Each of those is a request/response pair and each needs the same state-machine discipline that scanning needed, so the pattern is established even though the code is not. Before any of it, the practical question is whether a specific keyboard is available to test against, because a report can be identified by address and the HID report descriptor read, but whether a real keypress produces a notification cannot be established without one; the operator should say which device is intended. Two things are worth doing alongside: wiring `ble_hci::render()` into `/proc/net/rns` so the counters join the other diagnostics rather than living only in the `ble` tool, and confirming that a scan coexists with Wi-Fi and SSH under load, since the net task now has BLE work in its loop and the existing comments warn that a blocking operation there would take down wifi and SSH together. The character path from entry 62 is ready to receive a keystroke once one can be produced, and the two reserved bezel rows are still held for status. The Reticulum shell remains unblocked and unchanged, with the shape agreed and the two open facts still open: whether Sideband offers arbitrary command ids to an ordinary peer, and that `parse_commands` matches keys with `as_u64` so a string command name is skipped. Beyond that the queue is unchanged: the SSH reconnect floor is characterised but unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/ble_hci.rs
+- kernel/src/drivers/ble.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/wifi.rs
+- kernel/Cargo.toml
+- userland/apps/src/bin/ble.rs
+- Cargo.lock
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: N/A
+
+---

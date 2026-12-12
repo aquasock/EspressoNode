@@ -5,6 +5,12 @@ use libc::{arg, close, ioctl, open, print, println, read};
 
 const O_RDONLY: u32 = 1;
 const BLE_ADVERTISE: u32 = 0;
+const BLE_SCAN_START: u32 = 1;
+const BLE_SCAN_STOP: u32 = 2;
+const BLE_SCAN_STATUS: u32 = 3;
+const BLE_HCI_PENDING: u32 = 4;
+const BLE_HCI_DRAIN: u32 = 5;
+const BLE_SCAN_STEP: u32 = 6;
 const BLE_ADVERTISE_SYNC_DIAG: u32 = 0xD1A6; // DIAGNÓSTICO temporal (experimento de pila)
 
 /// ble(1): `ble status` (lee `/dev/ble0`, D-3) o `ble advertise` (ioctl → anuncia como
@@ -12,7 +18,7 @@ const BLE_ADVERTISE_SYNC_DIAG: u32 = 0xD1A6; // DIAGNÓSTICO temporal (experimen
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if argc < 2 {
-        println!("usage: ble status | advertise");
+        println!("usage: ble status | advertise | scan | scanstop | scanstat");
         return 1;
     }
     let fd = open("/dev/ble0", O_RDONLY);
@@ -54,8 +60,58 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
                 0
             }
         }
+        "scan" => {
+            let rc = ioctl(fd, BLE_SCAN_START, 0);
+            if rc < 0 {
+                println!("ble scan: failed ({})", rc);
+                1
+            } else {
+                println!("BLE: scan requested (watch with 'ble scanstat')");
+                0
+            }
+        }
+        "scanstop" => {
+            let rc = ioctl(fd, BLE_SCAN_STOP, 0);
+            if rc < 0 {
+                println!("ble scanstop: failed ({})", rc);
+                1
+            } else {
+                println!("BLE: scan stop requested");
+                0
+            }
+        }
+        "scanstat" => {
+            let rc = ioctl(fd, BLE_SCAN_STATUS, 0);
+            if rc < 0 {
+                println!("ble scanstat: failed ({})", rc);
+                return 1;
+            }
+            let step = ioctl(fd, BLE_SCAN_STEP, 0);
+            println!("scanning: {}", if step == 3 { "yes" } else { "no" });
+            println!("advertising reports: {}", rc);
+            0
+        }
+        "step" => {
+            let rc = ioctl(fd, BLE_SCAN_STEP, 0);
+            let name = match rc {
+                0 => "idle", 1 => "wait scan-params ack", 2 => "wait scan-enable ack",
+                3 => "scanning", 4 => "wait disable ack", _ => "?",
+            };
+            println!("scan step: {} ({})", rc, name);
+            0
+        }
+        "pending" => {
+            let rc = ioctl(fd, BLE_HCI_PENDING, 0);
+            println!("hci pending: {}", if rc > 0 { "yes" } else { "no" });
+            0
+        }
+        "drain" => {
+            let rc = ioctl(fd, BLE_HCI_DRAIN, 0);
+            println!("drained {} packets", rc);
+            0
+        }
         _ => {
-            println!("usage: ble status | advertise");
+            println!("usage: ble status | advertise | scan | scanstop | scanstat | pending | drain");
             1
         }
     };

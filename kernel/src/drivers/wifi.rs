@@ -742,6 +742,9 @@ pub fn net_task(_arg: usize) {
             // task del llamador (que colgaba). Si esto bloqueara, tumbaría el net_task
             // (wifi/SSH) — la matriz R5 lo verifica con SSH activo durante el advertise.
             crate::drivers::ble::poll_advertise();
+            // Drains queued HCI events while a scan is running. Bounded per call,
+            // so a device flooding advertising cannot starve wi-fi or SSH.
+            crate::drivers::ble_hci::poll();
 
             let mut cmds = Vec::new();
             {
