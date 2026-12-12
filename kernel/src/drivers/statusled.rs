@@ -7,7 +7,7 @@
 //! |------|------------------|--------|----------------------------------|
 //! | 0    | 0.00 - 0.25 s    | white  | general status, reserved         |
 //! | 1    | 0.50 - 0.75 s    | green  | Wi-Fi connected with an address  |
-//! | 2    | 1.00 - 1.25 s    | blue   | Bluetooth controller up          |
+//! | 2    | 1.00 - 1.25 s    | blue   | Bluetooth radio on               |
 //!
 //! A bit that is clear leaves its slot dark rather than closing the gap, so a
 //! colour always appears at the same offset into the beat and the beat reads by
@@ -16,7 +16,13 @@
 //! must be kept in step.
 //!
 //! Bit 0 is lit on every beat until it is given a meaning, which makes it the
-//! sign that the kernel is alive and this task is being scheduled.
+//! sign that the kernel is alive and this task is being scheduled. The operator
+//! left it as it is on 2026-12-12 when the handoff asked what it should report.
+//!
+//! Bit 2 means the Bluetooth radio is on and nothing else: not connected, not
+//! paired, not bonded. The handoff left that open too, and the operator settled
+//! it on 2026-12-12 in favour of the radio alone, so a peer's state must never
+//! feed this slot.
 //!
 //! ## Timing
 //!
@@ -72,8 +78,10 @@ fn wifi_up() -> bool {
     crate::drivers::wifi::status() == crate::drivers::wifi::WifiStatus::Connected
 }
 
-/// Bit 2: the BLE controller was brought up by `ble::init`. It does not say a
-/// peer is connected.
+/// Bit 2: the Bluetooth radio is on, i.e. `ble::init` has brought the
+/// controller up (`ble::is_enabled`). Deliberately nothing about a peer:
+/// connected, paired and bonded all leave this lit, and none of them is asked
+/// for. The operator settled that on 2026-12-12.
 fn bluetooth_up() -> bool {
     crate::drivers::ble::is_enabled()
 }

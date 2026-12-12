@@ -572,6 +572,20 @@ pub fn net_task(_arg: usize) {
         set_status(WifiStatus::Failed);
         return;
     }
+
+    // Modem sleep off before the first association. esp-wifi defaults to
+    // `PowerSaveMode::Minimum`, and with the radio asleep between beacons the
+    // AP holds and then drops unicast frames addressed to this board: roughly
+    // half of the UDP datagrams sent to it were lost on a -51 dBm link, which
+    // for Reticulum means a LINKREQUEST that never arrives and a client stuck
+    // at "establishing link" (core-log entry 79). TCP hid it on retransmission;
+    // UDP has none. The safe wrapper is compiled out under `coex`, so
+    // `netdiag` calls the blob directly.
+    if crate::drivers::netdiag::set_power_save_none() {
+        println!("[net] modem sleep off (wifi_ps_type_t NONE)");
+    } else {
+        println!("[net] warning: could not turn modem sleep off; inbound UDP may be lossy");
+    }
     set_status(WifiStatus::Connecting);
     *CURRENT_SSID.lock() = Some(boot_ssid.clone());
     println!("[net] connecting to SSID '{}'...", boot_ssid);

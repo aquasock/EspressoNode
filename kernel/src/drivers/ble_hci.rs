@@ -80,7 +80,6 @@ enum Step {
     ScanParamsPending,
     ScanEnablePending,
     Scanning,
-    ScanDisablePending,
     /// A connect was requested while scanning; the scan is being stopped first
     /// and LE Create Connection follows on the disable acknowledgement.
     ///
@@ -149,11 +148,21 @@ pub fn stop_scan() -> KResult<()> {
     let r = send(&mut conn, LeSetScanEnable::new(false, false));
     put_connector(conn);
     if r.is_ok() {
-        // Only demote to a plain disable if a connect is not already waiting on
-        // this stop; otherwise the waiting state would be lost and the connect
-        // would never be issued.
+        // The scan is over as soon as the disable is written; the reply only
+        // confirms it. Waiting for that reply is what left `SCANNING` set
+        // forever: `ble scanstop` reported success, `ble scanstat` still said
+        // "scanning: yes", and the controller kept delivering reports at ~18 a
+        // second, because the acknowledgement had already been consumed in an
+        // earlier poll while the machine was still in `Scanning` (core-log
+        // entry 79). A pending connect owns the next acknowledgement, so its
+        // state is left alone.
+        SCANNING.store(false, Ordering::Release);
         if *STEP.lock() != Step::ConnectPending {
-            *STEP.lock() = Step::ScanDisablePending;
+            *STEP.lock() = if WATCH_ON.load(Ordering::Acquire) {
+                Step::WatchWait
+            } else {
+                Step::Idle
+            };
         }
     }
     r
@@ -262,10 +271,6 @@ pub fn poll() -> usize {
                 SCANNING.store(true, Ordering::Release);
                 *STEP.lock() = Step::Scanning;
             }
-            Step::ScanDisablePending => {
-                SCANNING.store(false, Ordering::Release);
-                *STEP.lock() = Step::Idle;
-            }
             Step::ConnectPending => {
                 // This acknowledgement is the scan-disable sent by `connect`.
                 //
@@ -317,6 +322,21 @@ pub fn poll() -> usize {
             }
             put_connector(conn);
             return consumed;
+        }
+
+        // The attempt's window is over and nothing matched. Nothing used to end
+        // it, so the first watch after boot scanned until a keyboard appeared --
+        // for hours on a bench where it never did -- and every one of those
+        // seconds came out of the Wi-Fi radio's airtime. Ending it here is the
+        // other half of the fix; the shorter window above only reduces the cost
+        // of a bug that never stopped scanning at all.
+        let now = now_ms();
+        if now >= NEXT_ATTEMPT_MS.load(Ordering::Acquire) {
+            if send(&mut conn, LeSetScanEnable::new(false, false)).is_ok() {
+                SCANNING.store(false, Ordering::Release);
+                *STEP.lock() = Step::WatchWait;
+                NEXT_ATTEMPT_MS.store(now.saturating_add(WATCH_RETRY_MS), Ordering::Release);
+            }
         }
     }
 
@@ -527,12 +547,19 @@ static NEXT_ATTEMPT_MS: AtomicU32 = AtomicU32::new(0);
 static WATCH_SCANS: AtomicU32 = AtomicU32::new(0);
 static WATCH_CONNECTS: AtomicU32 = AtomicU32::new(0);
 
-/// How long to scan before concluding the device is not there, and how long to
-/// wait before trying again. Ten seconds of scanning is several advertising
-/// intervals even for a slow advertiser; two seconds between attempts keeps the
-/// radio mostly idle when the keyboard is off.
-const WATCH_SCAN_MS: u32 = 10_000;
-const WATCH_RETRY_MS: u32 = 2_000;
+/// How long one watch attempt scans, and how long it then stays off the air.
+///
+/// These are airtime figures, not politeness. Wi-Fi and BLE share this chip's
+/// antenna, so every microsecond spent scanning is a microsecond the station is
+/// not listening for its access point: with the old ten-second window that never
+/// ended (nothing expired it), the board dropped 50 to 75 percent of the frames
+/// sent to it and answered ICMP in 28 to 272 ms, and a Reticulum client could
+/// only establish one link in six, because a lost LINKREQUEST is retried by
+/// nobody (core-log entry 79). One second of scanning every fifteen is roughly
+/// seven percent of the radio and still catches a keyboard advertising every
+/// 100 ms; the keyboard is then connected, which is the point of the watch.
+const WATCH_SCAN_MS: u32 = 1_000;
+const WATCH_RETRY_MS: u32 = 15_000;
 
 /// Finds the length-type entry for a device name in advertising data.
 ///
@@ -632,15 +659,16 @@ pub fn render_seen() -> alloc::string::String {
     s
 }
 
-/// 0 idle, 1 params pending, 2 enable pending, 3 scanning, 4 disable pending,
-/// 5 connecting, 6 connected
+/// 0 idle, 1 params pending, 2 enable pending, 3 scanning, 5 connecting,
+/// 6 connected, 8 watching. Four is unused: the disable-pending state is gone,
+/// because the scan is over when the disable is written, not when its reply
+/// arrives.
 pub fn step_number() -> usize {
     match *STEP.lock() {
         Step::Idle => 0,
         Step::ScanParamsPending => 1,
         Step::ScanEnablePending => 2,
         Step::Scanning => 3,
-        Step::ScanDisablePending => 4,
         Step::ConnectPending => 5,
         Step::Connecting => 6,
         Step::Connected => 7,
@@ -763,8 +791,14 @@ pub fn watch_start(name: &str) -> KResult<()> {
     NEXT_ATTEMPT_MS.store(0, Ordering::Release);
     WATCH_SCANS.store(0, Ordering::Release);
     WATCH_CONNECTS.store(0, Ordering::Release);
-    // Begin now rather than waiting for the next tick.
-    begin_watch_attempt(now_ms());
+    // The first attempt is not started from here. `NEXT_ATTEMPT_MS` is zero, so
+    // the next `poll` begins one, a few milliseconds later at worst.
+    //
+    // Starting it eagerly was a defect: `watch_start` is reached from the shell's
+    // `BLE_WATCH` ioctl, so this ran -- and wrote HCI commands through
+    // `start_scan` -- on the caller's stack, outside the net task where the
+    // esp-wifi runtime is live. `ble watch K06` did not return, the console went
+    // silent, and the board reset (core-log entry 79, the same hazard as D-4).
     Ok(())
 }
 

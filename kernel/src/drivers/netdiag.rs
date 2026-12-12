@@ -12,7 +12,7 @@
 //! is therefore not a consistent snapshot across fields: each value is exact,
 //! the set may straddle a net-task iteration.
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
 
 use crate::prelude::*;
 
@@ -57,11 +57,54 @@ static AP_CHANNEL: AtomicU8 = AtomicU8::new(0);
 static AP_BSSID_HI: AtomicU32 = AtomicU32::new(0);
 static AP_BSSID_LO: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the blob accepted `WIFI_PS_NONE`. Read by the net task once, at boot.
+static POWER_SAVE_OK: AtomicBool = AtomicBool::new(false);
+
 extern "C" {
     /// From the esp-wifi binary blob (libnet80211). Not re-exported by
     /// esp-wifi 0.12, so it is declared here with the signature
     /// esp-wifi-sys 0.7.1 binds: `int esp_wifi_sta_get_rssi(int *rssi)`.
     fn esp_wifi_sta_get_rssi(rssi: *mut core::ffi::c_int) -> core::ffi::c_int;
+    /// `esp_err_t esp_wifi_set_ps(wifi_ps_type_t)`, ditto: the safe wrapper
+    /// `WifiController::set_power_saving` is compiled out when esp-wifi is built
+    /// with `coex`, which this kernel is (it runs wifi and ble together).
+    fn esp_wifi_set_ps(type_: core::ffi::c_uint) -> core::ffi::c_int;
+    /// `esp_err_t esp_wifi_get_ps(wifi_ps_type_t *)`.
+    fn esp_wifi_get_ps(type_: *mut core::ffi::c_uint) -> core::ffi::c_int;
+}
+
+/// `wifi_ps_type_t_WIFI_PS_NONE`: the radio stays awake between beacons.
+const PS_NONE: core::ffi::c_uint = 0;
+
+/// Turns modem sleep off, and reports whether the driver accepted it.
+///
+/// esp-wifi defaults to `PowerSaveMode::Minimum`, and that default is why this
+/// exists. With modem sleep the station's radio sleeps between beacon intervals
+/// and the access point holds, then drops, unicast frames addressed to it: the
+/// board lost roughly half of the UDP datagrams sent to it at 100 ms and 500 ms
+/// spacing on a link measured at -51 dBm, while TCP survived on retransmission.
+/// Reticulum is one datagram per packet with no retransmission, so a lost
+/// LINKREQUEST reads as a client stuck at "establishing link" and a lost LXMF
+/// message reads as a delivered message that never answers (core-log entry 79).
+///
+/// Called from the net task once the controller has started. Returns false if
+/// the blob refused, which is recorded on `/proc/net/diag` rather than retried
+/// forever: a node that talks over a lossy link is still a node.
+pub fn set_power_save_none() -> bool {
+    // SAFETY: a plain setter in the blob, called from the task that owns the
+    // controller after `start()`. It takes an enum value, not a pointer.
+    let rc = unsafe { esp_wifi_set_ps(PS_NONE) };
+    POWER_SAVE_OK.store(rc == 0, Relaxed);
+    rc == 0
+}
+
+/// The mode the driver currently reports, for `/proc/net/diag`.
+fn power_save_mode() -> Option<u32> {
+    let mut v: core::ffi::c_uint = 0xFF;
+    // SAFETY: a plain out-parameter call into the blob, made from the task that
+    // owns the controller.
+    let rc = unsafe { esp_wifi_get_ps(&mut v) };
+    if rc == 0 { Some(v) } else { None }
 }
 
 /// Hooks the driver's station events. Call once, after the Wi-Fi controller
@@ -325,7 +368,7 @@ pub fn render() -> String {
     let lo = AP_BSSID_LO.load(Relaxed).to_be_bytes();
     let mut out = alloc::format!(
         "t={} loops={} last_loop={} sched_deferred={} sched_repaired={} \
-         assoc={} rssi={} rssi_err={} drops={} conn={} disc={} disc_reason={} disc_rssi={} disc_t={} bcn_to={} \
+         assoc={} rssi={} rssi_err={} drops={} conn={} disc={} disc_reason={} disc_rssi={} disc_t={} bcn_to={} ps={} \
          bssid={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} ch={} \
          tcp={} sendq={} recvq={} \
          ssh={} sessions={} win={} txq={} ring={} data={} adj={} adj_bytes={} adj_t={} win_stall={} cap_stall={} pump_err={}\n",
@@ -344,6 +387,13 @@ pub fn render() -> String {
         LAST_DISC_RSSI.load(Relaxed),
         LAST_DISC_MS.load(Relaxed),
         BEACON_TIMEOUTS.load(Relaxed),
+        // The mode the driver reports now, and whether NONE was accepted at
+        // boot. `ps_ok=0` with `ps=1` means modem sleep is still on and the
+        // inbound loss it causes is still there.
+        match power_save_mode() {
+            Some(m) => alloc::format!("{}{}", m, if POWER_SAVE_OK.load(Relaxed) { "" } else { "?" }),
+            None => String::from("na"),
+        },
         hi[2], hi[3], lo[0], lo[1], lo[2], lo[3],
         AP_CHANNEL.load(Relaxed),
         TCP_STATE.load(Relaxed),

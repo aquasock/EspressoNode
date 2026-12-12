@@ -2574,3 +2574,36 @@ The status-light decision is the next hardware cycle and the operator asked for 
 - User Test: N/A
 
 ---
+
+## 80 COMMIT Unreleased 2026-12-12T09:51:42-07:00
+
+#### Coming From:
+
+Unreleased d39665f
+
+#### Purpose:
+
+Find why a Reticulum client on the bench could watch telemetry arrive from the node but never get an answer to `ping`, and settle what the status heartbeat's blue slot should report.
+
+#### Outcome:
+
+The node answers again, and the cause was the Bluetooth keyboard watch, not Reticulum and not the network configuration. Wi-Fi and BLE share this chip's antenna, and the watch's scan never ended: `begin_watch_attempt` stored a window deadline in `NEXT_ATTEMPT_MS` but no code path expired an attempt, so from boot the radio scanned continuously, about eighteen advertising reports a second, waiting for a K06 that was not on the bench. Wi-Fi got the remaining airtime and dropped most of what was addressed to it: host-to-board ICMP lost 50 to 75 percent with round trips of 27 to 272 ms, a UDP probe delivered 15 of 50 datagrams at 100 ms spacing and then none at all, and only one of six Reticulum links ever reached ACTIVE because a lost LINKREQUEST is retried by nobody. The operator's own hypothesis, that the second host adapter was at fault, was half right and was measured rather than dismissed: with `wlp5s0` up delivery fell to between 0 and 30 percent, and turning it off improved the numbers without fixing them, which is what sent the search to the board's own radio. In `kernel/src/drivers/ble_hci.rs` an attempt now ends when its window expires, the window is 1 s of scanning every 15 s rather than 10 s on a 2 s retry with nothing stopping it, and `stop_scan` clears `SCANNING` when the disable is written instead of waiting for an acknowledgement that an earlier poll had already consumed, which is why `ble scanstop` used to report success while `ble scanstat` still said `scanning: yes` and the reports kept arriving; `ScanDisablePending` is gone. `watch_start` no longer issues HCI itself: `ble watch K06` ran the first attempt on the caller's stack, outside the net task where the esp-wifi runtime is live, and the board reset -- found while verifying this cycle and fixed here, the same hazard as `D-4`. Separately, `kernel/src/drivers/netdiag.rs` and `kernel/src/drivers/wifi.rs` now call `esp_wifi_set_ps(WIFI_PS_NONE)` through the blob after `controller.start()`, because esp-wifi defaults to `PowerSaveMode::Minimum` and its safe wrapper is compiled out when esp-wifi is built with `coex`, which this kernel is; `/proc/net/diag` reports the mode as `ps=`. That change was kept on measurement rather than on theory: with modem sleep left at the driver default and the scan already fixed, ICMP averaged 96 ms with a 176 ms maximum, and with the setter in place it averaged 9 to 12 ms with a 34 ms maximum. `kernel/src/drivers/statusled.rs` is documentation only: the operator settled the open question from entry 78 by leaving bit 0 as it is and confirming that bit 2 means the Bluetooth radio is on, not connected, paired or bonded, so nothing about a peer may feed that slot. After the final flash host-to-board ICMP lost 5 percent at 5.5 to 34 ms, UDP delivered 100 of 100 datagrams at 20 ms, 100 ms and 500 ms spacing, six of six links reached ACTIVE in 0.3 s, the watch's report rate fell from about 18 a second to 0.4, and `ble unwatch` froze the counter where it used to keep climbing; `ping` answered `pong` and a text message answered `espressonode received: telemetry` over DIRECT links with state DELIVERED, sent from a copy of the operator's own Sideband identity in a scratch directory. The operator then confirmed Sideband itself works. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`), linking against esp-13.2.0_20240530, plus 468 of 468 host tests; the image is 2520128 bytes, 60.08 percent of the 4 MB slot, sha256 `b1581a319fab93b749b724cf93b3a5c936628704f0b1a281456ecd58932baa62`, and espflash 3.3.0 flashed it at 0x20000 to `/dev/ttyACM1` reporting the app segment already matched the built image, so the board runs the artifact described here; the console moved from `ttyACM0` to `ttyACM1` when a deliberate crash test re-enumerated the port. Three defects were found and left alone rather than folded in: `rns announce` builds a packet and discards it, so `announces_built` reached 18 against `announces_tx` 2, which is what a client sees as a node that never re-announces; the peer key table in `kernel/src/drivers/rns/transport.rs` is RAM-only and filled only from announces, so after a reboot an allowlisted client that has not re-announced is refused silently with `lxmf_refused` climbing while `allow_refusals` stays at zero, which is the earlier phase of this same symptom; and `LINK_TABLE_LEN` is 4 with an expiry that requires `rx_packets > 0`, so links a client opened and abandoned are never reclaimed. The first two of those are cheap and certain. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 79 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty entries against the hundred allowed.
+
+#### Next Steps:
+
+The node is accepted and the radio is no longer the constraint, so the two certain defects should be fixed next: `trigger_announce` in `kernel/src/drivers/rns/mod.rs` must queue what it builds instead of discarding it, and the peer key table in `kernel/src/drivers/rns/transport.rs` needs to survive a reboot, either by persisting it beside the allow list or by learning the peer's signing key from the authenticated DIRECT link handshake that already carries it, so that an allowlisted client is not refused for not having re-announced. Behind those, `LINK_TABLE_LEN` should be sized or expired so abandoned links are reclaimed, and the queue is otherwise unchanged from entry 79: the parked LEDC backlight with the working RMT path as a comparison, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, `pwm disable` panicking, the backlight's two owners, the shell startup line duplicating the banner, the heavy and double box sets never seen on glass, the banner asserting `ready` unconditionally, no line editor, the 32-byte `att.rs` key ring that drops keys silently, the BLE and ATT counters absent from `/proc/net/rns`, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential in history at `a5d0161`. The port alternates between `/dev/ttyACM0` and `/dev/ttyACM1` across resets and re-enumeration, so tools must glob for it, and MAC `7c:0c:5f:4a:2b:94` identifies the board.
+
+#### Files Modified:
+
+- kernel/src/drivers/ble_hci.rs
+- kernel/src/drivers/netdiag.rs
+- kernel/src/drivers/statusled.rs
+- kernel/src/drivers/wifi.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---
