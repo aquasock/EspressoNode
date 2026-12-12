@@ -16,7 +16,6 @@ pub mod i2c;
 pub mod netdiag;
 pub mod netinfo;
 pub mod ntp;
-pub mod panel;
 pub mod panelterm;
 pub mod passwd;
 pub mod power;

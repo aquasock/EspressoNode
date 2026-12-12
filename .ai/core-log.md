@@ -2543,3 +2543,34 @@ This is the handoff at the end of the 2026-12-12 session, and the board is runni
 - User Test: PASS
 
 ---
+
+## 79 COMMIT Unreleased 2026-12-12T08:36:33-07:00
+
+#### Coming From:
+
+Unreleased 946a26f
+
+#### Purpose:
+
+Repair the seven unparseable records in `.ai/core-reference.md`, remove the dead SSD1351 driver, and correct the espflash claim that `BRD-004` had already superseded.
+
+#### Outcome:
+
+The reference parses again and the dead driver is gone. Seven records in `.ai/core-reference.md` broke the section-5 YAML: `SSH-005`, `RNS-015`, `RNS-017` and `RNS-018` each ended their verification line without the closing quote, and `RNS-016`, `RNS-019` and `TOL-007` each carried a stray lone quote line after it; with those repaired a PyYAML load of all 77 records reports zero failures and the fast-lookup index still names the same 77 ids in the same order, so the file is machine-readable rather than only readable by eye. `TOL-001` was the espflash claim the log had flagged since entry 70: its index line and consequence said espflash cannot connect over the native USB port, which `BRD-004` now contradicts, so both now say espflash 3.3.0 connects for board-info over `303a:1001` but has not been confirmed to flash, leaving esptool the writer, and the stale clause in `BRD-004`'s own verification was corrected to match; `TOL-001` gained a revision note and `verified_date` 2026-12-12. The dead `kernel/src/drivers/panel.rs`, 387 lines of SSD1351 driver for the Nano carrier that left at entry 54, was removed along with its `pub mod panel;` declaration, and `DEV-001` records the removal; no live reference to the module remained. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc, `cargo build --release` finishing in 20.38 s with no kernel warnings beyond the userland size reports; there was no behavioural change to deploy, so Deployment and User Test are N/A. `.ai/core.md` was not changed.
+
+#### Next Steps:
+
+The status-light decision is the next hardware cycle and the operator asked for options first, so the immediate work is to draft candidate meanings for bit 0 and bit 2 in `kernel/src/drivers/statusled.rs` for approval before any code is written; behind that the queue is unchanged from entry 78: the parked LEDC backlight now has the working RMT path as a comparison, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, `pwm disable` panicking, the backlight's two owners, the shell startup line duplicating the banner, the heavy and double box sets never seen on glass, the banner asserting `ready` unconditionally, no line editor, the 32-byte `att.rs` key ring that drops keys silently, the BLE and ATT counters absent from `/proc/net/rns`, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential in history at `a5d0161`.
+
+#### Files Modified:
+
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/panel.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: N/A
+- User Test: N/A
+
+---
