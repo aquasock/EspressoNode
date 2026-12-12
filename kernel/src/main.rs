@@ -259,7 +259,14 @@ fn main() -> ! {
         core::sync::atomic::Ordering::Relaxed,
     );
 
-    if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO11, peripherals.GPIO12) {
+    // I2C moved off the carrier's GPIO 11/12. GPIO 12 is not broken out on this
+    // board at all, so SCL had to move whatever else happened. These two are on
+    // the J2 header directly beside 3.3 V and GND, and neither is a strapping
+    // pin, a JTAG pin, nor used by the display, the TF slot, the RGB LED or USB.
+    // GPIO 10 and 11 were avoided deliberately: the board carries a QMI8658 IMU
+    // on I2C and Waveshare does not document which pair it sits on, so wiring
+    // there would be a guess at its SDA/SCL orientation.
+    if let Err(e) = drivers::i2c::init(peripherals.I2C0, peripherals.GPIO4, peripherals.GPIO5) {
         println!("[kernel] warning: i2c::init failed: {:?}", e);
     }
 

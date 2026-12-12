@@ -1760,3 +1760,33 @@ Three things stand between this board and being the node the Nano was, and none 
 - User Test: N/A
 
 ---
+
+## 55 COMMIT Unreleased 2026-12-11T18:36:13-07:00
+
+#### Coming From:
+
+Unreleased 5be1d5e
+
+#### Purpose:
+
+Bring the carrier's I2C stack back on the Waveshare by moving the bus to two pins that board actually exposes, and confirm every fitted device answers.
+
+#### Outcome:
+
+The bus moved from GPIO 11/12 to GPIO 4/5 and all four devices answer on the new pair. GPIO 12 is not broken out on this board at all, so SCL had to move regardless of anything else, and GPIO 4 and 5 were chosen because they sit on the J2 header beside the 3.3 V and GND pins and are neither strapping pins, JTAG pins, nor claimed by the display, the TF slot, the RGB LED or USB; GPIO 10 and 11 were avoided deliberately because the board carries a QMI8658 IMU on I2C and Waveshare documents no pin for it, so wiring there would have been a guess at its SDA and SCL orientation. Identification is by register rather than by the scanner's acknowledgement: `i2c scan` reported exactly four addresses, 0x10, 0x1c, 0x44 and 0x47, matching the set the Nano carried; writing register 0x01 on 0x47 and reading it back returned 0x50, the BMP581 chip id; writing register 0x0f on 0x1c and reading it back returned 0x3d, the LIS3MDL WHO_AM_I; and a bare read of 0x10 returned MediaTek parser chatter as `$PMTK011,MTKGPS` and `$PMTK010,001`, which no other part on this bus would emit. A register read of 0x1D through 0x22 on the BMP581, XLSB first, decoded to 26.64 C and 968.84 hPa, and the boot log then reported `[sensors] BMP581 configured for continuous conversion`, confirming the driver's own configuration path ran rather than only a probe. The GNSS proved better than expected: `$GNRMC,013155.000,A,3317.6339,N,11152.857,W` carries status A for a valid fix, decoding to 33.2939 N and 111.8810 W, the same position this project recorded on the Nano, with a UTC time of 01:31:55 against the host's 01:35 UTC, so the receiver has both fix and correct time. That last fact produced the cycle's one defect, which is recorded here because it is the next thing to fix rather than something this change caused: `date` still reported 1970 with the clock unsynchronised, and the cause was traced to coupling rather than to the GNSS, since `gps::submit_time()` has exactly one caller, `transport::pump()`, and that pump is called only from wifi.rs behind `if associated && have_ip`. So the receiver's clock is consumed only while Wi-Fi is associated with an address, and on a board with no credentials it is never read at all, which defeats RNS-013's premise that time is available at boot with no network. The coupling was invisible on the Nano because Wi-Fi there was always configured. The practical effect is that the node announces only after a network sets its clock, and stays silent when there is none. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 54 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, allowed Status values and `---` closing the entry, and confirmed the log holds fifty-five entries against the hundred allowed.
+
+#### Next Steps:
+
+The clock coupling is the next cycle and should not be bundled with this one, because it touches the source ladder in kernel/src/drivers/clock.rs where a GNSS fix and SNTP compete, and it needs its own evidence that a GPS-derived time set at boot offline does not fight SNTP when a network does appear; the shape of the fix is to call `gps::submit_time()` from somewhere that runs regardless of association, either the idle or console path or a scheduler tick, rather than only from the Reticulum pump. The rest of the queue is unchanged and none of it is blocked on this: Wi-Fi credentials, since NVS is blank and the compiled default is the placeholder `your-2.4GHz-ssid`, after which the allowlist needs the operator's Sideband identity and an operator SSH key needs generating, neither of which exists in the current backup, whose NVS carries `ERNS` alone. The display stays dark until an ST7789 driver exists for GPIO 45/40/42/41/39 with its backlight on GPIO 46, which is a new driver rather than a port. Beyond the hardware move the queue is unchanged: the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/main.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: N/A
+
+---
