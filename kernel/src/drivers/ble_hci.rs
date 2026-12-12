@@ -382,6 +382,8 @@ fn note_event(ev: &bt_hci::event::Event<'_>) {
             }
         }
         Event::DisconnectionComplete(dc) => {
+            DISCONNECTS.fetch_add(1, Ordering::Relaxed);
+            LAST_DISC_REASON.store(dc.reason.into_inner() as u32, Ordering::Relaxed);
             *HANDLE.lock() = None;
             crate::drivers::att::reset();
             if dc.status == bt_hci::param::Status::SUCCESS {
@@ -397,6 +399,10 @@ fn note_event(ev: &bt_hci::event::Event<'_>) {
             } else {
                 EVENTS_OTHER.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        Event::EncryptionChangeV1(ec) => {
+            ENC_CHANGES.fetch_add(1, Ordering::Relaxed);
+            LAST_ENC_STATUS.store(ec.status.into_inner() as u32, Ordering::Relaxed);
         }
         _ => {
             EVENTS_OTHER.fetch_add(1, Ordering::Relaxed);
@@ -455,8 +461,31 @@ static PEER: Mutex<Option<([u8; 6], u8)>> = Mutex::new(None);
 /// link exists rather than inside the event handler.
 static PENDING_ATT_BEGIN: AtomicBool = AtomicBool::new(false);
 /// ACL packets handed to ATT, and ACL packets that were not ATT.
+///
+/// These two are the difference between a transport fault and everything
+/// downstream of it. If `acl_to_att` stays at zero while the link is up, no
+/// inbound traffic is reaching the ATT layer at all and no amount of work on
+/// notification decoding can matter.
 static ACL_TO_ATT: AtomicU32 = AtomicU32::new(0);
 static ACL_OTHER: AtomicU32 = AtomicU32::new(0);
+
+/// Link teardowns, and the reason byte the controller gave for the last one.
+///
+/// A keyboard that links, completes discovery, and then vanishes is
+/// indistinguishable from one that never sent anything unless the reason is
+/// kept. `0x05` is authentication failure and `0x06` is PIN or key missing,
+/// which is exactly what a peer holding a bond this host does not share would
+/// produce -- so this counter is what will confirm or kill that hypothesis.
+static DISCONNECTS: AtomicU32 = AtomicU32::new(0);
+static LAST_DISC_REASON: AtomicU32 = AtomicU32::new(0);
+
+/// Encryption Change events, and the last status one carried.
+///
+/// Nothing in this driver asks for encryption today. A non-zero count here
+/// would mean the peer is requesting it, which changes the diagnosis from "no
+/// security layer was needed" to "one is being asked for and ignored".
+static ENC_CHANGES: AtomicU32 = AtomicU32::new(0);
+static LAST_ENC_STATUS: AtomicU32 = AtomicU32::new(0);
 
 /// Up to this many distinct advertisers are remembered, with the name from
 /// their advertising data when one is present.
@@ -810,6 +839,30 @@ pub fn other_event_count() -> u32 {
     EVENTS_OTHER.load(Ordering::Relaxed)
 }
 
+pub fn acl_to_att_count() -> u32 {
+    ACL_TO_ATT.load(Ordering::Relaxed)
+}
+
+pub fn acl_other_count() -> u32 {
+    ACL_OTHER.load(Ordering::Relaxed)
+}
+
+pub fn disconnect_count() -> u32 {
+    DISCONNECTS.load(Ordering::Relaxed)
+}
+
+pub fn last_disconnect_reason() -> u8 {
+    LAST_DISC_REASON.load(Ordering::Relaxed) as u8
+}
+
+pub fn encryption_change_count() -> u32 {
+    ENC_CHANGES.load(Ordering::Relaxed)
+}
+
+pub fn last_encryption_status() -> u8 {
+    LAST_ENC_STATUS.load(Ordering::Relaxed) as u8
+}
+
 /// Most recent advertising address and RSSI, if any report has arrived.
 pub fn last_seen() -> Option<([u8; 6], i8)> {
     *LAST_ADDR.lock()
@@ -820,10 +873,19 @@ pub fn render() -> alloc::string::String {
     let scanning = is_scanning();
     let last = last_seen();
     let mut s = alloc::format!(
-        "ble_central_scanning: {}\nble_adv_reports: {}\nble_events_other: {}\n",
+        "ble_central_scanning: {}\nble_adv_reports: {}\nble_events_other: {}\n\
+         ble_acl_to_att: {}\nble_acl_other: {}\n\
+         ble_disconnects: {}\nble_last_disc_reason: 0x{:02x}\n\
+         ble_enc_changes: {}\nble_last_enc_status: 0x{:02x}\n",
         scanning,
         report_count(),
-        other_event_count()
+        other_event_count(),
+        acl_to_att_count(),
+        acl_other_count(),
+        disconnect_count(),
+        last_disconnect_reason(),
+        encryption_change_count(),
+        last_encryption_status()
     );
     if let Some((a, rssi)) = last {
         s.push_str(&alloc::format!(

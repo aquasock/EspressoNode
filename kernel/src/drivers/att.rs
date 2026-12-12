@@ -124,6 +124,15 @@ static REPORT_CCCD: AtomicU32 = AtomicU32::new(0);
 static NTFS: AtomicU32 = AtomicU32::new(0);
 static ATTRS: AtomicU32 = AtomicU32::new(0);
 static ERRS: AtomicU32 = AtomicU32::new(0);
+
+/// ATT PDUs that arrived and matched no handler.
+///
+/// Every recognised opcode has a branch; anything landing here is either a
+/// server request the keyboard is making of this host (a read, or a
+/// confirmation) or an opcode this layer does not know. Silence was the
+/// previous behaviour and it is the one thing that cannot be diagnosed, since
+/// an unhandled request looks exactly like no request at all.
+static UNHANDLED: AtomicU32 = AtomicU32::new(0);
 static LAST_ERR: AtomicU32 = AtomicU32::new(0);
 
 /// Raw bytes of the most recent notification on the Report characteristic.
@@ -163,10 +172,11 @@ pub fn notification_count() -> u32 {
 
 pub fn render() -> alloc::string::String {
     let mut out = alloc::format!(
-        "att_step: {}\natt_mtu: {}\natt_notifications: {}\natt_attributes: {}\natt_errors: {}\natt_last_error: 0x{:02x}\nhid_svc: 0x{:04x}..0x{:04x}\nhid_cccd_count: {}\nhid_cccd_first: 0x{:04x}\n",
+        "att_step: {}\natt_mtu: {}\natt_notifications: {}\natt_unhandled: {}\natt_attributes: {}\natt_errors: {}\natt_last_error: 0x{:02x}\nhid_svc: 0x{:04x}..0x{:04x}\nhid_cccd_count: {}\nhid_cccd_first: 0x{:04x}\n",
         step_number(),
         mtu(),
         notification_count(),
+        UNHANDLED.load(Ordering::Relaxed),
         ATTRS.load(Ordering::Relaxed),
         ERRS.load(Ordering::Relaxed),
         LAST_ERR.load(Ordering::Relaxed),
@@ -308,7 +318,9 @@ pub fn handle_acl(data: &[u8]) -> bool {
                 }
             }
         }
-        _ => {}
+        _ => {
+            UNHANDLED.fetch_add(1, Ordering::Relaxed);
+        }
     }
     true
 }

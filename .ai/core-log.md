@@ -2220,3 +2220,36 @@ Two candidates for the silent keyboard and the first is cheap: have the operator
 - User Test: FAIL
 
 ---
+
+## 69 COMMIT Unreleased 2026-12-11T23:25:46-07:00
+
+#### Coming From:
+
+Unreleased b7c93e2
+
+#### Purpose:
+
+Expose the HCI and ATT counters that entry 68 left unmeasured, so the silent keyboard could be attributed to a transport fault or a security fault instead of guessed at.
+
+#### Outcome:
+
+The counters answered the question they were built for and then the keyboard began working, so this cycle closed the input path rather than diagnosing a fault. The added surface is `ble hci`, printing `ble_acl_to_att`, `ble_acl_other`, `ble_disconnects`, `ble_last_disc_reason`, `ble_enc_changes` and `ble_last_enc_status`, plus an `att_unhandled` count in `att.rs` for ATT PDUs matching no handler, which previously vanished in silence and made an unhandled request indistinguishable from no request at all. The stale-bond hypothesis entry 68 named as untested was killed by evidence rather than by experiment: `ble_disconnects: 0`, `ble_last_disc_reason: 0x00` and `ble_enc_changes: 0` together mean the link never dropped and the peer never asked for encryption, whereas a keyboard holding a bond this host does not share disconnects with `0x05` or `0x06`; the operator was therefore never asked to clear the bond, because the counters made that work unnecessary. A transport fault was eliminated the same way, with `ble_acl_to_att: 9` proving inbound ATT traffic reaches the layer, and `att_unhandled: 0` proving the keyboard was not quietly making requests of this host. Then the behaviour changed on its own: `att_notifications` moved from 3 to 48, `panel_keys_taken` reached 24 with `panel_keys_dropped: 0`, `panel_redraws` reached 24, `panel_bytes_fed` reached 75 and `panel_head` advanced to 3, and `att_last_ntf` held eight zero bytes, which is the key-release report of the boot layout and consistent with keys being pressed and let go. The operator reported observing characters appear on the LCD, which is the behaviour entry 68 recorded as failing and is the first time the keyboard and the display have worked together as one seat. What must be recorded honestly is that nothing in the notification path was changed: `att.rs` still holds only commit `7b9e437`, and between the two boots the only functional additions were counters, yet the identical path produced zero notifications on one boot and forty-eight on the next. Discovery depth also differs from entry 66, where `att_attributes` was 12 and the operator typed a full sentence, against 6 now with `hid_cccd_count: 1`, which is fewer CCCDs than a keyboard with four report characteristics should expose. Neither difference reproduces reliably and neither cause is recorded, so both are carried forward as open rather than attributed to a change that was not made. Build PASS after the counters, deployment PASS with the image written at 0x20000, and the operator's report of characters on the glass is the acceptance. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 68 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-nine entries against the hundred allowed.
+
+#### Next Steps:
+
+The interaction loop is closed and the next agent should treat the terminal as live rather than as a fault to diagnose, but four items should be read before writing code into it. First, nothing in the keyboard path was changed while it started working and discovery is shallower now than at entry 66, so a recurrence of silence is a real possibility and the first move then is to compare `att_attributes` and `hid_cccd_count` against the numbers recorded here rather than to add another layer. Second, the line editor does not exist: backspace is not handled by any consumer, newline does not submit to the shell, and escape sequences are dropped rather than executed, so programs that address the cursor will not draw correctly and the seat should be described as a scroll of lines rather than a terminal. Third, `att.rs` holds a 32-byte key ring that drops silently on overflow and is only now visible through `panel_keys_dropped`, so a burst that outruns the reader loses keystrokes and the counter is the only witness. Fourth, the new counters are reachable through the `ble` tool and not through `/proc/net/rns`, which is the same accounting gap entries 65 and 66 left open and is now larger by six fields. Beyond those, the queue is unchanged: the Reticulum shell is unblocked with two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/att.rs
+- kernel/src/drivers/ble.rs
+- kernel/src/drivers/ble_hci.rs
+- userland/apps/src/bin/ble.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---
