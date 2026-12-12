@@ -332,6 +332,38 @@ pub fn set_winsize(fd: i32, cols: u16, rows: u16) -> isize {
     ioctl(fd, TC_SETWINSIZE, ((rows as usize) << 16) | cols as usize)
 }
 
+/// `TC_SETPGRP`: names the process group that owns a terminal.
+///
+/// The kernel's `tcsetpgrp`, taking the group as the argument. A `^C` typed at the
+/// terminal is delivered to this group and to nothing else, which is what makes a
+/// job interruptible without interrupting its shell.
+pub const TC_SETPGRP: u32 = 0x7006;
+
+/// `TC_GETPGRP`: returns the owning process group, or 0 for none.
+pub const TC_GETPGRP: u32 = 0x7007;
+
+/// Names `pgid` as the owner of the terminal behind `fd`.
+pub fn set_foreground_pgrp(fd: i32, pgid: u32) -> isize {
+    ioctl(fd, TC_SETPGRP, pgid as usize)
+}
+
+/// The process group that owns the terminal behind `fd`, or 0 for none.
+pub fn foreground_pgrp(fd: i32) -> u32 {
+    let r = ioctl(fd, TC_GETPGRP, 0);
+    if r < 0 {
+        0
+    } else {
+        r as u32
+    }
+}
+
+/// `SIGINT`, what `^C` at a terminal delivers.
+pub const SIGINT: i32 = 2;
+/// `SIGQUIT`, what `^\` at a terminal delivers.
+pub const SIGQUIT: i32 = 3;
+/// `SIGWINCH`, delivered when a terminal's size changes.
+pub const SIGWINCH: i32 = 28;
+
 /// The three answers `TC_WINSIZE` can give.
 ///
 /// An enum rather than `Result`, both because the three cases are equally

@@ -95,6 +95,14 @@ struct State {
 
 pub struct PtyPair {
     index: usize,
+    /// The process group that owns this terminal.
+    ///
+    /// Set from the master with `TC_SETPGRP`, and read by the discipline when a
+    /// signal key is typed. Zero means nobody owns it yet, and a signal key then
+    /// does nothing rather than being delivered to group 0 -- which would mean
+    /// "every process in the caller's group" and is exactly the sort of default
+    /// that turns one `^C` into a system-wide event.
+    fg_pgid: AtomicU32,
     state: Mutex<State>,
     /// Distinguishes a reused slot from the pair that was there before, so a stale
     /// fd cannot read the new pair's bytes after the old one was closed.
@@ -112,6 +120,7 @@ impl PtyPair {
     const fn new(index: usize) -> Self {
         PtyPair {
             index,
+            fg_pgid: AtomicU32::new(0),
             state: Mutex::new(State {
                 input: VecDeque::new(),
                 lines: VecDeque::new(),
@@ -164,6 +173,7 @@ fn alloc() -> Option<usize> {
             st.master_readers.clear();
             st.slave_readers.clear();
             drop(st);
+            p.fg_pgid.store(0, Ordering::Release);
             p.generation.fetch_add(1, Ordering::AcqRel);
             return Some(p.index);
         }
@@ -219,6 +229,12 @@ fn discipline(p: &PtyPair, bytes: &[u8]) {
     let echo = st.echo && st.canonical;
     let mut back: Vec<u8> = Vec::with_capacity(bytes.len() * 2);
 
+    // Signals raised by this write, delivered after the lock is dropped. The
+    // discipline must not reach for the process table while holding the pair's
+    // state: nothing in signal delivery takes a pty lock today, and keeping the two
+    // apart means nothing has to remember that later.
+    let mut raise: i32 = 0;
+
     for &b in bytes {
         if !st.canonical {
             st.lines.push_back(b);
@@ -237,6 +253,33 @@ fn discipline(p: &PtyPair, bytes: &[u8]) {
                 for _ in 0..n {
                     back.extend_from_slice(b"\x08 \x08");
                 }
+            }
+            // `^C` and `^\` are signals, not characters.
+            //
+            // This is `ISIG`, and it is the half of job control that a user meets
+            // first: typing `^C` has to interrupt the job, not insert an invisible
+            // byte into its input. Before this the match fell through to the default
+            // arm, so `^C` was pushed into the line buffer and delivered to the
+            // program as data whenever the line was submitted -- which is why the
+            // session consoles already translated it in `push_input` while a pty did
+            // not.
+            //
+            // The line being typed is discarded, because a terminal does that: the
+            // command you interrupted is not going to run. The echo is the two
+            // characters a terminal shows so the interruption is visible.
+            0x03 => {
+                // Queued as echo, which the loop below drains in one place. Pushing
+                // it to the output ring here as well was the first version of this
+                // and it printed `^C` twice: the same two bytes, once directly and
+                // once through `back`.
+                st.editing.clear();
+                back.extend_from_slice(b"^C\r\n");
+                raise = crate::session::SIGINT;
+            }
+            0x1c => {
+                st.editing.clear();
+                back.extend_from_slice(b"^\\\r\n");
+                raise = crate::session::SIGQUIT;
             }
             b'\r' | b'\n' => {
                 // One newline regardless of which the typist's terminal sends, so a
@@ -285,6 +328,13 @@ fn discipline(p: &PtyPair, bytes: &[u8]) {
         wake(&mut st.master_readers);
     }
     drop(st);
+
+    if raise != 0 {
+        let pgid = p.fg_pgid.load(Ordering::Acquire);
+        if pgid != 0 {
+            crate::session::deliver_signal_to_pgid(pgid, raise);
+        }
+    }
 }
 
 /// An endpoint. Both ends share the pair; `side` says which one this is.
@@ -444,11 +494,35 @@ impl Inode for PtyNode {
                 Ok(((st.rows as usize) << 16) | st.cols as usize)
             }
             crate::session::TC_SETWINSIZE => {
-                let mut st = p.state.lock();
-                st.cols = (arg & 0xFFFF) as u16;
-                st.rows = ((arg >> 16) & 0xFFFF) as u16;
+                let cols = (arg & 0xFFFF) as u16;
+                let rows = ((arg >> 16) & 0xFFFF) as u16;
+                let changed = {
+                    let mut st = p.state.lock();
+                    let changed = st.cols != cols || st.rows != rows;
+                    st.cols = cols;
+                    st.rows = rows;
+                    changed
+                };
+                // Only on a real change. A program that redraws itself in response to
+                // `SIGWINCH` would otherwise redraw on every redundant set, and
+                // resizing is the one signal where doing nothing is noticeable.
+                if changed {
+                    let pgid = p.fg_pgid.load(Ordering::Acquire);
+                    if pgid != 0 {
+                        crate::session::deliver_signal_to_pgid(pgid, crate::session::SIGWINCH);
+                    }
+                }
                 Ok(0)
             }
+            crate::session::TC_SETPGRP => {
+                // The group is accepted as given. Refusing a group that does not
+                // exist would be checking a fact that can change before the next
+                // keystroke, and a `^C` for a group that has since exited is already
+                // handled: delivery simply matches nothing.
+                p.fg_pgid.store(arg as u32, Ordering::Release);
+                Ok(0)
+            }
+            crate::session::TC_GETPGRP => Ok(p.fg_pgid.load(Ordering::Acquire) as usize),
             crate::session::TC_ISATTY => Ok(1),
             crate::session::TC_PTSNAME => Ok(self.index),
             _ => Err(KError::NotSupported),

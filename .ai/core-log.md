@@ -2932,3 +2932,38 @@ Job control is the next piece and the one that makes this a terminal a shell can
 - User Test: PASS
 
 ---
+
+## 91 COMMIT Unreleased 2026-12-12T16:37:04-07:00
+
+#### Coming From:
+
+Unreleased 239bf42
+
+#### Purpose:
+
+Make a terminal able to interrupt the job running on it, which is the first half of job control and the half a user meets first.
+
+#### Outcome:
+
+The pty gained `TC_SETPGRP` and `TC_GETPGRP`, so a pair now records which process group owns it, and the discipline gained `ISIG`: `^C` and `^\` are signals rather than characters. Before this the match fell through to the default arm, so a `^C` was pushed into the line buffer and handed to the program as data whenever the line was submitted -- which is why `session.rs` had been translating the same keystroke by hand for years while a pty had no such logic, and why the two consoles disagreed about what a keyboard was. The line being typed is discarded on `^C`, because a terminal does that and the interrupted command is not going to run, and the echo is the `^C` a terminal shows so the interruption is visible. `SIGQUIT` was added to the default terminating actions alongside `SIGINT`, since POSIX makes its default "terminate and dump core" and leaving it out meant a `^\` did nothing at all, which reads as a broken terminal rather than an unimplemented default. `TC_SETWINSIZE` now raises `SIGWINCH` to the owning group, and only when the geometry actually changes, because a program that redraws on `SIGWINCH` would otherwise redraw on every redundant set. Signal delivery is refused when no group owns the pair, rather than going to group 0, which would mean "every process in the caller's group" and would turn one keystroke into a system-wide event. The probe is `ptytest isig`: it spawns `/bin/sleep 5`, gives the child its own group with `setpgid`, names that group as the terminal's owner, types `^C` into the master and waits. The child knows nothing about terminals, so the exit status is the whole assertion -- `-2` means the kernel turned a keystroke into `SIGINT`, delivered it to the right group, and the default action ended the process; a `sleep` that was never signalled would have returned 0 after five seconds. Timing is deliberately not asserted, because a slow pass is not a wrong pass. Two faults were found by running it. The first was mine and small: `^C` appeared twice in the echo, because that branch pushed the bytes to the output ring directly and also appended them to the buffer the loop drains at the end -- the same two bytes, once by each route. The second was the reason this cycle matters. `ptytest isig` printed `[sched] current was 19 but the CPU is on 5's stack (SP ...) - correcting` once per run, and running it several times in a row reset the board. The cause is that `check_signals` called `scheduler::exit`, which marks the task zombie and then invokes the Exit syscall -- a *nested* trap entered from inside a trap's return path. That nested trap reached its own `preempt_switch` while the outer frame was still on the dying task's stack, leaving `current` stale; the scheduler's existing stack-owner repair then corrected it, which is exactly why this looked like noise rather than a fault, and why it took running the probe repeatedly to see the reset it was causing. The fix is one trap, one switch: `terminate_current_on_fault()` marks both the task and the process, the parent is woken, and `preempt_switch(save_frame)` carries the new context back out through the exception return -- the same shape the fault path two branches above already relies on. Four consecutive runs then passed with no warning and the board stayed up. This is recorded as a mistake of judgement as much as a defect: the first reading of that warning was "self-healing, probably pre-existing" and the reset is what proved it was neither safe to ignore nor old. Stop and continue are not in this cycle and the boundary is stated: `^Z` reaches the discipline and does nothing useful, because `SIGTSTP` needs a `Stopped` process state and `WUNTRACED` in `wait`, which is a scheduler change rather than a driver one. The suite is 523 of 523 where it was 516, with seven tests for `ISIG`: `^C` raises `SIGINT` and never reaches the buffer, the line in progress is discarded, the echo is exactly one `^C`, `^\` raises `SIGQUIT`, raw mode passes `^C` through untouched because a program that interprets its own keystrokes wants the byte, a line already delivered by a newline survives a later `^C`, and backspacing before `^C` leaves nothing behind. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2556416 bytes, 60.95 percent of the 4 MB slot, sha256 `56fac5f0fd8e9db470fb21f04600f174201bb361ae9c735a49b8a52059978daf`, flashed at 0x20000 and confirmed on the board by four consecutive `isig` runs, a full `ptytest`, an echo-only run and `echo STILL-ALIVE`, and accepted by the operator. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 90 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and ninety-one entries against the hundred allowed.
+
+#### Next Steps:
+
+Stop and continue are what is left of job control: `^Z` needs `ISIG` to raise `SIGTSTP`, a `Stopped` process state so a stopped task is not scheduled, `SIGCONT` to resume it, and `WUNTRACED` plus the stop status encoding in `wait`, after which a shell can suspend a job and bring it back with `fg` and `bg`. Then `sh` needs to notice it is running under a pty and stop editing its own lines, which without the check will double-echo against the discipline; that check is `isatty(0)`, which answers now. With those, `rnsh` can serve an interactive session instead of refusing at `rnsh.rs:584`, and full-screen programs become possible. Smaller: the `Ssh` arm of `winsize()` still answers zero because connecting a channel does not read the size from the pty request, `ptytest` deserves a rename given that `pytest` collides with a well-known name and the operator typed it first, and every pty's serial-numbered test leaves the operator typing a name that is one letter from a package tool. Everything else is unchanged from entry 90: the twelve-entry history and the uncapped `/root/.sh_history`, the keys the escape table still omits, Tab with no completion, the panel and `BLE_KEY_READ` competing for one key queue, `rnsh` discarding stdin and merging stdout with stderr, the uid on an allow entry reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/drivers/pty.rs
+- kernel/src/scheduler/process.rs
+- kernel/src/session.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/ptytest.rs
+- userland/libc/src/lib.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

@@ -752,9 +752,30 @@ pub fn check_signals(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context)
     let restorer = proc.signal_restorers[sig];
 
     if handler == 0 {
-        if sig == 9 || sig == 2 || sig == 15 {
+        // Default actions for the signals that terminate. SIGQUIT belongs here
+        // alongside SIGINT: POSIX makes its default "terminate and dump core", and
+        // leaving it out meant a `^\` at a terminal did nothing at all, which reads
+        // as a broken terminal rather than an unimplemented default.
+        if sig == 9 || sig == 2 || sig == 3 || sig == 15 {
             drop(pt);
-            super::exit(-(sig as i32));
+            // Terminate in place and switch away, the way the fault path does,
+            // rather than calling `scheduler::exit`.
+            //
+            // This used to call `exit`, which marks the task zombie and then invokes
+            // the Exit syscall -- a *nested* trap taken from inside this trap's
+            // return path. The nested trap reaches its own `preempt_switch` while the
+            // outer frame is still on the dying task's stack, and the result was a
+            // stale `current`: the scheduler printed "current was N but the CPU is on
+            // M's stack - correcting" and repaired itself, once per `^C`. Repeated,
+            // the board reset. The repair kept it alive, which is why this looked
+            // like noise instead of a fault until it was run several times in a row.
+            //
+            // One trap now does one switch, and `save_frame` carries the new task's
+            // context back out to the exception return, exactly as the fault branch
+            // above relies on.
+            terminate_current_on_fault(-(sig as i32));
+            super::preempt_switch(save_frame);
+            return true;
         }
         return false;
     }

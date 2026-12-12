@@ -47,6 +47,25 @@ pub const TC_SETWINSIZE: u32 = 0x7003;
 pub const TC_ISATTY: u32 = 0x7004;
 /// Returns the slave number of this pair, for building `/dev/pts/N`.
 pub const TC_PTSNAME: u32 = 0x7005;
+/// Names the process group that owns this terminal, which is what makes job
+/// control possible: a `^C` typed at the terminal is delivered to *that* group
+/// and not to whoever happens to be running.
+///
+/// The kernel's `tcsetpgrp`, taking the group as the argument rather than a
+/// pointer. Session consoles have carried a `fg_pgid` since before this, set
+/// through the `tcsetpgrp` syscall; a pty has no session behind it, so it needs
+/// its own way in, and an ioctl keeps it beside `TC_WINSIZE` rather than adding a
+/// syscall to a table that is full at 0..=49.
+pub const TC_SETPGRP: u32 = 0x7006;
+/// Returns the process group named by `TC_SETPGRP`, or 0 for none.
+pub const TC_GETPGRP: u32 = 0x7007;
+
+/// `SIGINT`, delivered by `^C` at a terminal.
+pub const SIGINT: i32 = 2;
+/// `SIGQUIT`, delivered by `^\` at a terminal.
+pub const SIGQUIT: i32 = 3;
+/// `SIGWINCH`, delivered when a terminal's size changes.
+pub const SIGWINCH: i32 = 28;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChannelKind {

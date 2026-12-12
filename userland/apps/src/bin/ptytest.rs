@@ -28,8 +28,9 @@
 //! itself as a terminal to everything is not reporting anything.
 
 use libc::{
-    close, dup2, isatty, open, open_ptmx, ptsname, println, read, set_winsize, spawn, waitpid,
-    winsize, write, O_RDWR, O_WRONLY, Winsize,
+    close, dup2, foreground_pgrp, isatty, open, open_ptmx, ptsname, println, read,
+    set_foreground_pgrp, set_winsize, setpgid, spawn, waitpid, winsize, write, O_RDWR, O_WRONLY,
+    Winsize, SIGINT,
 };
 
 /// The slave number the probe expects to be handed. Any value is valid; printing it
@@ -223,6 +224,105 @@ fn probe_child_writes() -> i32 {
     }
 }
 
+/// Proves `^C` at the terminal interrupts the job running on it.
+///
+/// This is the half of job control a user meets first, and the part that cannot be
+/// faked from userland: the child is a separate process busy-yielding in `sleep`,
+/// knowing nothing about terminals. `^C` goes into the master, the discipline turns
+/// it into `SIGINT`, the pair delivers it to the group named by `TC_SETPGRP`, and the
+/// kernel's default action for an uncaught `SIGINT` ends the process.
+///
+/// The assertion is the exit status. `sleep 5` that has been interrupted comes back
+/// as `-SIGINT`; a `sleep` that was never signalled would still be running when the
+/// probe's own wait returned, or would return 0 after five seconds -- so the check
+/// also has to be quick. Timing is not asserted, because a slow pass is not a wrong
+/// pass; the status is.
+fn probe_isig() -> i32 {
+    let master = open_ptmx();
+    if master < 0 {
+        println!("ptytest: cannot open /dev/ptmx");
+        return 1;
+    }
+    let n = match ptsname(master) {
+        Some(n) => n,
+        None => return 1,
+    };
+    let slave = open_slave(n);
+    if slave < 0 {
+        println!("ptytest: cannot open the slave");
+        return 1;
+    }
+
+    let saved_in = dup2(0, 20) as i32;
+    let saved_out = dup2(1, 21) as i32;
+    let saved_err = dup2(2, 22) as i32;
+    let _ = dup2(slave, 0);
+    let _ = dup2(slave, 1);
+    let _ = dup2(slave, 2);
+    let argv: [*const u8; 3] = [b"/bin/sleep\0".as_ptr(), b"5\0".as_ptr(), core::ptr::null()];
+    let pid = spawn("/bin/sleep", argv.as_ptr()) as i32;
+    let _ = dup2(saved_in, 0);
+    let _ = dup2(saved_out, 1);
+    let _ = dup2(saved_err, 2);
+    close(slave);
+
+    if pid < 0 {
+        println!("ptytest: cannot spawn /bin/sleep");
+        return 1;
+    }
+
+    // The child gets its own group, and that group is named as the terminal's owner.
+    // Both steps are what a shell does before running a foreground job: without the
+    // setpgid the child shares the probe's group and the signal would land on the
+    // probe as well.
+    let _ = setpgid(pid as u32, pid as u32);
+    if set_foreground_pgrp(master, pid as u32) < 0 {
+        println!("ptytest: TC_SETPGRP refused");
+        return 1;
+    }
+    let owner = foreground_pgrp(master);
+    println!("ptytest: sleep pid {} owns the tty (group {})", pid, owner);
+
+    libc::sleep_ms(30);
+    write(master, b"\x03");
+    println!("ptytest: typed ^C");
+
+    let mut status = 0i32;
+    let _ = waitpid(pid, &mut status, 0);
+    println!("ptytest: sleep exited with {}", status);
+
+    let mut failures = 0i32;
+    if status == -SIGINT {
+        println!("ptytest: OK   ^C interrupted the foreground job with SIGINT");
+    } else if status == 0 {
+        println!("ptytest: FAIL sleep finished normally: the ^C was ignored");
+        failures += 1;
+    } else {
+        println!("ptytest: FAIL sleep exited with {} rather than SIGINT", status);
+        failures += 1;
+    }
+
+    // The echo, which is the terminal's own acknowledgement of the keystroke.
+    let mut buf = [0u8; 128];
+    let got = read_once(master, &mut buf);
+    dump("ptytest: tty echo", &buf, got);
+    if contains(&buf[..got], b"^C") {
+        println!("ptytest: OK   the terminal echoed ^C");
+    } else {
+        println!("ptytest: FAIL no ^C echoed");
+        failures += 1;
+    }
+
+    close(master);
+    if failures == 0 {
+        println!("ptytest isig: PASS");
+        0
+    } else {
+        println!("ptytest isig: FAIL");
+        1
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if argc > 1 {
@@ -232,6 +332,9 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         }
         if a == "childw" {
             return probe_child_writes();
+        }
+        if a == "isig" {
+            return probe_isig();
         }
     }
     let mut failures = 0i32;

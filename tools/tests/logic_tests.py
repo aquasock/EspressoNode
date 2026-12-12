@@ -3894,6 +3894,7 @@ class LineDiscipline(object):
         self.lines = []       # lo que el programa puede leer
         self.output = []      # lo que vuelve a quien teclea (eco)
         self.erases = 0
+        self.raised = []      # senales que el kernel levanto (ISIG)
 
     def feed(self, data):
         if isinstance(data, str):
@@ -3908,6 +3909,15 @@ class LineDiscipline(object):
                     self.editing.pop()
                     back += b"\x08 \x08"
                     self.erases += 1
+            elif b == 0x03:
+                # ISIG: ^C interrumpe el trabajo, no es un caracter.
+                self.editing = []
+                back += b"^C\r\n"
+                self.raised.append(2)   # SIGINT
+            elif b == 0x1c:
+                self.editing = []
+                back += b"^\\\r\n"
+                self.raised.append(3)   # SIGQUIT
             elif b == 0x15:
                 n = len(self.editing)
                 self.editing = []
@@ -3993,6 +4003,53 @@ class TestPtyLineDiscipline(unittest.TestCase):
         self.assertEqual(d.program_sees(), b"ab\x7fc\n",
                          "en raw el programa ve los bytes tal cual")
         self.assertEqual(d.typed_sees(), b"", "en raw no hay eco del kernel")
+
+    def test_ctrl_c_levanta_sigint_y_no_es_un_caracter(self):
+        """ISIG: el ^C no puede acabar dentro del buffer como si fuera texto."""
+        d = LineDiscipline()
+        d.feed(b"long command\x03")
+        self.assertEqual(d.raised, [2], "el kernel debe levantar SIGINT")
+        self.assertEqual(d.program_sees(), b"",
+                         "nada llega al programa: la linea se descarta")
+        self.assertEqual(d.editing, [], "la linea a medio escribir se descarta")
+
+    def test_ctrl_c_se_ve_en_el_terminal(self):
+        d = LineDiscipline()
+        d.feed(b"ab\x03")
+        self.assertIn(b"^C", d.typed_sees(), "quien teclea debe ver que interrumpio")
+
+    def test_ctrl_c_una_sola_vez(self):
+        """Un unico eco: ^C no puede aparecer duplicado."""
+        d = LineDiscipline()
+        d.feed(b"\x03")
+        self.assertEqual(d.typed_sees().count(b"^C"), 1)
+
+    def test_ctrl_backslash_levanta_sigquit(self):
+        d = LineDiscipline()
+        d.feed(b"x\x1c")
+        self.assertEqual(d.raised, [3])
+        self.assertEqual(d.program_sees(), b"")
+
+    def test_en_raw_ni_sigint_ni_eco(self):
+        """En raw no hay ISIG: los bytes son del programa."""
+        d = LineDiscipline(canonical=False)
+        d.feed(b"ab\x03")
+        self.assertEqual(d.raised, [], "en raw el kernel no interpreta ^C")
+        self.assertEqual(d.program_sees(), b"ab\x03")
+
+    def test_una_linea_completa_antes_de_ctrl_c_se_conserva(self):
+        """Lo ya entregado por un newline no lo puede deshacer un ^C posterior."""
+        d = LineDiscipline()
+        d.feed(b"first\n")
+        d.feed(b"second\x03")
+        self.assertEqual(d.program_sees(), b"first\n")
+        self.assertEqual(d.raised, [2])
+
+    def test_ctrl_c_tras_borrar_no_deja_restos(self):
+        d = LineDiscipline()
+        d.feed(b"abc\x7f\x7f\x03")
+        self.assertEqual(d.program_sees(), b"")
+        self.assertEqual(d.editing, [])
 
     def test_la_salida_del_programa_gana_cr(self):
         d = LineDiscipline()
