@@ -177,6 +177,8 @@ pub const BLE_CONN_STATUS: u32 = 8;
 pub const BLE_DISCONNECT: u32 = 9;
 pub const BLE_SEEN: u32 = 10;
 pub const BLE_CONNECT_INDEX: u32 = 11;
+pub const BLE_WATCH: u32 = 12;
+pub const BLE_WATCH_STOP: u32 = 13;
 /// DIAGNÓSTICO temporal (experimento de hipótesis de pila). Solo existe bajo la
 /// feature `diag-ble-sync`; el build por defecto NO lo compila (0xD1A6 cae en
 /// InvalidArgument). QUITAR el código tras cerrar el experimento.
@@ -230,6 +232,32 @@ impl crate::vfs::devfs::Device for BleDevice {
             BLE_HCI_PENDING => Ok(crate::drivers::ble_hci::hci_data_pending() as usize),
             BLE_HCI_DRAIN => Ok(crate::drivers::ble_hci::drain_all()),
             BLE_SCAN_STEP => Ok(crate::drivers::ble_hci::step_number()),
+            BLE_WATCH => {
+                // The name rides in the ioctl argument as bytes, low first. Four
+                // bytes fit, which is enough for a substring like "K06"; a longer
+                // pattern has to go through the text channel.
+                if arg == 0 {
+                    crate::drivers::ble_hci::watch_start("K06")?;
+                } else {
+                    let mut buf = [0u8; 4];
+                    let mut n = 0usize;
+                    for i in 0..4 {
+                        let b = ((arg >> (8 * i)) & 0xFF) as u8;
+                        if b == 0 {
+                            break;
+                        }
+                        buf[i] = b;
+                        n += 1;
+                    }
+                    let name = core::str::from_utf8(&buf[..n]).unwrap_or("K06");
+                    crate::drivers::ble_hci::watch_start(name)?;
+                }
+                Ok(0)
+            }
+            BLE_WATCH_STOP => {
+                crate::drivers::ble_hci::watch_stop()?;
+                Ok(0)
+            }
             BLE_SEEN => {
                 // Rendered to the console rather than returned through ioctl:
                 // it is a list, and the ioctl ABI returns one word.

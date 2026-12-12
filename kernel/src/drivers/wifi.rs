@@ -506,6 +506,18 @@ pub fn net_task(_arg: usize) {
 
     crate::drivers::ble::init(periph.bt, init);
 
+    // The keyboard is watched from boot, by name.
+    //
+    // Started here rather than on a command because the whole point is that a
+    // reflash or a reboot should not need anyone to reconnect by hand, and the
+    // K06's address rotates between pairings so there is no address to remember.
+    // A failure is reported and leaves the watch off; it must not stop the net
+    // task from starting, because wi-fi and SSH matter more than a keyboard.
+    match crate::drivers::ble_hci::watch_start("K06") {
+        Ok(()) => println!("[ble] watching for a keyboard named K06"),
+        Err(e) => println!("[ble] keyboard watch not started: {:?}", e),
+    }
+
     let (mut device, mut controller): (
         WifiDevice<'static, WifiStaDevice>,
         WifiController<'static>,

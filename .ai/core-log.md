@@ -2088,3 +2088,36 @@ ATT is the next layer and nothing of it exists: L2CAP framing on the ACL channel
 - User Test: N/A
 
 ---
+
+## 65 COMMIT Unreleased 2026-12-11T22:28:20-07:00
+
+#### Coming From:
+
+Unreleased 006bcca
+
+#### Purpose:
+
+Make the keyboard connection automatic, so a reflash or a reboot needs no manual reconnection.
+
+#### Outcome:
+
+The keyboard reconnects by itself, both after a reboot and after a deliberate hang-up, and the whole cycle was watched on hardware rather than assumed. Verified end to end: from `connected` at handle 0x0001, `ble disconnect` was issued, the board reported `link: none (scanning)` within two seconds, and by six seconds it was `link: handle 0x0001 (connected)` again with no command typed. The same was observed twice across a reflash, which is the case that matters in practice: ATT work will involve many flashes, and needing to press Fn+Shift between each one would have made it painful. The mechanism is a watch on the advertised name, not the address, and the address is why. That had already been established as rotating -- entry 64 recorded `D1:13:38:F6:3A:FF` from this board and `D1:0E:38:F6:3A:FF` from TinyTang, and a reboot between those entries produced `D1:12:38:F6:3A:FF` here, five of six octets unchanged. A watch keyed on the address would therefore fail every time the keyboard re-advertised, which is precisely when it is needed; matching a substring of the name, case-insensitively, survives it. The K06 also reconnects without pairing after a reboot, which entry 64 listed as unproven and is now settled: no bond is required for this to work, so the bonding question is a convenience rather than a prerequisite. The watch reuses the manual state machine rather than duplicating it, which matters because the automatic path therefore exercises the code the manual path exercises; two transitions were added, `WatchWait` between attempts and a `ConnectPending` stop-scan when a match appears, plus a `DisconnectionComplete` handler that hands the link back to the watch instead of going Idle. Two defects were mine again, and both were the same species as the ones in entry 64 -- a value read at the wrong time. First, stopping the scan to connect repeated the connector double-take that entry 64 records: the code called `stop_scan` while already holding the connector, so the second take returned None and the disable was never written; the disable is now sent on the connector held. Second, and the one that actually stalled this cycle, `poll` captured the state into a local before calling the watch's attempt function, which advances the state, and then matched on the stale copy -- so the scan-parameters acknowledgement arrived, no arm of the match corresponded to the state it had actually moved to, and the machine sat at "wait scan-params ack" forever while the keyboard advertised normally at -55 dBm. That is the second time a stale read of this one variable silently dropped a transition, and the code now says so where it re-reads it. What is not established is the case where the keyboard is absent: the retry is paced at two seconds between attempts with a ten-second scan each, but nothing has exercised it with the keyboard switched off, so whether it settles quietly or churns the radio is unverified, and the counters that would show it (`WATCH_SCANS`, `WATCH_CONNECTS`) are recorded but not exposed anywhere yet. Health checked after the work: the clock still reads correct UTC from GNSS, the node still reports `announced: true`, and the panel still reports its bus initialised. Build PASS. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 64 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-five entries against the hundred allowed.
+
+#### Next Steps:
+
+ATT is still the next layer and still entirely absent: no L2CAP framing, no MTU exchange, no service discovery for `0x1812`, no characteristic discovery for the Report characteristic `0x2A4D`, no CCCD write, and no report parsing. The reconnect work was worth doing first precisely because it makes that tractable -- each iteration can now end in a flash and be back on the keyboard without a human. The report layout is already known from TinyTang's profile: report `0x01`, eight bytes, modifiers in byte 0, constant byte 1, six keycodes in bytes 2 to 7. Two things should be done alongside ATT rather than after it. The watch counters should be exposed, because the untested absent-keyboard path is the one that would quietly spin the radio and the counters are what would show it. And a keystroke path needs somewhere to go: the character path from entry 62 draws text but has no input side, so an ATT notification needs a queue and the shell needs to read it, which is a design decision about whether the on-screen shell and the serial console share one input stream or two. Beyond BLE the queue is unchanged: the Reticulum shell is unblocked with two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, `ble_hci::render()` is still not wired into `/proc/net/rns`, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/ble_hci.rs
+- kernel/src/drivers/ble.rs
+- kernel/src/drivers/wifi.rs
+- userland/apps/src/bin/ble.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: N/A
+
+---

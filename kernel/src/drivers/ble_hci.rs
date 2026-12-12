@@ -92,6 +92,9 @@ enum Step {
     Connecting,
     /// Connected; ATT traffic above this point is not implemented yet.
     Connected,
+    /// Watching for a named device: idle between attempts, with a deadline so a
+    /// device that is switched off does not spin the radio.
+    WatchWait,
 }
 
 static STEP: Mutex<Step> = Mutex::new(Step::Idle);
@@ -160,6 +163,29 @@ pub fn stop_scan() -> KResult<()> {
 /// advertising report. Called from the net task loop, where the esp-wifi runtime
 /// is live and event delivery actually happens.
 pub fn poll() -> usize {
+    let step = *STEP.lock();
+    let watching = WATCH_ON.load(Ordering::Acquire);
+
+    // While watching, the machine must keep ticking even when it has nothing to
+    // read, because the decision to start the next scan is a timeout rather than
+    // an event. Without this the watch would issue one scan, see nothing, and
+    // stop forever.
+    if watching && (step == Step::Idle || step == Step::WatchWait) {
+        let now = now_ms();
+        begin_watch_attempt(now);
+        // Re-read the state: the attempt above issues a command and moves the
+        // machine on. Carrying the value read before it is what stalled the
+        // watch at "wait scan-params ack" forever -- the acknowledgement arrived,
+        // but the `match step` below was still looking at Idle and no arm
+        // matched. This is the second time a stale read of this variable has
+        // silently dropped a transition; the state is re-read after anything
+        // that can change it.
+        let after = *STEP.lock();
+        if after == Step::Idle || after == Step::WatchWait {
+            return 0;
+        }
+    }
+
     let step = *STEP.lock();
     if step == Step::Idle {
         return 0;
@@ -247,6 +273,25 @@ pub fn poll() -> usize {
         }
     }
 
+    // A watch that has found its device stops scanning and connects. Done after
+    // the drain so the last reports of this pass are already accounted for.
+    if WATCH_ON.load(Ordering::Acquire) && *STEP.lock() == Step::Scanning {
+        let target = *TARGET.lock();
+        if let Some(addr) = target {
+            WATCH_CONNECTS.fetch_add(1, Ordering::Relaxed);
+            *PEER.lock() = Some((addr, 0));
+            // The disable goes out on the connector already held -- calling
+            // `stop_scan` here would take it from the mutex a second time and get
+            // None, which is the same double-take that stopped the first connect
+            // from ever being written.
+            if send(&mut conn, LeSetScanEnable::new(false, false)).is_ok() {
+                *STEP.lock() = Step::ConnectPending;
+            }
+            put_connector(conn);
+            return consumed;
+        }
+    }
+
     put_connector(conn);
     consumed
 }
@@ -274,6 +319,16 @@ fn note_event(ev: &bt_hci::event::Event<'_>) {
                     a[..n].copy_from_slice(&raw[..n]);
                     *LAST_ADDR.lock() = Some((a, rep.rssi));
                     note_peer(a, rep.rssi, rep.data);
+                    // A matching advertisement during a watch becomes the
+                    // connection target, so the scan can be stopped as soon as
+                    // the right device is seen rather than running its term.
+                    if WATCH_ON.load(Ordering::Acquire) && TARGET.lock().is_none() {
+                        if let Some(nm) = adv_name(rep.data) {
+                            if name_matches(nm) {
+                                *TARGET.lock() = Some(a);
+                            }
+                        }
+                    }
                 } else {
                     EVENTS_OTHER.fetch_add(1, Ordering::Relaxed);
                 }
@@ -290,6 +345,22 @@ fn note_event(ev: &bt_hci::event::Event<'_>) {
                 let n = core::cmp::min(cc.peer_addr.raw().len(), 6);
                 a[..n].copy_from_slice(&cc.peer_addr.raw()[..n]);
                 *PEER.lock() = Some((a, 0));
+            } else {
+                EVENTS_OTHER.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Event::DisconnectionComplete(dc) => {
+            *HANDLE.lock() = None;
+            if dc.status == bt_hci::param::Status::SUCCESS {
+                // The keyboard went away or was hung up. Hand back to the watch,
+                // which will resume scanning after its retry interval; if nothing
+                // is watching, stop cleanly instead of pretending to be connected.
+                if WATCH_ON.load(Ordering::Acquire) {
+                    *STEP.lock() = Step::WatchWait;
+                    NEXT_ATTEMPT_MS.store(now_ms().saturating_add(WATCH_RETRY_MS), Ordering::Release);
+                } else {
+                    *STEP.lock() = Step::Idle;
+                }
             } else {
                 EVENTS_OTHER.fetch_add(1, Ordering::Relaxed);
             }
@@ -364,6 +435,35 @@ struct Seen {
 
 static SEEN: Mutex<[Option<Seen>; SEEN_MAX]> = Mutex::new([const { None }; SEEN_MAX]);
 static SEEN_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Automatic reconnection.
+///
+/// Driven by name, not address, because the K06's address rotates: it was
+/// `D1:13:38:F6:3A:FF` before a reboot and `D1:12:38:F6:3A:FF` after, five of
+/// six octets unchanged. A watch that matched on address would fail every time
+/// the keyboard re-advertised, and watching by name is also what makes this
+/// survive a reflash without anyone touching the keyboard.
+///
+/// The state machine is the same one manual use drives; the watch only decides
+/// when to start a scan and when to give up and wait. That matters because it
+/// means the automatic path exercises the code the manual path exercises, rather
+/// than being a second implementation that can rot.
+static WATCH_NAME: Mutex<[u8; 20]> = Mutex::new([0u8; 20]);
+static WATCH_NAME_LEN: AtomicU32 = AtomicU32::new(0);
+static WATCH_ON: AtomicBool = AtomicBool::new(false);
+/// A device whose advertised name matched, waiting to be connected to.
+static TARGET: Mutex<Option<[u8; 6]>> = Mutex::new(None);
+/// When the next scan attempt may begin, in uptime milliseconds.
+static NEXT_ATTEMPT_MS: AtomicU32 = AtomicU32::new(0);
+static WATCH_SCANS: AtomicU32 = AtomicU32::new(0);
+static WATCH_CONNECTS: AtomicU32 = AtomicU32::new(0);
+
+/// How long to scan before concluding the device is not there, and how long to
+/// wait before trying again. Ten seconds of scanning is several advertising
+/// intervals even for a slow advertiser; two seconds between attempts keeps the
+/// radio mostly idle when the keyboard is off.
+const WATCH_SCAN_MS: u32 = 10_000;
+const WATCH_RETRY_MS: u32 = 2_000;
 
 /// Finds the length-type entry for a device name in advertising data.
 ///
@@ -475,6 +575,7 @@ pub fn step_number() -> usize {
         Step::ConnectPending => 5,
         Step::Connecting => 6,
         Step::Connected => 7,
+        Step::WatchWait => 8,
     }
 }
 
@@ -574,6 +675,87 @@ pub fn disconnect() -> KResult<()> {
         *STEP.lock() = Step::Idle;
     }
     r
+}
+
+/// Starts watching for a device by advertised name.
+///
+/// Matching is a case-insensitive substring, so "K06" finds
+/// "K06 BLE Keyboard" without the caller spelling the whole name. The first
+/// attempt begins immediately; later attempts are paced by `WATCH_RETRY_MS`.
+pub fn watch_start(name: &str) -> KResult<()> {
+    let b = name.as_bytes();
+    let n = core::cmp::min(b.len(), 20);
+    {
+        let mut w = WATCH_NAME.lock();
+        w[..n].copy_from_slice(&b[..n]);
+        WATCH_NAME_LEN.store(n as u32, Ordering::Release);
+    }
+    WATCH_ON.store(true, Ordering::Release);
+    NEXT_ATTEMPT_MS.store(0, Ordering::Release);
+    WATCH_SCANS.store(0, Ordering::Release);
+    WATCH_CONNECTS.store(0, Ordering::Release);
+    // Begin now rather than waiting for the next tick.
+    begin_watch_attempt(now_ms());
+    Ok(())
+}
+
+pub fn watch_stop() -> KResult<()> {
+    WATCH_ON.store(false, Ordering::Release);
+    *TARGET.lock() = None;
+    WATCH_NAME_LEN.store(0, Ordering::Release);
+    // Leave any live link up: stopping the watch is not the same as hanging up.
+    Ok(())
+}
+
+pub fn is_watching() -> bool {
+    WATCH_ON.load(Ordering::Acquire)
+}
+
+fn now_ms() -> u32 {
+    crate::arch::xtensa::timer::uptime_ms() as u32
+}
+
+/// True when `name` contains the watch pattern, ignoring ASCII case.
+fn name_matches(name: &[u8]) -> bool {
+    let len = WATCH_NAME_LEN.load(Ordering::Acquire) as usize;
+    if len == 0 || name.len() < len {
+        return false;
+    }
+    let pat = WATCH_NAME.lock();
+    let lower = |b: u8| if b.is_ascii_uppercase() { b + 32 } else { b };
+    for start in 0..=(name.len() - len) {
+        let mut hit = true;
+        for i in 0..len {
+            if lower(name[start + i]) != lower(pat[i]) {
+                hit = false;
+                break;
+            }
+        }
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
+/// Starts a scan if the watch is on and the machine is free.
+fn begin_watch_attempt(now: u32) {
+    if !WATCH_ON.load(Ordering::Acquire) {
+        return;
+    }
+    if *STEP.lock() != Step::WatchWait && *STEP.lock() != Step::Idle {
+        return;
+    }
+    if now < NEXT_ATTEMPT_MS.load(Ordering::Acquire) {
+        return;
+    }
+    *TARGET.lock() = None;
+    if start_scan().is_ok() {
+        WATCH_SCANS.fetch_add(1, Ordering::Relaxed);
+        NEXT_ATTEMPT_MS.store(now.saturating_add(WATCH_SCAN_MS), Ordering::Release);
+    } else {
+        NEXT_ATTEMPT_MS.store(now.saturating_add(WATCH_RETRY_MS), Ordering::Release);
+    }
 }
 
 pub fn is_scanning() -> bool {

@@ -16,6 +16,8 @@ const BLE_CONN_STATUS: u32 = 8;
 const BLE_DISCONNECT: u32 = 9;
 const BLE_SEEN: u32 = 10;
 const BLE_CONNECT_INDEX: u32 = 11;
+const BLE_WATCH: u32 = 12;
+const BLE_WATCH_STOP: u32 = 13;
 const BLE_ADVERTISE_SYNC_DIAG: u32 = 0xD1A6; // DIAGNÓSTICO temporal (experimento de pila)
 
 /// ble(1): `ble status` (lee `/dev/ble0`, D-3) o `ble advertise` (ioctl → anuncia como
@@ -172,6 +174,32 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             let rc = ioctl(fd, BLE_DISCONNECT, 0);
             if rc < 0 { println!("ble disconnect: failed ({})", rc); 1 }
             else { println!("BLE: disconnected"); 0 }
+        }
+        "watch" => {
+            // Up to four bytes of pattern fit in the ioctl argument.
+            let name = if argc >= 3 { unsafe { arg(argv, 2) } } else { "K06" };
+            let b = name.as_bytes();
+            if b.len() > 4 {
+                println!("ble: watch name limited to 4 chars, got '{}'", name);
+                return 1;
+            }
+            let mut packed: usize = 0;
+            for (i, ch) in b.iter().enumerate() {
+                packed |= (*ch as usize) << (8 * i);
+            }
+            let rc = ioctl(fd, BLE_WATCH, packed);
+            if rc < 0 {
+                println!("ble watch: failed ({})", rc);
+                1
+            } else {
+                println!("BLE: watching for '{}'", name);
+                0
+            }
+        }
+        "unwatch" => {
+            let rc = ioctl(fd, BLE_WATCH_STOP, 0);
+            if rc < 0 { println!("ble unwatch: failed ({})", rc); 1 }
+            else { println!("BLE: watch stopped"); 0 }
         }
         "seen" => {
             ioctl(fd, BLE_SEEN, 0);
