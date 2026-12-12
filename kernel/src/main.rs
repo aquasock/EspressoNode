@@ -761,6 +761,11 @@ fn init_etc_files() {
                 vfs::OpenFlags::CREATE.0 | vfs::OpenFlags::WRONLY.0 | vfs::OpenFlags::TRUNC.0,
             ),
         ) {
+            // The prompt shows this, with PS1's `\h` semantics: everything
+            // before the first dot. `esp32s3` is the operator's choice; it names
+            // the chip family, and on a board whose whole identity is that chip
+            // the hostname is one more place to say so rather than to invent a
+            // second name for the same thing.
             let _ = vfs::write(fd, b"esp32s3\n");
             let _ = vfs::close(fd);
         }

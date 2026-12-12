@@ -49,15 +49,59 @@ const SCROLL_ROWS: usize = 64;
 
 /// One screen line, padded to the grid width.
 type Line = [u8; GRID_COLS];
+/// The colour of each cell on a line, as an index into `palette()`.
+///
+/// A parallel plane rather than a colour per line, because a prompt is green and
+/// the text typed after it is not, and those share a row. One byte per cell is
+/// the cheapest form that can express that.
+type LineFg = [u8; GRID_COLS];
+
+const FG_WHITE: u8 = 0;
+const FG_GREEN: u8 = 1;
+const FG_YELLOW: u8 = 2;
+const FG_RED: u8 = 3;
+const FG_CYAN: u8 = 4;
+const FG_BLUE: u8 = 5;
+const FG_MAGENTA: u8 = 6;
+
+fn palette(i: u8) -> u16 {
+    match i {
+        FG_GREEN => st7789::COLOUR_GREEN,
+        FG_YELLOW => st7789::COLOUR_YELLOW,
+        FG_RED => st7789::COLOUR_RED,
+        FG_CYAN => 0x07FF,
+        FG_BLUE => st7789::COLOUR_BLUE,
+        FG_MAGENTA => 0xF81F,
+        _ => st7789::COLOUR_WHITE,
+    }
+}
 
 static SCROLL: crate::arch::xtensa::sync::Mutex<[Line; SCROLL_ROWS]> =
     crate::arch::xtensa::sync::Mutex::new([[b' '; GRID_COLS]; SCROLL_ROWS]);
+static SCROLL_FG: crate::arch::xtensa::sync::Mutex<[LineFg; SCROLL_ROWS]> =
+    crate::arch::xtensa::sync::Mutex::new([[FG_WHITE; GRID_COLS]; SCROLL_ROWS]);
 
 /// Index of the next row to write, modulo `SCROLL_ROWS`.
 static HEAD: AtomicU32 = AtomicU32::new(0);
 /// The line being accumulated; commits on newline.
 static CUR: crate::arch::xtensa::sync::Mutex<Line> = crate::arch::xtensa::sync::Mutex::new([b' '; GRID_COLS]);
+static CUR_FG: crate::arch::xtensa::sync::Mutex<LineFg> = crate::arch::xtensa::sync::Mutex::new([FG_WHITE; GRID_COLS]);
 static CUR_COL: AtomicU32 = AtomicU32::new(0);
+/// The colour new glyphs are drawn in, set by SGR and surviving across feeds.
+static CUR_COLOUR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(FG_WHITE);
+
+/// Escape-sequence parser state, kept across `feed()` calls.
+///
+/// Bytes arrive in whatever chunks the session ring hands over, so a sequence
+/// can be split anywhere. The state has to live in statics for that reason: a
+/// local would forget it saw ESC and then draw the rest of the sequence.
+const ESC_NONE: u8 = 0;
+const ESC_SEEN: u8 = 1;
+const ESC_CSI: u8 = 2;
+static ESC_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(ESC_NONE);
+/// First numeric parameter of the sequence being consumed.
+static CSI_ARG: AtomicU32 = AtomicU32::new(0);
+static CSI_HAS_ARG: AtomicBool = AtomicBool::new(false);
 /// Set when the panel needs a redraw.
 static DIRTY: AtomicBool = AtomicBool::new(true);
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -225,37 +269,160 @@ fn shell_entry(arg: usize) {
 /// rendered as a glyph is a lie about what the program sent.
 fn feed(bytes: &[u8]) {
     let mut cur = CUR.lock();
+    let mut curfg = CUR_FG.lock();
     for &b in bytes {
+        // Escape sequences are consumed before anything else looks at the byte.
+        // This is not decoration: the userland shell redraws its input line with
+        // `\r` + prompt + text + `ESC[K` on every keystroke, and the previous
+        // version dropped the ESC while drawing `[K` as two glyphs, so the glass
+        // showed literal `[K` after every character typed.
+        match ESC_STATE.load(Ordering::Relaxed) {
+            ESC_SEEN => {
+                if b == b'[' {
+                    ESC_STATE.store(ESC_CSI, Ordering::Relaxed);
+                } else {
+                    ESC_STATE.store(ESC_NONE, Ordering::Relaxed);
+                }
+                CSI_ARG.store(0, Ordering::Relaxed);
+                CSI_HAS_ARG.store(false, Ordering::Relaxed);
+                continue;
+            }
+            ESC_CSI => {
+                match b {
+                    b'0'..=b'9' => {
+                        let v = CSI_ARG.load(Ordering::Relaxed);
+                        CSI_ARG.store(v.saturating_mul(10).saturating_add((b - b'0') as u32), Ordering::Relaxed);
+                        CSI_HAS_ARG.store(true, Ordering::Relaxed);
+                    }
+                    b';' => {
+                        // Second and later parameters are not needed by anything
+                        // this draws, so the run is simply restarted.
+                        CSI_ARG.store(0, Ordering::Relaxed);
+                        CSI_HAS_ARG.store(false, Ordering::Relaxed);
+                    }
+                    b'm' => {
+                        if CSI_HAS_ARG.load(Ordering::Relaxed) {
+                            apply_sgr(CSI_ARG.load(Ordering::Relaxed) as u8);
+                        } else {
+                            apply_sgr(0);
+                        }
+                        ESC_STATE.store(ESC_NONE, Ordering::Relaxed);
+                    }
+                    b'K' => {
+                        // Erase to end of line: blank the rest of this row. This
+                        // is what makes the shell's redraw erase rather than leave
+                        // the tail of a longer previous line behind.
+                        let col = CUR_COL.load(Ordering::Relaxed) as usize;
+                        let mut c = col;
+                        while c < GRID_COLS {
+                            cur[c] = b' ';
+                            curfg[c] = CUR_COLOUR.load(Ordering::Relaxed);
+                            c += 1;
+                        }
+                        ESC_STATE.store(ESC_NONE, Ordering::Relaxed);
+                    }
+                    b'D' => {
+                        // Cursor left by N, used to position after an echo.
+                        let n = if CSI_HAS_ARG.load(Ordering::Relaxed) {
+                            core::cmp::max(1, CSI_ARG.load(Ordering::Relaxed)) as usize
+                        } else {
+                            1
+                        };
+                        let col = CUR_COL.load(Ordering::Relaxed) as usize;
+                        CUR_COL.store(col.saturating_sub(n) as u32, Ordering::Relaxed);
+                        ESC_STATE.store(ESC_NONE, Ordering::Relaxed);
+                    }
+                    b'C' => {
+                        let n = if CSI_HAS_ARG.load(Ordering::Relaxed) {
+                            core::cmp::max(1, CSI_ARG.load(Ordering::Relaxed)) as usize
+                        } else {
+                            1
+                        };
+                        let col = CUR_COL.load(Ordering::Relaxed) as usize;
+                        CUR_COL.store(core::cmp::min(GRID_COLS, col + n) as u32, Ordering::Relaxed);
+                        ESC_STATE.store(ESC_NONE, Ordering::Relaxed);
+                    }
+                    // `?`, `>` and `=` begin private or DA sequences. Their
+                    // parameters are not needed, so they are consumed and dropped.
+                    b'?' | b' ' | b'>' | b'=' => {}
+                    _ => ESC_STATE.store(ESC_NONE, Ordering::Relaxed),
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if b == 0x1b {
+            ESC_STATE.store(ESC_SEEN, Ordering::Relaxed);
+            continue;
+        }
+
         match b {
-            b'\r' => {}
+            b'\r' => {
+                // Carriage return moves to column zero rather than being dropped.
+                // Dropping it turned every line-editor redraw into another append,
+                // so the row grew instead of being rewritten.
+                CUR_COL.store(0, Ordering::Relaxed);
+            }
             b'\n' => {
-                commit(&mut cur);
+                commit(&mut cur, &mut curfg);
             }
             0x08 => {
                 let col = CUR_COL.load(Ordering::Relaxed) as usize;
                 if col > 0 {
                     let nc = col - 1;
                     cur[nc] = b' ';
+                    curfg[nc] = CUR_COLOUR.load(Ordering::Relaxed);
                     CUR_COL.store(nc as u32, Ordering::Relaxed);
                 }
             }
             b if b < 0x20 => {}
+            b if b == 0x7f => {}
             _ => {
                 let col = CUR_COL.load(Ordering::Relaxed) as usize;
                 if col < GRID_COLS {
                     cur[col] = b;
+                    curfg[col] = CUR_COLOUR.load(Ordering::Relaxed);
                     CUR_COL.store(col as u32 + 1, Ordering::Relaxed);
                 } else {
                     // A line too long for the grid wraps rather than being cut,
                     // so long output stays readable.
-                    commit(&mut cur);
+                    commit(&mut cur, &mut curfg);
                     cur[0] = b;
+                    curfg[0] = CUR_COLOUR.load(Ordering::Relaxed);
                     CUR_COL.store(1, Ordering::Relaxed);
                 }
             }
         }
     }
     DIRTY.store(true, Ordering::Release);
+}
+
+/// Applies one SGR parameter, which is the subset of colour a shell prompt uses.
+///
+/// Codes only ever set the drawing colour; nothing here clears the screen or
+/// moves the cursor, because the shell does not ask for either and a half
+/// understood control code is worse than an ignored one.
+fn apply_sgr(code: u8) {
+    let fg = match code {
+        0 | 39 => FG_WHITE,
+        1 => FG_WHITE, // bold: nothing bolder to draw with
+        30 => FG_WHITE,
+        31 => FG_RED,
+        32 => FG_GREEN,
+        33 => FG_YELLOW,
+        34 => FG_BLUE,
+        35 => FG_MAGENTA,
+        36 => FG_CYAN,
+        37 => FG_WHITE,
+        90 => FG_WHITE,
+        92 => FG_GREEN,
+        93 => FG_YELLOW,
+        94 => FG_BLUE,
+        96 => FG_CYAN,
+        _ => CUR_COLOUR.load(Ordering::Relaxed),
+    };
+    CUR_COLOUR.store(fg, Ordering::Relaxed);
 }
 
 /// Moves a finished line into the scroll ring and clears it for the next one.
@@ -265,14 +432,19 @@ fn feed(bytes: &[u8]) {
 /// kernel's own deadlock detector caught as "core 0 re-entered Mutex". The
 /// detector earning its keep is worth recording -- a self-deadlock inside a
 /// driver looks exactly like a hang with no output at all.
-fn commit(line: &mut Line) {
+fn commit(line: &mut Line, fg: &mut LineFg) {
     let h = HEAD.load(Ordering::Relaxed) as usize;
     {
         let mut s = SCROLL.lock();
         s[h % SCROLL_ROWS] = *line;
     }
+    {
+        let mut s = SCROLL_FG.lock();
+        s[h % SCROLL_ROWS] = *fg;
+    }
     HEAD.store((h + 1) as u32, Ordering::Relaxed);
     *line = [b' '; GRID_COLS];
+    *fg = [FG_WHITE; GRID_COLS];
     CUR_COL.store(0, Ordering::Relaxed);
     DIRTY.store(true, Ordering::Release);
 }
@@ -283,8 +455,10 @@ fn redraw() {
     let h = HEAD.load(Ordering::Relaxed) as usize;
     let visible = core::cmp::min(TEXT_ROWS, SCROLL_ROWS);
     let s = SCROLL.lock();
+    let sfg = SCROLL_FG.lock();
     // The last row of the visible area shows the line still being typed.
     let cur = CUR.lock();
+    let curfg = CUR_FG.lock();
     for i in 0..visible {
         let row = TEXT_FIRST_ROW + i;
         if row > TEXT_LAST_ROW {
@@ -292,11 +466,22 @@ fn redraw() {
         }
         // Oldest visible row first, so the newest output sits at the bottom.
         let idx = (h + SCROLL_ROWS - visible + i) % SCROLL_ROWS;
-        let mut line = s[idx];
-        if i == visible - 1 {
-            line = *cur;
+        let last = i == visible - 1;
+        let line = if last { *cur } else { s[idx] };
+        let fg = if last { *curfg } else { sfg[idx] };
+        // Resolved from palette indices to panel colours here, so the ring stays
+        // one byte per cell and the driver keeps owning the colour values.
+        let mut colours = [st7789::COLOUR_WHITE; GRID_COLS];
+        for c in 0..GRID_COLS {
+            colours[c] = palette(fg[c]);
         }
-        let _ = st7789::draw_text_row(row, &line, st7789::COLOUR_WHITE, st7789::COLOUR_BLACK);
+        let _ = st7789::draw_text_row_coloured(
+            row,
+            &line,
+            Some(&colours),
+            st7789::COLOUR_WHITE,
+            st7789::COLOUR_BLACK,
+        );
     }
 }
 

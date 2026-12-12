@@ -12,6 +12,41 @@ use commands::{write_all, STDIN, STDOUT};
 
 const MAX_LINE: usize = 256;
 
+/// The hostname for the prompt, with bash's `\h` semantics.
+///
+/// `\h` is the hostname up to the first dot, not an arbitrary truncation, and
+/// reproducing that rule is the point: it keeps the short prompt derived from
+/// the machine's real name instead of from a constant. The constant this
+/// replaces said `EspressoOS` while /etc/hostname said `esp32s3`, so the prompt
+/// was the one place that disagreed with the system.
+fn hostname() -> alloc::string::String {
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    if let Ok(fd) = vfs::open("/etc/hostname", vfs::OpenFlags::RDONLY) {
+        if let Ok(n) = vfs::read(fd, &mut buf) {
+            len = n;
+        }
+        let _ = vfs::close(fd);
+    }
+    let raw = &buf[..len];
+    let mut s = 0usize;
+    let mut e = raw.len();
+    while s < e && matches!(raw[s], b' ' | b'\t' | b'\n' | b'\r') {
+        s += 1;
+    }
+    while e > s && matches!(raw[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        e -= 1;
+    }
+    let mut k = s;
+    while k < e && raw[k] != b'.' {
+        k += 1;
+    }
+    if k == s {
+        return alloc::string::String::from("espnode");
+    }
+    alloc::string::String::from_utf8_lossy(&raw[s..k]).into_owned()
+}
+
 pub(crate) const MAX_LINE_LEN: usize = MAX_LINE;
 
 /// Runs a userland program (e.g. "sh") with an optional user context (--user <username>).
@@ -100,9 +135,11 @@ pub fn run_session_at(user: Option<&str>, home: Option<&str>) {
     loop {
         let cwd = commands::cwd_get();
         let display_cwd = if cwd == "/" { "~" } else { cwd.as_str() };
+        // Green prompt, default-coloured input: the reset is what stops the
+        // typed text from inheriting the prompt's colour.
         let prompt = match user {
-            Some(u) => format!("{}@EspressoOS:{}$ ", u, display_cwd),
-            None => format!("EspressoOS:{}$ ", display_cwd),
+            Some(u) => format!("\x1b[32m{}@{}:{}$ \x1b[0m", u, hostname(), display_cwd),
+            None => format!("\x1b[32m{}:{}$ \x1b[0m", hostname(), display_cwd),
         };
         out(prompt.as_bytes());
 

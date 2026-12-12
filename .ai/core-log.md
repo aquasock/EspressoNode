@@ -2283,3 +2283,37 @@ The board presents as `303a:1001`, the ESP32-S3's native USB-Serial-JTAG periphe
 - User Test: N/A
 
 ---
+
+## 71 COMMIT Unreleased 2026-12-12T00:21:24-07:00
+
+#### Coming From:
+
+Unreleased c6b2708
+
+#### Purpose:
+
+Give the prompt a green colour and derive its hostname from `/etc/hostname` with bash's `\h` rule instead of a hardcoded string, on both the UART console and the panel.
+
+#### Outcome:
+
+The operator reported the result perfect after confirming both the colour and the shortened name on the glass. The prompt had been lying about the machine: `/etc/hostname` held `esp32s3` while both shells printed a hardcoded `EspressoOS`, and they disagreed with each other as well, with the kernel shell writing `user@EspressoOS:` and the userland shell writing `EspressoOS:`. Both now read `/etc/hostname` and apply the rule bash actually uses, which is that `\h` is the hostname up to the first dot rather than an arbitrary truncation -- the mechanism that makes `web01.prod.example.com` appear as `web01`. The two implementations are separate because the shells are separate: `sh.rs` opens and reads the file with the `libc` syscalls it already uses for `/etc/profile`, and `kernel/src/shell/mod.rs` uses the kernel `vfs`, each falling back to `esp32s3` when the file is missing or empty rather than printing nothing. The hostname itself stays `esp32s3` on the operator's instruction after a brief experiment with `espnode`: the board's identity is the chip family, and inventing a second name for the same thing is what the prompt was already doing wrong, so the creation default in `main.rs` was returned to `esp32s3` and the board's `/etc/hostname` written to match. Colour on the panel was real work rather than a constant, because the byte stream a shell emits for a prompt is `ESC[32m` and the panel previously dropped every control character, which would have lost the escape and drawn the literal text `[32m` on the glass. `panelterm.rs` therefore gained a per-cell colour plane beside the scroll ring, one byte per cell indexing a small palette, because a prompt is green and the text typed after it is not and those share a row. It also gained an escape parser with SGR colour, `ESC[K` erase-to-end and `ESC[D` and `ESC[C` cursor movement, with the parser state held in statics across `feed()` calls because the session ring hands over bytes in chunks and a sequence can be split anywhere. That parser fixed a defect nobody had reported: the userland shell redraws its input line on every keystroke with a carriage return, the prompt, the text and `ESC[K`, and the old renderer dropped the ESC while drawing `[K` as two glyphs, so the panel was showing literal `[K` after every character typed; carriage return is now a genuine column reset, which is what makes the redraw overwrite a line instead of appending to it. `st7789.rs` grew `draw_text_row_coloured`, which takes an optional per-cell foreground and leaves `draw_text_row` as a wrapper, so the one-colour callers across the driver are untouched. Verified on hardware after a reflash: the raw UART bytes on a bare newline are `\x1b[32mesp32s3:~$ \x1b[0m`, `/etc/hostname` reads `esp32s3`, and `ble panel` reports the panel task running with the keyboard connected, the operator having typed into it during the check. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 70 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds seventy-one entries against the hundred allowed.
+
+#### Next Steps:
+
+The prompt is now derived from the machine's own name, which means the remaining cosmetic work on it is layout rather than truth: at 24 columns a prompt of `esp32s3:~$ ` leaves ten characters for the path before wrapping, so a deep directory will wrap on the panel where it would not on a serial terminal, and a path abbreviation rule is the next thing worth deciding if that proves annoying. The escape parser is deliberately a subset -- SGR colour, erase-to-end, and single-step cursor moves -- and it silently ignores everything else, so a program that clears the screen, saves and restores the cursor, or addresses absolute positions will not draw correctly and this should be treated as a scroll of lines rather than a terminal until one of those is needed and scoped. Two known-wrong renderings follow from that limit and are worth naming before they are mistaken for new bugs: a long line wraps rather than scrolling within its row, and `\t` is dropped rather than expanded to stops. Beyond the prompt the queue is unchanged from entry 69: the unreproducible notification difference with shallower discovery than entry 66, no line editor, the 32-byte key ring in `att.rs` that drops silently, the HCI and ATT counters reachable through `ble hci` but not `/proc/net/rns`, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential at `a5d0161`. The boot-log replay the operator raised and then deferred remains deferred and is not in progress.
+
+#### Files Modified:
+
+- kernel/src/drivers/panelterm.rs
+- kernel/src/drivers/st7789.rs
+- kernel/src/main.rs
+- kernel/src/shell/mod.rs
+- userland/apps/src/bin/sh.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

@@ -422,12 +422,25 @@ fn glyph(ch: u8) -> &'static [u8; crate::drivers::font_lumen::FONT_CELL_H] {
 /// truncated to the grid width; a byte outside printable ASCII renders as `?`
 /// rather than as nothing, so a bad string is visible instead of silently blank.
 pub fn draw_text_row(row: usize, chars: &[u8], fg: u16, bg: u16) -> KResult<()> {
+    draw_text_row_coloured(row, chars, None, fg, bg)
+}
+
+/// As `draw_text_row`, but with an optional foreground colour per cell.
+///
+/// A cell's entry in `fgs` wins; `fg_default` covers everything else, including
+/// the whole line when `fgs` is `None`. Per cell rather than per line because a
+/// prompt is green and the text typed after it is not, and those share a row.
+pub fn draw_text_row_coloured(
+    row: usize,
+    chars: &[u8],
+    fgs: Option<&[u16]>,
+    fg_default: u16,
+    bg: u16,
+) -> KResult<()> {
     use crate::drivers::font_lumen::{FONT_CELL_H, FONT_CELL_W};
     if row >= GRID_ROWS {
         return Err(KError::InvalidArgument);
     }
-    let fg_hi = (fg >> 8) as u8;
-    let fg_lo = fg as u8;
     let bg_hi = (bg >> 8) as u8;
     let bg_lo = bg as u8;
 
@@ -459,6 +472,9 @@ pub fn draw_text_row(row: usize, chars: &[u8], fg: u16, bg: u16) -> KResult<()> 
                 if bits == 0 {
                     continue;
                 }
+                let fg = fgs.and_then(|f| f.get(ci).copied()).unwrap_or(fg_default);
+                let fg_hi = (fg >> 8) as u8;
+                let fg_lo = fg as u8;
                 for px in 0..FONT_CELL_W {
                     if bits & (1 << (FONT_CELL_W - 1 - px)) != 0 {
                         let gx = GRID_X_ORIGIN + ci * FONT_CELL_W + px;

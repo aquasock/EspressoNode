@@ -1072,9 +1072,53 @@ fn builtin_cd(line: &[u8]) {
     }
 }
 
+/// Writes the hostname for the prompt, with bash's `\h` semantics.
+///
+/// `\h` is not a truncation of arbitrary length -- it is the hostname up to the
+/// first dot, which is why `web01.prod.example.com` shows as `web01`. That is the
+/// whole mechanism, so it is what this reproduces rather than a fixed-width cut.
+/// Reading /etc/hostname rather than printing a constant is the other half: the
+/// prompt used to say `EspressoOS` while the file said `esp32s3`, so the prompt
+/// was the one place that disagreed with the machine's own name.
+fn hostname(out: &mut [u8]) -> usize {
+    const FALLBACK: &[u8] = b"espnode";
+    let mut tmp = [0u8; 64];
+    let fd = open("/etc/hostname", O_RDONLY);
+    if fd < 0 {
+        return bcopy(out, 0, FALLBACK);
+    }
+    let n = read(fd as i32, &mut tmp);
+    close(fd as i32);
+    if n <= 0 {
+        return bcopy(out, 0, FALLBACK);
+    }
+    let raw = sub(&tmp, 0, n as usize);
+    let mut s = 0usize;
+    let mut e = raw.len();
+    while s < e && matches!(raw[s], b' ' | b'\t' | b'\n' | b'\r') {
+        s += 1;
+    }
+    while e > s && matches!(raw[e - 1], b' ' | b'\t' | b'\n' | b'\r') {
+        e -= 1;
+    }
+    // `\h`: stop at the first dot.
+    let mut k = s;
+    while k < e && raw[k] != b'.' {
+        k += 1;
+    }
+    if k == s {
+        return bcopy(out, 0, FALLBACK);
+    }
+    bcopy(out, 0, sub(raw, s, k))
+}
+
 fn prompt_bytes(out: &mut [u8]) -> usize {
     let mut cwd = [0u8; PATH_MAX];
     let mut o = 0;
+    // Green, because a prompt is furniture and should read as such at a glance.
+    // The reset at the end is what keeps the typed text and the output in the
+    // default colour instead of inheriting the prompt's.
+    o += bcopy(out, o, b"\x1b[32m");
     unsafe {
         if USER_LEN > 0 {
             let u = sub(&*core::ptr::addr_of!(USER_BUF), 0, USER_LEN);
@@ -1082,7 +1126,8 @@ fn prompt_bytes(out: &mut [u8]) -> usize {
             o += bcopy(out, o, b"@");
         }
     }
-    o += bcopy(out, o, b"EspressoOS:");
+    o += hostname(&mut out[o..]);
+    o += bcopy(out, o, b":");
     let cn = getcwd(&mut cwd);
     if cn == 1 && cwd[0] == b'/' {
         o += bcopy(out, o, b"~");
@@ -1092,6 +1137,7 @@ fn prompt_bytes(out: &mut [u8]) -> usize {
         o += bcopy(out, o, b"?");
     }
     o += bcopy(out, o, b"$ ");
+    o += bcopy(out, o, b"\x1b[0m");
     o
 }
 
