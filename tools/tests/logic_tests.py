@@ -14,6 +14,7 @@ Modulos replicados:
   2. Normalizacion de rutas VFS     -> kernel/src/vfs/mount.rs
   3. Seleccion de slot OTA A/B      -> kernel/src/ota/partition.rs
   4. Semantica de ramfs             -> kernel/src/fs/ramfs.rs
+  5. Anillo de teclas del HID       -> kernel/src/drivers/att.rs
 
 Ejecutar:
     python tools/tests/logic_tests.py         (usa unittest)
@@ -640,6 +641,59 @@ class RamFs:
     def stat(self):
         usado = RamFs._used_bytes(self._root)
         return {"total_bytes": usado, "used_bytes": usado, "block_size": 1}
+
+
+
+# ===========================================================================
+# 5. PORT de kernel/src/drivers/att.rs  (anillo de teclas del HID)
+# ===========================================================================
+#
+# El Rust guarda los indices y el buffer bajo UN solo Mutex. La version anterior
+# los tenia en atomicos fuera del cerrojo, y eso produjo dos fallos: un
+# check-then-act en push (dos productores podian pasar la comprobacion de lleno)
+# y entrega duplicada en pop (dos consumidores leian el mismo slot y grababan el
+# mismo tail). El panel y el ioctl BLE_KEY_READ son exactamente dos consumidores.
+#
+# El indice de slot es `contador % KEY_RING` y los contadores dan la vuelta a
+# 2^32, asi que KEY_RING debe dividir 2^32 (potencia de dos) para que la vuelta
+# sea invisible. CONFIGURACION es el valor que el Rust tiene hoy.
+
+KEY_RING = 128
+U32 = 1 << 32
+
+
+class KeyRing:
+    """Replica de drivers::att::{KeyRing, push_char, read_char}."""
+
+    def __init__(self, cap=KEY_RING):
+        self.cap = cap
+        self.buf = [0] * cap
+        self.head = 0
+        self.tail = 0
+        self.dropped = 0
+        self.taken = 0
+
+    def len(self):
+        return (self.head - self.tail) % U32
+
+    def push(self, c):
+        if self.len() >= self.cap:
+            self.dropped += 1
+            return False
+        self.buf[self.head % self.cap] = c
+        self.head = (self.head + 1) % U32
+        return True
+
+    def pop(self):
+        if self.head == self.tail:
+            return None
+        c = self.buf[self.tail % self.cap]
+        self.tail = (self.tail + 1) % U32
+        self.taken += 1
+        return c
+
+    def pending(self):
+        return self.len()
 
 
 # ===========================================================================
@@ -3217,6 +3271,71 @@ class TestPhase16Logic(unittest.TestCase):
 
         self.assertEqual(p_line, "developer:x:1001:1001::/home/developer:/bin/sh\n")
         self.assertEqual(g_line, "developer:x:1001:\n")
+
+
+class TestKeyRing(unittest.TestCase):
+    """El anillo de teclas: capacidad, orden, descarte contado y vuelta."""
+
+    def test_ordena_y_entrega_en_orden(self):
+        r = KeyRing()
+        for ch in "abc":
+            self.assertTrue(r.push(ord(ch)))
+        self.assertEqual([r.pop() for _ in range(3)], [ord("a"), ord("b"), ord("c")])
+        self.assertIsNone(r.pop())
+        self.assertEqual(r.taken, 3)
+
+    def test_capacidad_llena_descarta_y_cuenta(self):
+        r = KeyRing()
+        for i in range(KEY_RING):
+            self.assertTrue(r.push(i), f"la tecla {i} cabe")
+        self.assertEqual(r.pending(), KEY_RING)
+        self.assertFalse(r.push(0xEE), "el anillo lleno debe rechazar")
+        self.assertEqual(r.dropped, 1)
+        self.assertEqual(r.pending(), KEY_RING, "un descarte no altera la ocupacion")
+
+    def test_el_descarte_no_corrompe_lo_encolado(self):
+        r = KeyRing()
+        for i in range(KEY_RING):
+            r.push(i)
+        r.push(0xAA)
+        r.push(0xBB)
+        self.assertEqual([r.pop() for _ in range(KEY_RING)], list(range(KEY_RING)))
+        self.assertIsNone(r.pop())
+        self.assertEqual(r.dropped, 2)
+
+    def test_reutiliza_slots_tras_vaciar(self):
+        r = KeyRing()
+        for _ in range(3):
+            for i in range(KEY_RING):
+                r.push(i)
+            self.assertEqual([r.pop() for _ in range(KEY_RING)], list(range(KEY_RING)))
+        self.assertEqual(r.dropped, 0)
+        self.assertEqual(r.taken, 3 * KEY_RING)
+
+    def test_la_vuelta_de_los_contadores_es_invisible(self):
+        """head y tail se acercan a 2^32: el slot debe seguir alineado."""
+        r = KeyRing()
+        r.head = U32 - 2
+        r.tail = U32 - 2
+        for ch in "xy":
+            self.assertTrue(r.push(ord(ch)))
+        self.assertEqual(r.head, 0, "el contador da la vuelta a cero")
+        self.assertEqual(r.pop(), ord("x"))
+        self.assertEqual(r.pop(), ord("y"))
+        self.assertIsNone(r.pop())
+
+    def test_el_tamano_del_anillo_divide_2_32(self):
+        """Si KEY_RING no dividiera 2^32, la vuelta desalinearia el slot."""
+        self.assertEqual(U32 % KEY_RING, 0)
+        self.assertTrue(KEY_RING & (KEY_RING - 1) == 0, "debe ser potencia de dos")
+
+    def test_un_solo_slot_por_tecla_entregada(self):
+        """La entrega duplicada era el fallo de los dos consumidores."""
+        r = KeyRing()
+        r.push(ord("k"))
+        self.assertEqual(r.pop(), ord("k"))
+        self.assertIsNone(r.pop(), "la segunda lectura no puede devolver la misma tecla")
+        self.assertEqual(r.taken, 1)
 
 
 if __name__ == "__main__":

@@ -2734,3 +2734,34 @@ The board can no longer be crashed by a PWM command, so the pins that remain int
 - User Test: PASS
 
 ---
+
+## 85 COMMIT Unreleased 2026-12-12T11:45:44-07:00
+
+#### Coming From:
+
+Unreleased 6712447
+
+#### Purpose:
+
+Stop the HID key ring from losing keystrokes without saying so, and fix the two concurrency defects that reading it exposed.
+
+#### Outcome:
+
+The ring is correct, observable and proven under real typing. The defect the log carried was a silent drop, and there were two worse ones beside it. `read_char` in `kernel/src/drivers/att.rs` loaded `tail` outside the lock and only then locked to read the slot, so two consumers asking at the same moment both saw the same `tail`, both read the same byte and both stored `tail + 1`: one keystroke delivered twice and the next still pending. There really are two consumers -- the panel session at `panelterm.rs` and the `BLE_KEY_READ` ioctl -- so the window was reachable, and on a keyboard it presents as a doubled character rather than as a queue fault. `push_char` had the matching check-then-act, testing fullness outside the lock and writing inside it. The buffer and both indices now live under a single `Mutex`, the depth is 128 rather than 32, and three counters report what was previously invisible: `hid_keys_pending`, `hid_keys_taken` and `hid_keys_dropped`, printed by `ble att` and by `ble panel` alongside its own `panel_keys_*`. A latent trap was closed while there: the slot is `counter % KEY_RING` while the counters wrap at 2^32, which stays aligned only if `KEY_RING` divides 2^32, so a power of two is now asserted at compile time -- set to 100 the build fails with `assertion failed: KEY_RING.is_power_of_two()`, which was checked rather than assumed. Seven host tests port the ring to Python in `tools/tests/logic_tests.py` beside the existing ports: order, capacity, counted drop, a drop not corrupting what is queued, slot reuse across three full cycles, counter wrap from 2^32-2, single delivery per keystroke, and the divisibility of the modulus; the suite is 475 of 475 where it was 468. Verified on hardware with the real keyboard: `hid_keys_taken` reached 60 with `hid_keys_dropped` at 0, and `panel_keys_taken` reached 60 with `panel_keys_dropped` at 0, the two layers agreeing exactly, so the panel consumed every keystroke the ring produced. `ble att` from the serial console returned its full readout including the four new lines. The operator reported that `ble att` "returned nothing", and the cause is worth recording because it is an observability trap rather than a fault: the command had been typed on the K06 into the panel session, so its output went to the LCD and not to the serial terminal, and the panel's own scrollback still held `esp32s3:/bin$ ble att` when checked. A readout is only where it is typed. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings and 475 of 475 host tests; the image is 2535504 bytes, 60.45 percent of the 4 MB slot, sha256 `36806254c2946df3ffb2b895fcbad35bde66a5703f3952e1ca07699aafcb4417`, and re-flashing reported the app segment already matched it. One design question is named and deliberately not changed: the panel and the `BLE_KEY_READ` ioctl compete for one queue, so a character goes to whichever asks first, and on a machine with a real seat the panel should own it while the ioctl is a debugging path that can currently steal input. That is a routing decision rather than a defect. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 84 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-five entries against the hundred allowed.
+
+#### Next Steps:
+
+Input routing is the next decision on this path and it is a design choice rather than a repair: the panel should own the keyboard on a machine with a seat, and `BLE_KEY_READ` should not be able to take a character the panel is waiting for, which means either a claim on the ring or a demotion of the ioctl to a diagnostic that reports state without draining it. The other open input item is unchanged from entry 82 and larger: there is no PTY, so the panel runs a line-oriented shell with no job control and `rnsh` cannot serve an interactive session. Everything else is unchanged from entry 84: the unreproduced watchdog reset after flashing, the LEDC backlight parked behind the panel's claim on GPIO 46, the PTY question, stdin being discarded by `rnsh`, stdout and stderr sharing one ring, the uid on an allow entry being reported but not enforced, the BLE and ATT counters still reachable only by ioctl rather than through `/proc/net/rns`, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, no line editor, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/drivers/att.rs
+- tools/tests/logic_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

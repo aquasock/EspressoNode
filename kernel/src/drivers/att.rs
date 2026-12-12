@@ -185,6 +185,15 @@ pub fn render() -> alloc::string::String {
         CCCD_COUNT.load(Ordering::Relaxed),
         REPORT_CCCD.load(Ordering::Relaxed),
     );
+    // The key ring, which had no line here at all: a full ring dropped
+    // keystrokes and nothing anywhere said so.
+    out.push_str(&alloc::format!(
+        "hid_keys_pending: {}\nhid_keys_taken: {}\nhid_keys_dropped: {}\nhid_key_ring: {}\n",
+        keys_pending(),
+        keys_taken(),
+        key_drops(),
+        KEY_RING,
+    ));
     // Raw last notification, so the layout can be confirmed by eye.
     let n = LAST_NTF_LEN.load(Ordering::Relaxed) as usize;
     if n > 0 {
@@ -513,9 +522,64 @@ pub fn service(conn: &mut esp_wifi::ble::controller::BleConnector<'static>, hand
 // a release by it disappearing, which is why the previous report is kept.
 
 static PREV_KEYS: Mutex<[u8; 6]> = Mutex::new([0; 6]);
-static KEY_QUEUE: Mutex<[u8; 32]> = Mutex::new([0; 32]);
-static QHEAD: AtomicU32 = AtomicU32::new(0);
-static QTAIL: AtomicU32 = AtomicU32::new(0);
+
+/// Keystrokes waiting for a consumer.
+///
+/// 32 was the original depth and it is 32 keystrokes: a burst faster than the
+/// consumer drains lost the tail with no record of it. The depth is now 128,
+/// which covers a fast typist between two passes of the panel loop, and the two
+/// counters below are the part that matters more -- a full ring is a fact an
+/// operator can read rather than a reason a character quietly vanished.
+const KEY_RING: usize = 128;
+
+// The slot is `counter % KEY_RING` while the counters wrap at 2^32, which stays
+// aligned only when KEY_RING divides 2^32. 128 does. 100 would not: the slot
+// sequence would jump once every four billion keystrokes and the ring would hand
+// out a stale byte, which is a bug nobody would ever reproduce or explain. A
+// power of two is the condition that makes the wrap invisible, so it is asserted
+// rather than left as a comment for the next person to change the number.
+const _: () = assert!(KEY_RING.is_power_of_two());
+
+struct KeyRing {
+    buf: [u8; KEY_RING],
+    /// Monotonic counters, so modulo `KEY_RING` is the slot. Separate from the
+    /// array only because a wrapping index pair is easier to reason about than a
+    /// pair of slot numbers.
+    head: u32,
+    tail: u32,
+}
+
+impl KeyRing {
+    const fn new() -> Self {
+        Self { buf: [0; KEY_RING], head: 0, tail: 0 }
+    }
+
+    fn len(&self) -> usize {
+        // The counters wrap, so the difference is the occupancy only when read
+        // as an unsigned subtraction. A dropped character never leaves `head`
+        // more than `KEY_RING` ahead of `tail`, which is what keeps this exact.
+        self.head.wrapping_sub(self.tail) as usize
+    }
+}
+
+/// One lock around the data *and* both indices.
+///
+/// The first version kept `head` and `tail` in atomics outside the array's lock,
+/// which is two bugs rather than one optimisation. `push_char` loaded both,
+/// checked fullness outside the lock and then wrote inside it -- a check-then-act
+/// window. `read_char` loaded `tail`, and only then locked to read the slot, so
+/// two consumers asking at the same moment both saw the same `tail`, both read
+/// the same byte and both stored `tail + 1`: the same keystroke delivered twice
+/// and the following one still pending. The panel session and the `BLE_KEY_READ`
+/// ioctl are exactly two consumers, so that window is reachable; on a keyboard it
+/// presents as a doubled character (core-log entry 85).
+static KEYS: Mutex<KeyRing> = Mutex::new(KeyRing::new());
+
+/// Keystrokes discarded because the ring was full. Read under the same lock as
+/// the ring so a report cannot disagree with itself.
+static KEY_DROPS: AtomicU32 = AtomicU32::new(0);
+/// Keystrokes handed to a consumer.
+static KEY_TAKEN: AtomicU32 = AtomicU32::new(0);
 
 fn note_report(payload: &[u8]) {
     if payload.len() < 8 {
@@ -539,27 +603,47 @@ fn note_report(payload: &[u8]) {
 }
 
 fn push_char(c: u8) {
-    let head = QHEAD.load(Ordering::Acquire);
-    let tail = QTAIL.load(Ordering::Acquire);
-    if head.wrapping_sub(tail) as usize >= 32 {
-        return; // full; drop rather than block the net task
+    let mut q = KEYS.lock();
+    if q.len() >= KEY_RING {
+        // Full. Drop rather than block the net task -- but count it. This is the
+        // line whose absence made a lost keystroke invisible: the only evidence
+        // was a character that never appeared.
+        drop(q);
+        KEY_DROPS.fetch_add(1, Ordering::Relaxed);
+        return;
     }
-    let mut q = KEY_QUEUE.lock();
-    q[(head % 32) as usize] = c;
-    QHEAD.store(head.wrapping_add(1), Ordering::Release);
+    let slot = (q.head % KEY_RING as u32) as usize;
+    q.buf[slot] = c;
+    q.head = q.head.wrapping_add(1);
 }
 
 /// Pops one decoded character, if any.
 pub fn read_char() -> Option<u8> {
-    let head = QHEAD.load(Ordering::Acquire);
-    let tail = QTAIL.load(Ordering::Acquire);
-    if head == tail {
+    let mut q = KEYS.lock();
+    if q.head == q.tail {
         return None;
     }
-    let q = KEY_QUEUE.lock();
-    let c = q[(tail % 32) as usize];
-    QTAIL.store(tail.wrapping_add(1), Ordering::Release);
+    let slot = (q.tail % KEY_RING as u32) as usize;
+    let c = q.buf[slot];
+    q.tail = q.tail.wrapping_add(1);
+    drop(q);
+    KEY_TAKEN.fetch_add(1, Ordering::Relaxed);
     Some(c)
+}
+
+/// Characters waiting to be read, for the readout and for a wakeup decision.
+pub fn keys_pending() -> usize {
+    KEYS.lock().len()
+}
+
+/// Characters discarded because the ring was full, since boot.
+pub fn key_drops() -> u32 {
+    KEY_DROPS.load(Ordering::Relaxed)
+}
+
+/// Characters handed to a consumer, since boot.
+pub fn keys_taken() -> u32 {
+    KEY_TAKEN.load(Ordering::Relaxed)
 }
 
 /// Maps a boot-protocol keycode to ASCII, honouring shift.
