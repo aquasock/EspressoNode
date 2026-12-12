@@ -1953,3 +1953,35 @@ The GPIO output defect should be settled before anything else depends on it, bec
 - User Test: PASS
 
 ---
+
+## 61 COMMIT Unreleased 2026-12-11T20:48:47-07:00
+
+#### Coming From:
+
+Unreleased 349a7cb
+
+#### Purpose:
+
+Fix the kernel's GPIO output driver, which entry 60 isolated as a workaround rather than repaired, and put the panel's control pins back on it.
+
+#### Outcome:
+
+The kernel GPIO driver drives pads correctly, settled by register comparison rather than by reasoning, and the display works with its CS, DC and RST back on that driver instead of on esp-hal. The method is what made the difference. Entry 60 had stalled on inference: pad read-back reflects external circuitry, so it cannot distinguish a pin being driven from a pull-up holding it, and two constants had already been guessed wrong. Rather than guess a third time, a `dump` verb was added to the GPIO device that prints IO_MUX, `GPIO_FUNCn_OUT_SEL_CFG`, the output latch and the enable bit for one pin, and the same pin was then dumped twice -- once driven by esp-hal's `Output`, which is known to work on this board because the backlight lights, and once driven by the kernel. The comparison gave the answer without ambiguity. Two constants were wrong. `SIG_GPIO_OUT_IDX` was 128 and the GPIO matrix signal is 256: the field is nine bits wide, so 128 is a legal value that selects a different peripheral's output, which is precisely why every write appeared to succeed while nothing reached the pad. And `MCU_SEL` was 0 where the IO_MUX GPIO function is 1; a second guess of 2, taken from `PIN_FUNC_GPIO` in esp-hal's PSRAM code, was also wrong and cost a cycle, because that is a different constant in a different context. After both corrections the register dump for a kernel-driven pin is field-for-field identical to an esp-hal-driven one at `mcu_sel=1 fun_ie=1 fun_wpu=0 fun_wpd=0 fun_drv=2 slp_sel=0 out_sel=256 oe=1`, and `fun_drv` and `slp_sel` are now written explicitly to match esp-hal's `init_output` rather than left to reset defaults. The proof that matters is behavioural, not a register match: the panel's control pins were moved back from esp-hal to `gpio::configure` and `gpio::write`, and the operator confirmed the display still draws bands and fills, ending on solid green. One near-miss belongs in this entry because it is the same species of error the cycle was correcting: `GPIO_ENABLE1_W1TS` was suspected to be at the wrong offset, which looked plausible given two constants were already wrong, and the PAC was checked before changing anything -- the offsets were already correct and no edit was made. The scope of the original defect is worth stating because it explains longer-standing symptoms: every GPIO output in this kernel was unreliable, so the heartbeat LED on GPIO 2 has never blinked, and the SSD1351 that has been dark since entry 36 had its CS, DC and RST driven through this same path and was most likely never at fault. What this does not establish is whether the old panel would now work, since it was removed with the carrier and that question is moot; nor whether any other driver assumed the broken behaviour. Verified afterwards: the clock still reads correct UTC from GNSS, the button still reports released, the node still reports `announced: true`, and `/mnt/sd` still lists the card. Build PASS, image written at 0x20000 with a verified hash. The operator's confirmation of solid green with the pins on the kernel driver is the acceptance test. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 60 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-one entries against the hundred allowed.
+
+#### Next Steps:
+
+The GPIO driver being sound unblocks things that were quietly broken rather than merely absent. The heartbeat LED on GPIO 2 should now actually blink and is worth a glance to confirm, since it is the cheapest independent check that a pin outside the panel works; if it does, that is one more output proven and the diagnostic verb can stop being load-bearing. The display is proven only at the level of solid fills, and drawing text is a decision rather than a port because `/dev/fb0` is a 128x64 one-bit buffer that does not match this panel's 172x320 sixteen-bit geometry -- either the framebuffer device grows a mode for this panel, or the panel gets its own character path, and the first of those keeps the existing ioctl contract. With a working screen and a working button the pair becomes useful together: showing Reticulum and sensor state is what this hardware move was for, and the BOOT button beside a visible menu needs the button to reach a policy rather than only a counter. The Reticulum shell remains the larger open item and is unblocked, with the shape agreed in conversation and two facts still to settle: whether Sideband offers arbitrary command ids to an ordinary peer, and that `parse_commands` matches keys with `as_u64` so a plugin-style string command name is currently skipped. Beyond that the queue is unchanged: the SSH reconnect floor after a session closes is still characterised but unexplained, the espfs corruption seen in entry 59 is unexplained and would present again as a boot loop a reflash of the app partition does not fix, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/gpio.rs
+- kernel/src/drivers/st7789.rs
+- kernel/src/main.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

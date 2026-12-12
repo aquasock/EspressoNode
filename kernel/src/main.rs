@@ -305,9 +305,6 @@ fn main() -> ! {
         peripherals.GPIO40,
         peripherals.GPIO45,
         peripherals.GPIO46,
-        peripherals.GPIO42,
-        peripherals.GPIO41,
-        peripherals.GPIO39,
     );
     match drivers::st7789::bring_up() {
         Ok(()) => {

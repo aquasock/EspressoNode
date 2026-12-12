@@ -51,13 +51,14 @@ const IO_MUX_MCU_SEL_MASK: u32 = 0x7 << 12;
 /// Leaving MCU_SEL at 0 is what made every output on this kernel a no-op --
 /// including, almost certainly, the SSD1351 whose bring-up failed from entry 36.
 ///
-/// The value is 2, not 0 and not 1. The field's own documentation numbers the
-/// functions from one ("0: Select Function 1; 1: Select Function 2"), but the
-/// number a pad needs does not follow from that arithmetic alone, and guessing
-/// cost two build cycles here. The authoritative value is the one esp-hal uses
-/// for the same register on this exact part: `PIN_FUNC_GPIO = 2` in
-/// esp-hal-0.23.1/src/soc/esp32s3/psram.rs, written through `mcu_sel().bits()`.
-const IO_MUX_MCU_SEL_GPIO: u32 = 2;
+/// The value is 1. That was settled by dumping this register for a pin esp-hal
+/// drives and for the same pin driven here, not by reading documentation: esp-hal
+/// leaves `mcu_sel=1` and the pad works. Two earlier guesses were wrong -- 0,
+/// inherited from the original driver, and 2, taken from `PIN_FUNC_GPIO` in
+/// esp-hal's psram code, which is a different constant in a different context.
+/// `MCU_SEL` numbers the IO_MUX functions from one ("0: Select Function 1;
+/// 1: Select Function 2"), which is what made 0 look plausible.
+const IO_MUX_MCU_SEL_GPIO: u32 = 1;
 
 fn io_mux_configure(pin: u8, is_output: bool) {
     let reg = IO_MUX_PIN0 + (pin as usize) * 4;
@@ -65,6 +66,13 @@ fn io_mux_configure(pin: u8, is_output: bool) {
         let mut v = reg_read(reg);
         v &= !IO_MUX_MCU_SEL_MASK;
         v |= IO_MUX_MCU_SEL_GPIO << 12;
+        // Match esp-hal's `init_output` for the fields it also sets: 20 mA drive
+        // and the pad routed to IO_MUX rather than to the RTC domain. Both read
+        // back correct on a working pin, but relying on reset defaults is not the
+        // same as setting them.
+        v &= !(0x3 << 10);
+        v |= 2 << 10; // FUN_DRV: 2 = ~20 mA
+        v &= !(1 << 1); // SLP_SEL: 0 = IO_MUX, not pad hold
         // Input path left on even for an output so `read` reports what the pad is
         // actually driving rather than a constant 0.
         let _ = is_output;
@@ -73,7 +81,15 @@ fn io_mux_configure(pin: u8, is_output: bool) {
     }
 }
 
-const SIG_GPIO_OUT_IDX: u32 = 128;
+/// The GPIO matrix output signal that means "this pad, driven by the peripheral-less
+/// GPIO output". Its value is 256, not 128.
+///
+/// Measured rather than reasoned: a pin driven by esp-hal's `Output` reads
+/// `out_sel=256` in `GPIO_FUNC0_OUT_SEL_CFG`, and the same pin driven by this
+/// driver read `out_sel=128`, which selects a different peripheral signal and
+/// leaves the pad showing whatever that signal last was. The field is nine bits
+/// wide (0x1FF), so 256 is a legal value and 128 is a different signal entirely.
+const SIG_GPIO_OUT_IDX: u32 = 256;
 
 const MAX_GPIO: u8 = 48;
 
@@ -158,6 +174,43 @@ fn read_output_latch(pin: u8) -> bool {
     } else {
         (unsafe { reg_read(GPIO_OUT1_REG) } & (1u32 << (pin - 32))) != 0
     }
+}
+
+/// Prints every register that decides whether a pad drives, so two pins can be
+/// compared field by field instead of inferred from their voltage.
+pub fn dump(pin: u8) -> KResult<()> {
+    check_pin(pin)?;
+    let io_mux = IO_MUX_PIN0 + (pin as usize) * 4;
+    let sel = GPIO_FUNC_OUT_SEL_BASE + (pin as usize) * 4;
+    let m = unsafe { reg_read(io_mux) };
+    let s = unsafe { reg_read(sel) };
+    let (out, en) = if pin < 32 {
+        (
+            unsafe { reg_read(GPIO_OUT_REG) } & (1u32 << pin) != 0,
+            unsafe { reg_read(GPIO_BASE + 0x0020) } & (1u32 << pin) != 0,
+        )
+    } else {
+        (
+            unsafe { reg_read(GPIO_OUT1_REG) } & (1u32 << (pin - 32)) != 0,
+            unsafe { reg_read(GPIO_BASE + 0x002C) } & (1u32 << (pin - 32)) != 0,
+        )
+    };
+    crate::println!(
+        "[gpio] pin {} iomux={:#010x} mcu_sel={} fun_ie={} fun_wpu={} fun_wpd={} fun_drv={} slp_sel={} sel={:#x} out_sel={} oe={} out={}",
+        pin,
+        m,
+        (m >> 12) & 7,
+        (m >> 9) & 1,
+        (m >> 8) & 1,
+        (m >> 7) & 1,
+        (m >> 10) & 3,
+        (m >> 1) & 1,
+        s,
+        s & 0x1FF,
+        en as u8,
+        out as u8,
+    );
+    Ok(())
 }
 
 pub fn configure(pin: u8, mode: PinMode) -> KResult<()> {
@@ -264,6 +317,10 @@ impl crate::vfs::devfs::Device for GpioDevice {
                             }
                             "toggle" => {
                                 toggle(pin)?;
+                                return Ok(buf.len());
+                            }
+                            "dump" => {
+                                dump(pin)?;
                                 return Ok(buf.len());
                             }
                             _ => {}

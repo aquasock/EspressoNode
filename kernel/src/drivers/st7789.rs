@@ -132,19 +132,17 @@ fn delay_us(us: u32) {
 /// is polarity or hardware and the raw driver is exonerated.
 static BACKLIGHT: Mutex<Option<Output<'static>>> = Mutex::new(None);
 
-/// CS, DC and RST are held here too.
+/// CS, DC and RST go through the kernel's own GPIO driver.
 ///
-/// Every control pin goes through esp-hal, not only the backlight. The kernel's
-/// own `gpio` driver does not reliably drive these pads: writes report success,
-/// the pad read-back does not follow the write, and the reason is still not
-/// established -- reading a pad reflects external circuitry, so the driver cannot
-/// be judged from it. Rather than keep guessing, the pins this driver depends on
-/// are configured by code whose pad handling is already proven on this board.
-/// The raw driver is a separate defect to settle with a register dump, not
-/// something the display should be blocked on.
-static PINS: Mutex<Option<(Output<'static>, Output<'static>, Output<'static>)>> = Mutex::new(None);
+/// They were briefly moved to esp-hal while the kernel driver was under suspicion;
+/// that suspicion was correct, and the cause turned out to be two wrong constants
+/// in `gpio.rs` -- `out_sel` was 128 where the GPIO signal is 256, and `mcu_sel`
+/// was 0 where the IO_MUX GPIO function is 1. With those corrected the register
+/// dump for a kernel-driven pin is identical to an esp-hal-driven one, so the
+/// pins are back where they belong.
+static PINS: Mutex<Option<()>> = Mutex::new(None);
 
-pub fn init<SCK, MOSI, BL, CS, DC, RST>(spi3: SPI3, sclk: SCK, mosi: MOSI, bl: BL, cs: CS, dc_pin: DC, rst: RST)
+pub fn init<SCK, MOSI, BL>(spi3: SPI3, sclk: SCK, mosi: MOSI, bl: BL)
 where
     SCK: esp_hal::peripheral::Peripheral + 'static,
     SCK::P: esp_hal::gpio::interconnect::PeripheralOutput,
@@ -152,12 +150,6 @@ where
     MOSI::P: esp_hal::gpio::interconnect::PeripheralOutput,
     BL: esp_hal::peripheral::Peripheral + 'static,
     BL::P: esp_hal::gpio::OutputPin,
-    CS: esp_hal::peripheral::Peripheral + 'static,
-    CS::P: esp_hal::gpio::OutputPin,
-    DC: esp_hal::peripheral::Peripheral + 'static,
-    DC::P: esp_hal::gpio::OutputPin,
-    RST: esp_hal::peripheral::Peripheral + 'static,
-    RST::P: esp_hal::gpio::OutputPin,
 {
     let config = Config::default()
         .with_frequency(fugit::HertzU32::Hz(LCD_SPI_HZ))
@@ -180,43 +172,29 @@ where
     let _ = gpio::configure(LCD_RST_GPIO, gpio::PinMode::Output);
     // Backlight off until the sequence has finished.
     *BACKLIGHT.lock() = Some(Output::new(bl, Level::Low));
+
     // CS idle high (deselected), DC low (command), RST low (held in reset until
-    // `bring_up` releases it).
-    *PINS.lock() = Some((
-        Output::new(cs, Level::High),
-        Output::new(dc_pin, Level::Low),
-        Output::new(rst, Level::Low),
-    ));
+    // `bring_up` releases it). Back on the kernel driver, which now drives pads
+    // correctly.
+    let _ = gpio::configure(LCD_CS_GPIO, gpio::PinMode::Output);
+    let _ = gpio::write(LCD_CS_GPIO, true);
+    let _ = gpio::configure(LCD_DC_GPIO, gpio::PinMode::Output);
+    let _ = gpio::write(LCD_DC_GPIO, false);
+    let _ = gpio::configure(LCD_RST_GPIO, gpio::PinMode::Output);
+    let _ = gpio::write(LCD_RST_GPIO, false);
+    *PINS.lock() = Some(());
 }
 
 fn set_cs(asserted: bool) {
-    if let Some((cs, _, _)) = PINS.lock().as_mut() {
-        if asserted {
-            cs.set_low();
-        } else {
-            cs.set_high();
-        }
-    }
+    let _ = gpio::write(LCD_CS_GPIO, !asserted);
 }
 
 fn set_dc(data: bool) {
-    if let Some((_, dc, _)) = PINS.lock().as_mut() {
-        if data {
-            dc.set_high();
-        } else {
-            dc.set_low();
-        }
-    }
+    let _ = gpio::write(LCD_DC_GPIO, data);
 }
 
 fn set_rst(high: bool) {
-    if let Some((_, _, rst)) = PINS.lock().as_mut() {
-        if high {
-            rst.set_high();
-        } else {
-            rst.set_low();
-        }
-    }
+    let _ = gpio::write(LCD_RST_GPIO, high);
 }
 
 fn with_bus<R>(f: impl FnOnce(&mut LcdSpi) -> KResult<R>) -> KResult<R> {
