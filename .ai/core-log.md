@@ -2185,3 +2185,38 @@ The grid is now measured rather than assumed, which unblocks the line editor: 24
 - User Test: PASS
 
 ---
+
+## 68 COMMIT Unreleased 2026-12-11T23:19:44-07:00
+
+#### Coming From:
+
+Unreleased 6b6e717
+
+#### Purpose:
+
+Give the panel and the Bluetooth keyboard their own terminal as seat0, separate from the serial console and from SSH, and put a shell prompt on the glass.
+
+#### Outcome:
+
+The prompt appears on the panel, which the operator confirmed, but typing on the keyboard does not change the screen, so the cycle is recorded as a partial result rather than a working terminal. The seat model came first and it came from the operator's own machine rather than from a guess: `loginctl list-seats` reports a single `seat0`, `/run/systemd/seats/seat0` carries `IS_SEAT0=1` with `CAN_TTY=1` and `CAN_GRAPHICAL=1`, and the graphical session is assigned to it while session 1 has an empty Seat property and `udevadm info` on the serial port shows `TAGS=:systemd:` with no seat tag. So the keyboard and the display are one seat because they are colocated, and the serial console and SSH are not seats at all, which is the arrangement this commit implements: `ChannelKind::Panel` joins `Uart` and `Ssh` in `session.rs`, `PANEL_SESSION` is a fixed identifier of 1 because plugging in a keyboard is not a login, and `panelterm.rs` runs one task that drains the session's output ring into a 64-row scroll ring and moves decoded keys from `att::read_char()` into the session's input queue. Three defects were found and fixed on the way, and each one looked like something else. The first was reading the wrong ring: `read()` pops `to_session`, which is the input the shell is waiting to receive, while bytes a process writes land in `from_session` and are drained by `take_output()`, so the panel was consuming its own keyboard input and drawing nothing while the session reported healthy -- the counters made the distinction visible, with `panel_bytes_fed: 0` proving nothing had ever reached the display side. The second was that the shell had no session at all: `run_program` inherits the caller's fd table, and a task spawned without a registered process inherits pid 0's table, which is the serial console, so the shell's prompt went to the UART; the fix mirrors `ssh/channel.rs` with `spawn_blocked`, `register_process`, `seed_fd_table` and `unblock_task` in that order. The third was a self-deadlock that the kernel's own detector caught and named at both sites, `feed()` holding the `CUR` lock while `commit()` took it again, which presents as a silent hang with no output whatsoever and is worth recording because the panic message was the only thing that made it findable in one cycle. After those three, `panel_bytes_fed: 51` and `panel_head: 2` show the prompt's bytes arriving and two lines committed, and the operator saw it. Input is where it stops: `att_notifications: 0` with `att_step: 6` meaning `Step::Ready`, `att_mtu: 23`, `hid_svc: 0x0011..0x0034` and `hid_cccd_first: 0x0016` show the link up at handle `0x0001`, service discovery complete and the CCCD write acknowledged, so the kernel believes it is subscribed and nothing ever arrives. `panel_keys_taken: 0` and `panel_keys_dropped: 0` agree that no decoded key was ever produced, which places the fault upstream of the seat rather than in it. Inspection found no LE security layer anywhere in `ble_hci.rs`: no encryption handling, no SMP, no bond store, so the link is unencrypted while the keyboard carries bonds from earlier pairings with other hosts and from earlier firmware on this board. That is stated as a hypothesis and not as a finding, because it has not been tested. Build PASS and deployment PASS with the image written at 0x20000. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 67 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-eight entries against the hundred allowed.
+
+#### Next Steps:
+
+Two candidates for the silent keyboard and the first is cheap: have the operator clear the bond on the keyboard itself and pair from scratch, which costs one cycle and either produces notifications immediately or eliminates the stale-bond hypothesis without any code. If it does eliminate it, the real work is an LE security layer -- pairing, key exchange and an encrypted link before subscribing -- which is a substantial addition and should be scoped as its own cycle rather than folded into this one. Before either, expose the ACL counters: `ACL_TO_ATT` and `ACL_OTHER` are incremented in `ble_hci.rs` but printed nowhere, and they would tell whether inbound ACL traffic reaches `att::handle_acl` at all, which is the difference between a transport fault and a security fault and is currently unmeasured. Beyond that the line editor is still the next piece of user-visible work and now has a proven display path to write into, the input ring in `att.rs` is still 32 bytes and drops silently on overflow, the watch and ATT counters are still missing from `/proc/net/rns`, and the queue behind that is unchanged: the Reticulum shell is unblocked with two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/panelterm.rs
+- kernel/src/drivers/ble.rs
+- kernel/src/session.rs
+- kernel/src/main.rs
+- userland/apps/src/bin/ble.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: FAIL
+
+---

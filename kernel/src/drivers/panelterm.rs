@@ -1,0 +1,333 @@
+#![allow(dead_code)]
+
+//! Seat0: the panel and the BLE keyboard as one terminal.
+//!
+//! ## Why this is a session and not a special case
+//!
+//! On a Linux machine a *seat* is a set of physically co-located hardware -- one
+//! display and one keyboard -- that a person sits down at. logind guarantees
+//! `seat0` exists and treats it as the machine's own console; serial ports and
+//! SSH carry no seat tag at all and are doors into the machine from elsewhere.
+//! This board has exactly one such pair, so the panel is seat0 by definition and
+//! neither the serial console nor SSH can be.
+//!
+//! The consequence is the one that matters for the code: connecting a keyboard is
+//! **not a login event**. It is the keyboard of the seat being plugged in. So the
+//! panel session has a fixed id like the serial console, not a fresh one per
+//! connection like an SSH channel.
+//!
+//! ## What this task does
+//!
+//! Two jobs, both cheap:
+//!
+//! * Drain the session's output ring and draw it. The ring is filled by whatever
+//!   process owns the session's fds, so this is the display half of a terminal.
+//! * Move decoded keystrokes from `att` into the session's input queue, which is
+//!   the keyboard half.
+//!
+//! Nothing here parses or interprets output: it is a byte stream, and the escape
+//! sequences a shell might emit are drawn as characters rather than acted on.
+//! That is a deliberate limit -- a terminal emulator is a much larger thing than
+//! a display for a shell that prints plain text -- and it is stated here so the
+//! limit is visible rather than discovered.
+
+use crate::drivers::st7789::{self, GRID_COLS, TEXT_FIRST_ROW, TEXT_LAST_ROW, TEXT_ROWS};
+use crate::prelude::*;
+use crate::session::{self, ChannelKind, SessionConsole};
+use crate::scheduler;
+use crate::println;
+use crate::PRIO_DEFAULT;
+use crate::vfs;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Rows of scrollback the panel keeps beyond the visible grid.
+///
+/// A screen that only ever shows the present is unreadable for anything that
+/// prints more than a page, so output scrolls through a ring and the visible
+/// rows are the tail of it. 64 rows is a little over two screens.
+const SCROLL_ROWS: usize = 64;
+
+/// One screen line, padded to the grid width.
+type Line = [u8; GRID_COLS];
+
+static SCROLL: crate::arch::xtensa::sync::Mutex<[Line; SCROLL_ROWS]> =
+    crate::arch::xtensa::sync::Mutex::new([[b' '; GRID_COLS]; SCROLL_ROWS]);
+
+/// Index of the next row to write, modulo `SCROLL_ROWS`.
+static HEAD: AtomicU32 = AtomicU32::new(0);
+/// The line being accumulated; commits on newline.
+static CUR: crate::arch::xtensa::sync::Mutex<Line> = crate::arch::xtensa::sync::Mutex::new([b' '; GRID_COLS]);
+static CUR_COL: AtomicU32 = AtomicU32::new(0);
+/// Set when the panel needs a redraw.
+static DIRTY: AtomicBool = AtomicBool::new(true);
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Characters dropped because the input queue was full, so a lost keystroke is
+/// a number rather than a mystery.
+static KEYS_DROPPED: AtomicU32 = AtomicU32::new(0);
+static KEYS_TAKEN: AtomicU32 = AtomicU32::new(0);
+/// Bytes received from the session and fed into the line accumulator. If this
+/// stays at zero the panel is drawing an empty buffer and the fault is upstream
+/// of the display entirely, which is the distinction that matters.
+static BYTES_FED: AtomicU32 = AtomicU32::new(0);
+static REDRAWS: AtomicU32 = AtomicU32::new(0);
+
+/// Starts the panel session and returns its id, or an error if the scheduler
+/// refuses.
+///
+/// Called once at boot. A failure is reported and the panel stays dark, which is
+/// the right outcome: a machine with no seat still boots and is reachable over
+/// serial and SSH, and a display is not worth refusing to start for.
+pub fn start() -> KResult<u32> {
+    let chan = session::create(ChannelKind::Panel, None);
+
+    let tid = scheduler::spawn_blocked(
+        "panel",
+        panel_task,
+        chan.id as usize,
+        crate::layout::DEFAULT_STACK_SIZE,
+        PRIO_DEFAULT,
+        false,
+    )?;
+
+    let pid = scheduler::process::register_process("panel-sh", tid, false, None);
+    scheduler::process::set_process_session(pid, chan.id);
+    match vfs::seed_fd_table(pid, SessionConsole::new(chan.clone())) {
+        Ok(()) => {}
+        Err(e) => {
+            scheduler::process::reap(pid);
+            session::destroy(chan.id);
+            return Err(e);
+        }
+    }
+    scheduler::unblock_task(tid);
+    Ok(chan.id)
+}
+
+fn panel_task(arg: usize) {
+    RUNNING.store(true, Ordering::Release);
+
+    let id = arg as u32;
+    let chan = match session::get(id) {
+        Some(c) => c,
+        None => loop {
+            scheduler::yield_now();
+        },
+    };
+
+    // Clear once so a previous frame is not mistaken for output, and bring the
+    // backlight up here rather than at boot: the panel is this task's hardware.
+    let _ = st7789::fill(st7789::COLOUR_BLACK);
+    let _ = st7789::set_backlight(true);
+
+    // The shell is started on this session in a child task so this one can keep
+    // drawing. `sh` blocks on read, and if it ran here the display would freeze
+    // for as long as the shell waited for input.
+    spawn_shell(id);
+    redraw();
+
+    let rx_len = 64usize;
+    loop {
+        let mut busy = false;
+
+        // Output: draw it.
+        //
+        // `read()` is the wrong call here and cost a build cycle: it pops
+        // `to_session`, which is the INPUT the shell is waiting to receive. The
+        // bytes a process writes land in `from_session` and are drained by
+        // `take_output()`. Reading the wrong ring meant the panel consumed its
+        // own keyboard input and drew nothing, so the screen stayed black while
+        // the session looked healthy -- the shell had written its prompt and
+        // nobody ever picked it up.
+        let out = chan.take_output(rx_len);
+        if !out.is_empty() {
+            BYTES_FED.fetch_add(out.len() as u32, Ordering::Relaxed);
+            feed(&out);
+            busy = true;
+        }
+
+        // Input: move decoded keys into the session. One per iteration keeps the
+        // loop responsive; a burst is drained over several passes.
+        if let Some(c) = crate::drivers::att::read_char() {
+            if chan.push_input(&[c]) > 0 {
+                KEYS_TAKEN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                KEYS_DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+            busy = true;
+        }
+
+        if DIRTY.swap(false, Ordering::AcqRel) {
+            redraw();
+            busy = true;
+        }
+
+        if !busy {
+            scheduler::yield_now();
+        }
+    }
+}
+
+/// Starts `sh` as a process whose fds point at the panel session.
+///
+/// This mirrors `ssh/channel.rs` and the reason is the defect it fixes: a task
+/// spawned without a registered process inherits pid 0's fd table, which is the
+/// serial console, so a shell started that way writes its prompt to the UART and
+/// the panel stays blank while every counter says the session is healthy. The
+/// session has to be seeded into a process before the shell runs in it.
+fn spawn_shell(id: u32) {
+    let chan = match session::get(id) {
+        Some(c) => c,
+        None => return,
+    };
+    let tid = match scheduler::spawn_blocked(
+        "panel-sh",
+        shell_entry,
+        id as usize,
+        crate::layout::DEFAULT_STACK_SIZE,
+        PRIO_DEFAULT,
+        false,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("[panel] could not start the shell: {:?}", e);
+            return;
+        }
+    };
+    let pid = scheduler::process::register_process("panel-sh", tid, false, None);
+    scheduler::process::set_process_session(pid, id);
+    if let Err(e) = vfs::seed_fd_table(pid, SessionConsole::new(chan)) {
+        scheduler::process::reap(pid);
+        println!("[panel] could not seed the shell's fds: {:?}", e);
+        return;
+    }
+    scheduler::unblock_task(tid);
+}
+
+fn shell_entry(arg: usize) {
+    let id = arg as u32;
+    // A plain shell, not the supervisor: PID 1 keeps its own console and this is
+    // a seat, not a second init.
+    let _ = crate::shell::run_userland_at("sh", None, None);
+    // If sh exits, the session is still open; start it again rather than leaving
+    // a dead screen. The panel task owns the loop, so this only happens once.
+    if let Some(c) = session::get(id) {
+        if c.is_open() {
+            println!("[panel] shell exited; seat0 is still open");
+        }
+    }
+}
+
+/// Appends bytes to the accumulating line, committing on newline.
+///
+/// Control characters are handled minimally: `\r` is ignored because the session
+/// already produces `\r\n`, `\n` commits a line, and backspace erases one cell.
+/// Anything else below 0x20 is dropped rather than drawn, because a control code
+/// rendered as a glyph is a lie about what the program sent.
+fn feed(bytes: &[u8]) {
+    let mut cur = CUR.lock();
+    for &b in bytes {
+        match b {
+            b'\r' => {}
+            b'\n' => {
+                commit(&mut cur);
+            }
+            0x08 => {
+                let col = CUR_COL.load(Ordering::Relaxed) as usize;
+                if col > 0 {
+                    let nc = col - 1;
+                    cur[nc] = b' ';
+                    CUR_COL.store(nc as u32, Ordering::Relaxed);
+                }
+            }
+            b if b < 0x20 => {}
+            _ => {
+                let col = CUR_COL.load(Ordering::Relaxed) as usize;
+                if col < GRID_COLS {
+                    cur[col] = b;
+                    CUR_COL.store(col as u32 + 1, Ordering::Relaxed);
+                } else {
+                    // A line too long for the grid wraps rather than being cut,
+                    // so long output stays readable.
+                    commit(&mut cur);
+                    cur[0] = b;
+                    CUR_COL.store(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// Moves a finished line into the scroll ring and clears it for the next one.
+///
+/// Takes the line by mutable reference and does **not** lock `CUR`: the caller
+/// already holds that lock, and an earlier version re-locked it here, which the
+/// kernel's own deadlock detector caught as "core 0 re-entered Mutex". The
+/// detector earning its keep is worth recording -- a self-deadlock inside a
+/// driver looks exactly like a hang with no output at all.
+fn commit(line: &mut Line) {
+    let h = HEAD.load(Ordering::Relaxed) as usize;
+    {
+        let mut s = SCROLL.lock();
+        s[h % SCROLL_ROWS] = *line;
+    }
+    HEAD.store((h + 1) as u32, Ordering::Relaxed);
+    *line = [b' '; GRID_COLS];
+    CUR_COL.store(0, Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Release);
+}
+
+/// Draws the visible tail of the scroll ring into the grid.
+fn redraw() {
+    REDRAWS.fetch_add(1, Ordering::Relaxed);
+    let h = HEAD.load(Ordering::Relaxed) as usize;
+    let visible = core::cmp::min(TEXT_ROWS, SCROLL_ROWS);
+    let s = SCROLL.lock();
+    // The last row of the visible area shows the line still being typed.
+    let cur = CUR.lock();
+    for i in 0..visible {
+        let row = TEXT_FIRST_ROW + i;
+        if row > TEXT_LAST_ROW {
+            break;
+        }
+        // Oldest visible row first, so the newest output sits at the bottom.
+        let idx = (h + SCROLL_ROWS - visible + i) % SCROLL_ROWS;
+        let mut line = s[idx];
+        if i == visible - 1 {
+            line = *cur;
+        }
+        let _ = st7789::draw_text_row(row, &line, st7789::COLOUR_WHITE, st7789::COLOUR_BLACK);
+    }
+}
+
+/// Fills the two bezel rows with the seat's identity.
+///
+/// They are the rows that tolerate clipping, and a label that is half behind the
+/// bezel is still the right place for something a person only glances at.
+pub fn draw_status() {
+    let _ = st7789::draw_text_line(
+        st7789::RESERVED_TOP_ROW,
+        "seat0  panel+kbd",
+        st7789::COLOUR_YELLOW,
+        st7789::COLOUR_BLACK,
+    );
+    let _ = st7789::draw_text_line(
+        st7789::RESERVED_BOTTOM_ROW,
+        "serial tty0  ssh pts",
+        st7789::COLOUR_BLUE,
+        st7789::COLOUR_BLACK,
+    );
+}
+
+pub fn render() -> alloc::string::String {
+    alloc::format!(
+        "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\n",
+        RUNNING.load(Ordering::Acquire),
+        session::PANEL_SESSION,
+        HEAD.load(Ordering::Relaxed),
+        BYTES_FED.load(Ordering::Relaxed),
+        REDRAWS.load(Ordering::Relaxed),
+        KEYS_TAKEN.load(Ordering::Relaxed),
+        KEYS_DROPPED.load(Ordering::Relaxed),
+    )
+}

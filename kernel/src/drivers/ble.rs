@@ -181,6 +181,7 @@ pub const BLE_WATCH: u32 = 12;
 pub const BLE_WATCH_STOP: u32 = 13;
 pub const BLE_ATT_STATUS: u32 = 14;
 pub const BLE_KEY_READ: u32 = 15;
+pub const BLE_PANEL_STATUS: u32 = 16;
 /// DIAGNÓSTICO temporal (experimento de hipótesis de pila). Solo existe bajo la
 /// feature `diag-ble-sync`; el build por defecto NO lo compila (0xD1A6 cae en
 /// InvalidArgument). QUITAR el código tras cerrar el experimento.
@@ -236,6 +237,10 @@ impl crate::vfs::devfs::Device for BleDevice {
             BLE_SCAN_STEP => Ok(crate::drivers::ble_hci::step_number()),
             BLE_ATT_STATUS => {
                 esp_println::print!("{}", crate::drivers::att::render());
+                Ok(0)
+            }
+            BLE_PANEL_STATUS => {
+                esp_println::print!("{}", crate::drivers::panelterm::render());
                 Ok(0)
             }
             BLE_KEY_READ => {

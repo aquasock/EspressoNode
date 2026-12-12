@@ -459,6 +459,18 @@ fn main() -> ! {
         scheduler::core_sync::start_secondary_core(peripherals.CPU_CTRL);
     }
 
+    // Seat0: the panel and the BLE keyboard as one terminal, separate from the
+    // serial console and from any SSH channel. Started here rather than with the
+    // other tasks because it needs both the panel driver and a scheduler, and a
+    // failure leaves the machine reachable over serial rather than dead.
+    match drivers::panelterm::start() {
+        Ok(id) => {
+            drivers::panelterm::draw_status();
+            println!("[panel] seat0 up as session {}", id);
+        }
+        Err(e) => println!("[kernel] warning: panel seat not started: {:?}", e),
+    }
+
     println!("[kernel] starting the scheduler...");
     // Last feed before the heartbeat task takes over as the steady-state feeder.
     drivers::watchdog::feed();

@@ -20,6 +20,7 @@ const BLE_WATCH: u32 = 12;
 const BLE_WATCH_STOP: u32 = 13;
 const BLE_ATT_STATUS: u32 = 14;
 const BLE_KEY_READ: u32 = 15;
+const BLE_PANEL_STATUS: u32 = 16;
 const BLE_ADVERTISE_SYNC_DIAG: u32 = 0xD1A6; // DIAGNÓSTICO temporal (experimento de pila)
 
 /// ble(1): `ble status` (lee `/dev/ble0`, D-3) o `ble advertise` (ioctl → anuncia como
@@ -205,6 +206,10 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         }
         "att" => {
             ioctl(fd, BLE_ATT_STATUS, 0);
+            0
+        }
+        "panel" => {
+            ioctl(fd, BLE_PANEL_STATUS, 0);
             0
         }
         "keys" => {

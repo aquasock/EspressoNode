@@ -12,6 +12,13 @@ pub type SessionId = u32;
 /// The boot console. Fixed id because main wires it before anything else exists.
 pub const UART_SESSION: SessionId = 0;
 
+/// The panel session: seat0.
+///
+/// A fixed id, like the serial console and unlike an SSH channel, because the
+/// panel is a seat rather than a login. It is deliberately not 0 so the two are
+/// distinguishable in `ps` and in any log that prints a session id.
+pub const PANEL_SESSION: SessionId = 1;
+
 const RING_CAP: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -24,6 +31,20 @@ pub enum ChannelKind {
     /// One SSH channel. Bytes are parked here and moved onto the wire by the net
     /// task, so this arm has rings and can run out of room.
     Ssh { channel_id: u32 },
+
+    /// The panel: the LCD and the BLE keyboard, which are one seat.
+    ///
+    /// This mirrors how a Linux machine is arranged. A *seat* is a set of
+    /// physically co-located hardware -- one display, one keyboard -- that a
+    /// person sits down at; logind guarantees `seat0` exists and it is the
+    /// machine's own console. Serial and SSH carry no seat tag of any kind, so
+    /// they are remote or recovery doors, not seats. The panel and the keyboard
+    /// are the only co-located pair on this board, so this is seat0 and the
+    /// other two cannot be.
+    ///
+    /// Bytes are parked in rings like the SSH arm, because the panel task drains
+    /// them at its own rate and the writer must not block on a slow redraw.
+    Panel,
 }
 
 pub struct SessionChannel {
@@ -120,7 +141,7 @@ impl SessionChannel {
                     uart::write(buf);
                     Ok(buf.len())
                 }
-                ChannelKind::Ssh { .. } => {
+                ChannelKind::Ssh { .. } | ChannelKind::Panel => {
                     let mut ring = self.from_session.lock();
                     let n = core::cmp::min(RING_CAP.saturating_sub(ring.len()), buf.len());
                     ring.extend(buf[..n].iter().copied());
@@ -155,7 +176,7 @@ impl SessionChannel {
                 }
                 Ok(buf.len())
             }
-            ChannelKind::Ssh { .. } => {
+            ChannelKind::Panel | ChannelKind::Ssh { .. } => {
                 let mut ring = self.from_session.lock();
                 let mut taken = 0usize;
                 for (body, nl) in onlcr_chunks(buf) {
@@ -202,7 +223,7 @@ impl SessionChannel {
                 }
                 got
             }
-            ChannelKind::Ssh { .. } => pop(&self.to_session, buf),
+            ChannelKind::Panel | ChannelKind::Ssh { .. } => pop(&self.to_session, buf),
         };
         if n == 0 {
             return Err(KError::WouldBlock);
@@ -332,6 +353,10 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
     let id = match kind {
         ChannelKind::Uart => UART_SESSION,
+        // The panel is one seat with one shell, like the serial console: a fixed
+        // id rather than a fresh one per connection, because connecting a
+        // keyboard is not a login event.
+        ChannelKind::Panel => PANEL_SESSION,
         ChannelKind::Ssh { .. } => NEXT_ID.fetch_add(1, Ordering::Relaxed),
     };
     let chan = Arc::new(SessionChannel {
@@ -425,6 +450,9 @@ pub fn list_sessions() -> Vec<(SessionId, String, &'static str, bool)> {
         let user = chan.user.clone().unwrap_or_else(|| String::from("console"));
         let kind_str = match chan.kind {
             ChannelKind::Uart => "tty0",
+            // The panel is the machine's own seat, so it is named the way Linux
+            // names a seat rather than the way it names a remote terminal.
+            ChannelKind::Panel => "seat0",
             ChannelKind::Ssh { .. } => "pts/0",
         };
         out.push((id, user, kind_str, chan.is_open()));
