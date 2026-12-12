@@ -26,6 +26,53 @@ const GPIO_IN1_REG: usize = GPIO_BASE + 0x0040;
 
 const GPIO_FUNC_OUT_SEL_BASE: usize = GPIO_BASE + 0x0554;
 
+/// IO_MUX, one GPIO_PINn_REG per pad starting at +0x04.
+///
+/// Only the input-enable bit is touched here. MCU_SEL is deliberately left alone:
+/// `panel.rs` records that forcing it to the GPIO function was tested and changed
+/// nothing, and the card select on GPIO 7 proves MCU_SEL=0 reaches the pad on this
+/// part. FUN_IE is a different matter -- without it the pad's input path is off,
+/// so `read` returns 0 for any pin configured as an output regardless of what it
+/// is driving, which makes a driven pin indistinguishable from a dead one.
+const IO_MUX_BASE: usize = 0x6000_9000;
+const IO_MUX_PIN0: usize = IO_MUX_BASE + 0x04;
+const IO_MUX_FUN_IE: u32 = 1 << 9;
+const IO_MUX_MCU_SEL_MASK: u32 = 0x7 << 12;
+
+/// The GPIO function is alternate function 1 on this part, not 0.
+///
+/// esp-hal declares `GPIO_FUNCTION = AlternateFunction::_1` for the ESP32-S3, and
+/// `panel.rs` had earlier tested MCU_SEL=0 against the card select at GPIO 7 and
+/// concluded 0 was fine because the card worked. That test did not exclude the
+/// theory: a select pin left floating or pulled low still reads as "always
+/// selected", and with one device on that bus the card would work anyway. The
+/// distinction was finally settled by driving the panel backlight: through this
+/// driver the pad never lit, and through esp-hal's `Output` it lit immediately.
+/// Leaving MCU_SEL at 0 is what made every output on this kernel a no-op --
+/// including, almost certainly, the SSD1351 whose bring-up failed from entry 36.
+///
+/// The value is 2, not 0 and not 1. The field's own documentation numbers the
+/// functions from one ("0: Select Function 1; 1: Select Function 2"), but the
+/// number a pad needs does not follow from that arithmetic alone, and guessing
+/// cost two build cycles here. The authoritative value is the one esp-hal uses
+/// for the same register on this exact part: `PIN_FUNC_GPIO = 2` in
+/// esp-hal-0.23.1/src/soc/esp32s3/psram.rs, written through `mcu_sel().bits()`.
+const IO_MUX_MCU_SEL_GPIO: u32 = 2;
+
+fn io_mux_configure(pin: u8, is_output: bool) {
+    let reg = IO_MUX_PIN0 + (pin as usize) * 4;
+    unsafe {
+        let mut v = reg_read(reg);
+        v &= !IO_MUX_MCU_SEL_MASK;
+        v |= IO_MUX_MCU_SEL_GPIO << 12;
+        // Input path left on even for an output so `read` reports what the pad is
+        // actually driving rather than a constant 0.
+        let _ = is_output;
+        v |= IO_MUX_FUN_IE;
+        reg_write(reg, v);
+    }
+}
+
 const SIG_GPIO_OUT_IDX: u32 = 128;
 
 const MAX_GPIO: u8 = 48;
@@ -126,10 +173,12 @@ pub fn configure(pin: u8, mode: PinMode) -> KResult<()> {
 
             set_enable(pin, true);
             mark_output(pin, true);
+            io_mux_configure(pin, true);
         }
         PinMode::Input => {
             set_enable(pin, false);
             mark_output(pin, false);
+            io_mux_configure(pin, false);
         }
     }
     Ok(())

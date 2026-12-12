@@ -1917,3 +1917,39 @@ The button is a device, not yet a policy: nothing consumes `/dev/btn0` on its ow
 - User Test: PASS
 
 ---
+
+## 60 COMMIT Unreleased 2026-12-11T20:40:53-07:00
+
+#### Coming From:
+
+Unreleased 528a1a8
+
+#### Purpose:
+
+Bring up the Waveshare's onboard ST7789 panel, which in the process exposed a defect in the kernel's own GPIO output path.
+
+#### Outcome:
+
+The panel displays, and the operator confirmed both tests by eye: five colour bands drawn, then a solid red fill. The driver is new rather than a port of `panel.rs`, because the SSD1351 that file served lived on the carrier and is gone, while this glass is a different controller on different pins whose backlight must be driven; `kernel/src/drivers/st7789.rs` owns SPI3 on SCLK 40 and MOSI 45 with CS 42, DC 41, RST 39 and backlight 46, and is registered as `/dev/lcd0` with `LCD_IOC_*` at 0x4C01 to 0x4C04 beside the other modules' initials, plus a `lcd` userland tool. A separate bus was chosen deliberately over widening `spi.rs`: SPI2 now carries the TF slot and that path is proven, so a display transfer must not be able to interleave a card write. The init sequence ends with the backlight, so that a black screen after `bring_up` means the sequence failed rather than that the glass is merely unlit. Two defects in this cycle were mine, and the second is the one worth recording because it masked the first. The first attempt drove the panel entirely through the kernel's `gpio` driver and produced a black screen with the backlight off; `gpio::write(46, true)` returned success while the pad did nothing. The reason the write could not be diagnosed from inside that driver is that `read()` was blind: the pad's input enable, `FUN_IE` in IO_MUX, was never set for an output pin, so a read returned 0 regardless of what the pad was driving. Adding `FUN_IE` made the read meaningful and showed the write was not landing. The GPIO function select was then set, and getting that value right took two build cycles because it was inferred rather than looked up: MCU_SEL 1 was tried first and rejected, and the authoritative figure is `PIN_FUNC_GPIO = 2` from esp-hal's own `soc/esp32s3/psram.rs`, which writes it through `mcu_sel().bits()`. After that change RST read back 1 where it had read 0, which is the first clean evidence in this cycle that the pad followed the write. Even then the display stayed black, and rather than continue inferring from pad read-back -- which reflects external circuitry and cannot distinguish "the pad is driven" from "a pull-up holds it" -- every panel pin including CS, DC and RST was moved onto esp-hal's `Output`, the one output path already proven on this board by the backlight. The display then worked. That is a workaround and is recorded as one: it isolates the display from an unresolved defect rather than fixing the defect, and it was reached by a diagnostic rather than by design, since driving the same pin through esp-hal lit the backlight immediately where the kernel driver had left it dark. The consequence that matters beyond the display is that every GPIO output in this kernel has been unreliable, which would include the heartbeat LED on GPIO 2 and, almost certainly, the SSD1351 whose bring-up failed from entry 36 -- that panel may never have been at fault. The button is unaffected and still counts presses, because input pins read correctly when `FUN_IE` happens to be set at reset. What is not established is whether the raw driver is now correct after the MCU_SEL and FUN_IE changes, since nothing has exercised it against a known-good reference; settling that needs an IO_MUX and GPIO_OUT register dump taken from a pin driven by esp-hal and compared against the same pin driven by the kernel, which is a separate cycle. Verified after the display work: the clock still reads the correct UTC from GNSS, the button still reports released with zero presses, and the node still reports `announced: true`. Build PASS, image written at 0x20000 with a verified hash. The operator's confirmation of bands and then solid red is the acceptance test. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 59 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty entries against the hundred allowed.
+
+#### Next Steps:
+
+The GPIO output defect should be settled before anything else depends on it, because it is a kernel-wide fault rather than a display fault: the fix is to dump IO_MUX and GPIO_OUT for one pin driven by esp-hal and the same pin driven by the kernel, compare, and correct `gpio::configure` against that rather than against inference, after which the panel, the heartbeat LED and any future output can move back to the kernel driver and the esp-hal workaround here can be retired. The display itself is proven only at the level of solid fills; drawing text needs a framebuffer and a font, and `/dev/fb0` already exists as a 128x64 one-bit buffer that does not match this panel's 172x320 geometry, so that is a decision rather than a port. Two useful things now become possible and are worth having: showing the Reticulum and sensor state on the glass, which is what this hardware move was for, and using the BOOT button alongside a visible menu, which needs the button to reach a policy rather than only a counter. The Reticulum shell remains the larger open item and is unblocked, with the shape agreed in conversation and two facts still to settle: whether Sideband offers arbitrary command ids to an ordinary peer, and that `parse_commands` matches keys with `as_u64` so a plugin-style string command name is currently skipped. Beyond that the queue is unchanged: the SSH reconnect floor after a session closes is still characterised but unexplained, the espfs corruption seen in entry 59 is unexplained and would present again as a boot loop a reflash of the app partition does not fix, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/st7789.rs
+- kernel/src/drivers/gpio.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/main.rs
+- kernel/src/vfs/devfs.rs
+- kernel/build.rs
+- userland/apps/src/bin/lcd.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

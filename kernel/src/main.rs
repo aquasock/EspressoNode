@@ -298,6 +298,26 @@ fn main() -> ! {
         println!("[kernel] warning: spi::init failed: {:?}", e);
     }
 
+    // The board's own display. Separate bus from the card, so a transfer here
+    // cannot interleave with storage traffic.
+    drivers::st7789::init(
+        peripherals.SPI3,
+        peripherals.GPIO40,
+        peripherals.GPIO45,
+        peripherals.GPIO46,
+        peripherals.GPIO42,
+        peripherals.GPIO41,
+        peripherals.GPIO39,
+    );
+    match drivers::st7789::bring_up() {
+        Ok(()) => {
+            let _ = drivers::st7789::bands();
+            let _ = drivers::st7789::set_backlight(true);
+            println!("[lcd] ST7789 {}x{} up, bands drawn", 172, 320);
+        }
+        Err(e) => println!("[lcd] not brought up ({:?})", e),
+    }
+
     // No panel is brought up, and no panel pin is touched.
     //
     // On the carrier the SSD1351 shared SCLK and MOSI with the card, so its
