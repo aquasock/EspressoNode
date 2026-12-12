@@ -96,6 +96,28 @@ static HEAD: AtomicU32 = AtomicU32::new(0);
 static CUR: crate::arch::xtensa::sync::Mutex<Line> = crate::arch::xtensa::sync::Mutex::new([SPACE; GRID_COLS]);
 static CUR_FG: crate::arch::xtensa::sync::Mutex<LineFg> = crate::arch::xtensa::sync::Mutex::new([FG_WHITE; GRID_COLS]);
 static CUR_COL: AtomicU32 = AtomicU32::new(0);
+/// Physical rows the current logical line occupies, the one being written
+/// included.
+///
+/// A logical line is not a row. A command longer than the grid wraps, and the
+/// rows it wrapped through are already in the ring because that is where the
+/// wrap puts them -- but they are not *finished* lines. The shell redraws its
+/// input line by sending `\r` and the whole line again, and a carriage return
+/// is only allowed to come back to the first row of the logical line if the
+/// panel remembers how many rows that line has taken. Without this, each
+/// redraw started on the row below and the prompt marched down the glass
+/// (core-log entry 87).
+static SPAN: AtomicU32 = AtomicU32::new(1);
+/// A bare carriage return seen on a line that had wrapped, holding the span it
+/// had at that moment.
+///
+/// The rewind cannot happen at the `\r` itself, because `\r` is also the first
+/// half of a CRLF line ending, and rewinding on that would erase the line
+/// instead of ending it. The next byte decides: `\n` means the carriage return
+/// was punctuation, anything else means it was the start of a redraw.
+static CR_SPAN: AtomicU32 = AtomicU32::new(0);
+/// Rows taken back off the ring because a redraw rewound a wrapped line.
+static WRAPS_REWOUND: AtomicU32 = AtomicU32::new(0);
 /// The colour new glyphs are drawn in, set by SGR and surviving across feeds.
 static CUR_COLOUR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(FG_WHITE);
 
@@ -386,6 +408,38 @@ fn shell_entry(arg: usize) {
     }
 }
 
+/// Takes a wrapped logical line back to its first row, discarding its wraps.
+///
+/// Called when a redraw begins on a line that had already wrapped. The rows the
+/// line pushed while wrapping are dropped from the ring rather than blanked:
+/// the redraw is about to write the whole line again from column zero, so those
+/// rows are about to be rewritten, and their old contents are exactly the stale
+/// prompt that made the line appear to move down.
+///
+/// This is the one place the panel departs from a real terminal, which would
+/// treat `\r` as column zero of the current physical row and leave the rows
+/// above it alone. Doing that here would be faithful to a terminal and wrong for
+/// the only line editor this system runs: a real one tracks how many rows its
+/// prompt and input occupy and moves the cursor up with an explicit sequence,
+/// which needs a screen width the shell does not have and a cursor-up the panel
+/// does not implement. Rewinding on the carriage return gets the same picture
+/// with no new protocol, and the bound is stated here rather than discovered.
+fn rewind(cur: &mut Line, curfg: &mut LineFg) {
+    let span = CR_SPAN.swap(0, Ordering::Relaxed);
+    if span <= 1 {
+        return;
+    }
+    let wrapped = span - 1;
+    let h = HEAD.load(Ordering::Relaxed);
+    HEAD.store(h.saturating_sub(wrapped), Ordering::Relaxed);
+    *cur = [SPACE; GRID_COLS];
+    *curfg = [FG_WHITE; GRID_COLS];
+    CUR_COL.store(0, Ordering::Relaxed);
+    SPAN.store(1, Ordering::Relaxed);
+    WRAPS_REWOUND.fetch_add(wrapped, Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Release);
+}
+
 /// Places one codepoint at the cursor, wrapping to a new line when full.
 ///
 /// Shared by the ASCII path and the UTF-8 decoder so the two cannot disagree
@@ -398,8 +452,11 @@ fn put_cp(cp: u16, cur: &mut Line, curfg: &mut LineFg) {
         CUR_COL.store(col as u32 + 1, Ordering::Relaxed);
     } else {
         // A line too long for the grid wraps rather than being cut, so long
-        // output stays readable.
+        // output stays readable. The row goes into the ring, but the span grows
+        // with it: that row is the tail of a line still being written, not one
+        // that ended, and `rewind()` is the only thing entitled to take it back.
         commit(cur, curfg);
+        SPAN.fetch_add(1, Ordering::Relaxed);
         cur[0] = cp;
         curfg[0] = CUR_COLOUR.load(Ordering::Relaxed);
         CUR_COL.store(1, Ordering::Relaxed);
@@ -416,6 +473,15 @@ fn feed(bytes: &[u8]) {
     let mut cur = CUR.lock();
     let mut curfg = CUR_FG.lock();
     for &b in bytes {
+        // A pending rewind is settled by this byte: `\n` makes the carriage
+        // return that set it part of a CRLF, and anything else makes it the
+        // start of a redraw. This has to run before the escape parser, because
+        // a redraw can begin `\r\x1b[K` and the ESC would otherwise be
+        // consumed with the rewind still owed.
+        if b != b'\n' && CR_SPAN.load(Ordering::Relaxed) > 0 {
+            rewind(&mut cur, &mut curfg);
+        }
+
         // Escape sequences are consumed before anything else looks at the byte.
         // This is not decoration: the userland shell redraws its input line with
         // `\r` + prompt + text + `ESC[K` on every keystroke, and the previous
@@ -507,10 +573,23 @@ fn feed(bytes: &[u8]) {
                 // Carriage return moves to column zero rather than being dropped.
                 // Dropping it turned every line-editor redraw into another append,
                 // so the row grew instead of being rewritten.
+                //
+                // On a line that had wrapped there is more to do than move the
+                // column, because column zero of the *last* row is not the start
+                // of the line. The span is recorded and settled by the next byte;
+                // see `CR_SPAN` and `rewind()`.
+                let span = SPAN.load(Ordering::Relaxed);
+                if span > 1 {
+                    CR_SPAN.store(span, Ordering::Relaxed);
+                }
                 CUR_COL.store(0, Ordering::Relaxed);
             }
             b'\n' => {
+                // A newline ends the logical line whatever its span was, so a
+                // CRLF that follows a wrap commits as it always did.
+                CR_SPAN.store(0, Ordering::Relaxed);
                 commit(&mut cur, &mut curfg);
+                SPAN.store(1, Ordering::Relaxed);
             }
             0x08 => {
                 let col = CUR_COL.load(Ordering::Relaxed) as usize;
@@ -607,7 +686,7 @@ fn redraw() {
             break;
         }
         // Oldest visible row first, so the newest output sits at the bottom.
-        let idx = (h + SCROLL_ROWS - visible + i) % SCROLL_ROWS;
+        let idx = window_index(h, visible, i);
         let last = i == visible - 1;
         let line = if last { *cur } else { s[idx] };
         let fg = if last { *curfg } else { sfg[idx] };
@@ -678,6 +757,25 @@ fn push_utf8(out: &mut alloc::string::String, cp: u16) {
 /// counters, and every question about what was actually drawn had to be answered
 /// by a person looking at the glass. That is a poor feedback loop for debugging a
 /// display and it is the reason this exists.
+/// Ring index of the i-th row of the visible window.
+///
+/// The window ends at the line being typed, not at the last committed line: the
+/// final row of the grid shows `CUR`, so the `visible - 1` ring rows above it are
+/// the newest committed ones, `HEAD - 1` down to `HEAD - visible + 1`.
+///
+/// One function rather than the same expression written twice, because this is
+/// where the picture was wrong. Both `redraw()` and `ring_lines()` used to start
+/// the window at `HEAD - visible`, which is one row too far back: the most
+/// recently committed row fell outside the window and was never drawn. That is
+/// invisible until a line wraps, because until then the newest committed row is
+/// off-screen work; after a wrap it is the row the prompt sits on, so typing past
+/// the first row made the prompt row disappear and appear again one wrap later
+/// (core-log entry 87). Two copies of an expression are two chances to disagree;
+/// two calls to one function are none.
+fn window_index(h: usize, visible: usize, i: usize) -> usize {
+    (h + SCROLL_ROWS + 1 - visible + i) % SCROLL_ROWS
+}
+
 fn ring_lines(n: usize) -> alloc::string::String {
     let h = HEAD.load(Ordering::Relaxed) as usize;
     let visible = core::cmp::min(n, SCROLL_ROWS);
@@ -686,7 +784,7 @@ fn ring_lines(n: usize) -> alloc::string::String {
     let cur_col = CUR_COL.load(Ordering::Relaxed) as usize;
     let mut out = alloc::string::String::new();
     for i in 0..visible {
-        let idx = (h + SCROLL_ROWS - visible + i) % SCROLL_ROWS;
+        let idx = window_index(h, visible, i);
         let line = if i + 1 == visible { *cur } else { s[idx] };
         // Trailing blanks are padding, not content; trimming keeps the report
         // readable and makes a short line visibly short.
@@ -708,7 +806,7 @@ fn ring_lines(n: usize) -> alloc::string::String {
 
 pub fn render() -> alloc::string::String {
     let mut out = alloc::format!(
-        "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\n",
+        "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\npanel_line_span: {}\npanel_wraps_rewound: {}\n",
         RUNNING.load(Ordering::Acquire),
         session::PANEL_SESSION,
         HEAD.load(Ordering::Relaxed),
@@ -716,6 +814,8 @@ pub fn render() -> alloc::string::String {
         REDRAWS.load(Ordering::Relaxed),
         KEYS_TAKEN.load(Ordering::Relaxed),
         KEYS_DROPPED.load(Ordering::Relaxed),
+        SPAN.load(Ordering::Relaxed),
+        WRAPS_REWOUND.load(Ordering::Relaxed),
     );
     out.push_str("--- panel screen ---\n");
     out.push_str(&ring_lines(TEXT_ROWS));

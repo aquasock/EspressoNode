@@ -2797,3 +2797,34 @@ History depth is the obvious follow-on now that it is reachable: twelve entries 
 - User Test: PASS
 
 ---
+
+## 87 COMMIT Unreleased 2026-12-12T13:08:02-07:00
+
+#### Coming From:
+
+Unreleased e88267d
+
+#### Purpose:
+
+Stop the panel's prompt from moving when an input line wraps, both during a redraw from history and while the line is first being typed.
+
+#### Outcome:
+
+Two off-by-one errors, found in sequence because the second was hiding behind the first, and the second had been there all along. The first was reported by the operator: scrolling back through history to a command longer than the grid made the prompt jump down a row as though a command had been entered. `put_cp()` calls `commit()` when the column reaches `GRID_COLS`, pushing that row into the scroll ring and advancing `HEAD`, but the shell redraws its input line by sending `\r` and the whole line again, and a carriage return only reset the column. So every redraw began on the continuation row and the prompt marched down the glass by one row per Up press. A logical line is not a row, and the panel now knows it: `SPAN` counts the physical rows the line in progress occupies, a wrap extends that span rather than ending the line, and a carriage return on a span of more than one row records the span and defers, because `\r` is also the first half of a CRLF and rewinding on a line ending would erase the line it just ended -- the next byte decides, `\n` making it punctuation and anything else making it the start of a redraw. `rewind()` then takes those wrapped rows back off the ring and blanks the current row, so the redraw writes the whole line from column zero where it started. This is the one place the panel knowingly departs from a terminal, which would treat `\r` as column zero of the current physical row and leave the rows above alone; a faithful terminal is wrong here because a real line editor tracks its own row count and emits an explicit cursor-up, which needs a screen width the shell does not have and a cursor-up the panel does not implement. The operator then reported the second fault while typing, not while recalling: at the first wrap the hostname row was pushed up but not redrawn, and it appeared only on the next wrap. That is a display-window error independent of the rewind, and `redraw()` had it because it reserved the last grid row for the line being typed and then filled the twenty-nine rows above from `HEAD - 30`, while the newest committed row is `HEAD - 1` -- so the most recently committed row was never drawn. Before a wrap that hidden row is output which has already scrolled and nobody notices; at the first wrap the row just committed is the prompt row, so typing past it made the prompt vanish and the next wrap brought it back, and every later wrap also hid one row mid-line. The prompt is eleven cells and the grid is twenty-four, so any command longer than thirteen characters was affected, which is most commands. Both `redraw()` and `ring_lines()` now call one `window_index()`, the same expression having been written out twice in the same file, and the tests were strengthened where they had been weak: the host model asserted on ring contents and `HEAD` but never on what the window selects, which is precisely why the first fix passed while the picture was still wrong. A new `PanelRows.screen()` reproduces the drawn rows, eight tests cover the wrap and rewind arithmetic, four cover the window, and two of them assert that the previous formula would have failed, so the regression is pinned rather than described. The fix was also confirmed on the board without the glass: `ring_lines()` shares the window, so the `ble panel` dump is a receipt for row selection, and the startup banner's wrapped line read `--- EspressoOS Shell (Us` before the change and `--- EspressoOS Shell (Us` followed by `erland) ---` after it -- the missing row was in the window. The suite is 492 of 492 where it was 480. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2536016 bytes, 60.46 percent of the 4 MB slot, sha256 `3983e6477f19e3ac570476be9f2df8d40670b2491e1a7217eac01d0d530eb52d`, flashed at 0x20000 and confirmed by readout and banner after the reset, and the operator accepted both faults on the glass. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 86 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-seven entries against the hundred allowed.
+
+#### Next Steps:
+
+The line editor still has no cursor-up and the shell still cannot know its own width, so the rewind relies on the panel inferring a redraw from a carriage return; a line that wraps while the span is being reduced, or a program other than this shell sending bare carriage returns, is outside what that inference was argued for and would be the place to look if the picture ever moves again. Doing it properly means an `ESC [ A` the panel honours and a column count the shell gets from somewhere, which is the same missing PTY conversation as the line-oriented console below. Everything else is unchanged from entry 86: the twelve-entry history that is now reachable and the uncapped `/root/.sh_history`, the keys the escape table still omits (Home, End, Delete, Page Up and Page Down at usages 0x4A, 0x4D, 0x4C, 0x4B and 0x4E) and Tab with no completion behind it, the panel and `BLE_KEY_READ` competing for one key queue, the PTY question, `rnsh` discarding stdin and merging stdout with stderr, the uid on an allow entry being reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/drivers/panelterm.rs
+- tools/tests/logic_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

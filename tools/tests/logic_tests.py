@@ -3396,6 +3396,231 @@ class TestArrowKeys(unittest.TestCase):
         self.assertEqual(bytes([r.pop() for _ in range(6)]), b"ab\x1b[Dz")
 
 
+
+COLS = 24  # GRID_COLS en st7789.rs
+RING = 64  # SCROLL_ROWS
+VISIBLE = 30  # TEXT_ROWS en st7789.rs
+
+
+class PanelRows(object):
+    """Modelo de las filas del panel: anillo, linea en curso y su span.
+
+    Espeja feed(), put_cp(), commit() y rewind() de panelterm.rs. Lo que se
+    comprueba aqui es aritmetica de filas, que es justo lo que no se puede ver
+    en el cristal cuando falla.
+    """
+
+    def __init__(self, cols=COLS, ring=RING):
+        self.cols = cols
+        self.ring = [None] * ring
+        self.head = 0
+        self.cur = [" "] * cols
+        self.col = 0
+        self.span = 1
+        self.cr_span = 0
+        self.rewound = 0
+
+    def commit(self):
+        self.ring[self.head % len(self.ring)] = list(self.cur)
+        self.head += 1
+        self.cur = [" "] * self.cols
+        self.col = 0
+
+    def rewind(self):
+        span = self.cr_span
+        self.cr_span = 0
+        if span <= 1:
+            return
+        wrapped = span - 1
+        self.head = max(0, self.head - wrapped)
+        self.cur = [" "] * self.cols
+        self.col = 0
+        self.span = 1
+        self.rewound += wrapped
+
+    def put(self, ch):
+        if self.col < self.cols:
+            self.cur[self.col] = ch
+            self.col += 1
+        else:
+            self.commit()
+            self.span += 1
+            self.cur[0] = ch
+            self.col = 1
+
+    def feed(self, data):
+        for b in data:
+            ch = chr(b) if isinstance(b, int) else b
+            if ch != "\n" and self.cr_span > 0:
+                self.rewind()
+            if ch == "\r":
+                if self.span > 1:
+                    self.cr_span = self.span
+                self.col = 0
+            elif ch == "\n":
+                self.cr_span = 0
+                self.commit()
+                self.span = 1
+            else:
+                self.put(ch)
+
+    def lines(self):
+        return self.ring[: min(self.head, len(self.ring))]
+
+    def screen(self, visible=VISIBLE):
+        """Las filas que de verdad se pintan, segun window_index().
+
+        La ultima fila es la linea en curso; encima van las visible-1 filas
+        comiteadas mas recientes, HEAD-1 hacia abajo. Este metodo es lo que
+        falta cuando un test solo mira HEAD: el anillo puede ser correcto y la
+        pantalla estar mal, que es exactamente lo que paso con el desfase de una
+        fila.
+        """
+        out = []
+        for i in range(visible):
+            idx = window_index(self.head, visible, i)
+            last = i == visible - 1
+            line = self.cur if last else (self.ring[idx] or [" "] * self.cols)
+            out.append("".join(line).rstrip())
+        return out
+
+
+def window_index(h, visible, i, ring=RING):
+    """Espeja window_index() de panelterm.rs."""
+    return (h + ring + 1 - visible + i) % ring
+
+class TestWrappedLineRedraw(unittest.TestCase):
+    """Un comando que envuelve no puede arrastrar el prompt hacia abajo."""
+
+    PROMPT = "esp32s3:~$ "
+
+    def setup_panel(self):
+        p = PanelRows()
+        p.feed(self.PROMPT)
+        return p
+
+    def test_una_linea_corta_no_envuelve(self):
+        p = self.setup_panel()
+        p.feed("ls")
+        self.assertEqual(p.head, 0)
+        self.assertEqual(p.span, 1)
+
+    def test_una_linea_larga_envuelve_una_vez(self):
+        p = self.setup_panel()
+        p.feed("x" * 20)  # prompt de 11 + 20 = 31 > 24
+        self.assertEqual(p.head, 1, "la primera fila va al anillo al envolver")
+        self.assertEqual(p.span, 2, "la linea logica ocupa dos filas")
+
+    def test_el_redibujado_no_baja_la_linea(self):
+        """El sintoma: recuperar del historial hacia bajar el prompt una fila."""
+        p = self.setup_panel()
+        cmd = "x" * 20
+        p.feed(cmd)
+        head_tras_teclear = p.head
+        # El shell responde a cada flecha con \r + prompt + linea + ESC[K.
+        for _ in range(5):
+            p.feed("\r" + self.PROMPT + cmd + "\x1b[K")
+        self.assertEqual(p.head, head_tras_teclear,
+                         "cinco redibujados no deben anadir ninguna fila")
+
+    def test_el_redibujado_devuelve_la_fila_prestada(self):
+        p = self.setup_panel()
+        base = p.head
+        p.feed("x" * 20)
+        self.assertEqual(p.head, base + 1)
+        p.feed("\r" + self.PROMPT + "x" * 20)
+        self.assertEqual(p.span, 2, "tras redibujar sigue envolviendo")
+        self.assertEqual(p.head, base + 1, "una sola fila envuelta, no dos")
+        self.assertEqual(p.rewound, 1)
+
+    def test_una_linea_mas_corta_libera_la_fila(self):
+        p = self.setup_panel()
+        base = p.head
+        p.feed("x" * 20)      # envuelve: una fila al anillo
+        p.feed("\r" + self.PROMPT + "ls")
+        self.assertEqual(p.head, base, "al acortarse no debe quedar fila envuelta")
+        self.assertEqual(p.span, 1)
+
+    def test_crlf_conserva_la_linea(self):
+        """\\r\\n es un fin de linea, no un redibujado: no debe borrarse nada."""
+        p = self.setup_panel()
+        p.feed("y" * 20)
+        p.feed("\r\n")
+        self.assertEqual(p.span, 1)
+        self.assertEqual(p.head, 2, "las dos filas de la linea quedan en el anillo")
+        self.assertEqual("".join(p.lines()[0]).rstrip(), (self.PROMPT + "y" * 13))
+        self.assertEqual("".join(p.lines()[1]).rstrip(), "y" * 7)
+
+    def test_el_enter_sobre_una_linea_envuelta_no_pierde_texto(self):
+        p = self.setup_panel()
+        p.feed("z" * 20)
+        p.feed("\n")
+        joined = "".join("".join(l) for l in p.lines())
+        self.assertEqual(joined.count("z"), 20, "ningun caracter se pierde al comitear")
+
+    def test_una_sola_fila_no_se_rebobina(self):
+        """Sin envolver, \\r es solo columna cero: no debe tocar el anillo."""
+        p = self.setup_panel()
+        p.feed("abc")
+        antes = p.head
+        p.feed("\rabc")
+        self.assertEqual(p.head, antes)
+        self.assertEqual(p.rewound, 0)
+
+
+class TestVisibleWindow(unittest.TestCase):
+    """La ventana visible termina en la linea en curso: desfase de una fila.
+
+    El prompt se ve desaparecer al primer envoltorio y reaparecer uno despues
+    porque la fila comiteada mas reciente quedaba fuera de la ventana.
+    """
+
+    PROMPT = "esp32s3:~$ "
+
+    def panel(self):
+        p = PanelRows()
+        p.feed(self.PROMPT)
+        return p
+
+    def test_la_fila_mas_reciente_esta_en_la_ventana(self):
+        for h in (0, 1, 5, 64, 200):
+            got = {window_index(h, VISIBLE, i) for i in range(VISIBLE - 1)}
+            self.assertIn((h - 1) % RING, got,
+                          f"con head={h} falta la fila mas reciente del anillo")
+
+    def test_tras_el_primer_envoltorio_la_fila_del_prompt_se_ve(self):
+        p = self.panel()
+        p.feed("x" * 20)  # 11 + 20 > 24: envuelve una vez
+        self.assertEqual(p.span, 2)
+        rows = p.screen()
+        self.assertIn(self.PROMPT + "x" * 13, rows,
+                      "la fila del prompt debe verse en el primer envoltorio")
+        self.assertEqual(rows[-1], "x" * 7, "la linea en curso va en la ultima fila")
+
+    def test_la_pantalla_es_contigua_tras_varios_envoltorios(self):
+        """Sin huecos: cada fila comiteada de la linea en curso aparece en orden."""
+        p = self.panel()
+        for _ in range(3):
+            p.feed("y" * 24)
+        rows = [r for r in p.screen() if r]
+        esperado = (self.PROMPT + "y" * 72)[: 24 * 4]
+        reconstruido = "".join(rows[-4:])
+        self.assertEqual(reconstruido[: len(esperado)],
+                         esperado[: len(reconstruido)],
+                         "las filas visibles deben reproducir la linea sin saltos")
+
+    def test_el_desfase_antiguo_habria_fallado(self):
+        """Prueba de la prueba: con la formula vieja la fila del prompt no entra."""
+        p = self.panel()
+        p.feed("x" * 20)
+        h = p.head
+        viejo = {(h + RING - VISIBLE + i) % RING for i in range(VISIBLE - 1)}
+        self.assertNotIn((h - 1) % RING, viejo,
+                         "la formula anterior dejaba fuera la fila mas reciente")
+        nuevo = {window_index(h, VISIBLE, i) for i in range(VISIBLE - 1)}
+        self.assertIn((h - 1) % RING, nuevo)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
