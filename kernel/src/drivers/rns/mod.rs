@@ -22,6 +22,7 @@ pub mod allow;
 pub mod link;
 pub mod lxmf;
 pub mod msgpack;
+pub mod rnsh;
 pub mod transport;
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -357,11 +358,58 @@ pub fn announce_for(
 
 /// Address of a destination under this node's identity, for a given name.
 pub fn address_for(app_name: &str, aspects: &str) -> Option<[u8; 16]> {
+    address_with_name(DestinationName::new(app_name, aspects))
+}
+
+/// Address of a destination whose name hash is already known.
+///
+/// `DestinationName::new` hashes `"app.aspects"`, which is wrong for an
+/// application that has no aspects: `rnsh` is built in RNS as
+/// `Destination(..., "rnsh")` and hashes `"rnsh"` alone, so it needs a name
+/// hash of its own rather than an empty aspect.
+pub fn address_with_name(name: DestinationName) -> Option<[u8; 16]> {
     let key = { *IDENTITY.lock() };
     let key = key?;
     let identity = PrivateIdentity::from_private_key_bytes(&key).ok()?;
-    let dest = SingleInputDestination::new(identity, DestinationName::new(app_name, aspects));
+    let dest = SingleInputDestination::new(identity, name);
     Some(address_bytes(&dest.desc.address_hash))
+}
+
+/// Builds an announce for a destination whose name hash is already known.
+pub fn announce_with_name(name: DestinationName) -> Result<Vec<u8>, rns_core::RnsError> {
+    let key = {
+        let g = IDENTITY.lock();
+        match *g {
+            Some(k) => k,
+            None => return Err(rns_core::RnsError::InvalidArgument),
+        }
+    };
+
+    let secs = refresh_clock();
+    if secs < MIN_PLAUSIBLE_EPOCH_SECS {
+        return Err(rns_core::RnsError::TimeSourceUnavailable);
+    }
+
+    let identity = PrivateIdentity::from_private_key_bytes(&key)?;
+    let mut dest = SingleInputDestination::new(identity, name);
+    let rng = hw_rng();
+    let packet: Packet = dest.announce(rng, None)?;
+    packet.to_bytes()
+}
+
+/// The announce for whichever of this node's destinations `dest` names.
+///
+/// A client that already holds the identity can ask for a path to a destination
+/// it has not heard announced, and the answer has to be that destination's own
+/// announce -- an announce for a different address does not satisfy the request.
+pub fn announce_for_destination(dest: &[u8; 16]) -> Result<Vec<u8>, rns_core::RnsError> {
+    if rnsh::is_our_destination(dest) {
+        return announce_with_name(rnsh::destination_name());
+    }
+    if lxmf::is_our_delivery(dest) {
+        return lxmf::announce_bytes().map_err(|_| rns_core::RnsError::InvalidArgument);
+    }
+    announce_packet()
 }
 
 /// This node's 16-octet identity hash, or `None` before `init`.
@@ -419,6 +467,7 @@ pub fn render() -> String {
     out.push_str(&allow::render());
     out.push_str(&link::render());
     out.push_str(&lxmf::render());
+    out.push_str(&rnsh::render());
     out.push_str(&crate::drivers::clock::render());
     out.push_str(&crate::drivers::gps::render());
     out.push_str(&crate::drivers::ntp::render());

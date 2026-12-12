@@ -45,6 +45,13 @@ pub enum ChannelKind {
     /// Bytes are parked in rings like the SSH arm, because the panel task drains
     /// them at its own rate and the writer must not block on a slow redraw.
     Panel,
+
+    /// One `rnsh` command, whose output goes back over a Reticulum link.
+    ///
+    /// The same rings as the SSH arm and for the same reason, but keyed by link
+    /// rather than by SSH channel id: the net task is what moves these bytes onto
+    /// the wire, and it identifies the session by the link it belongs to.
+    Rnsh { link_id: [u8; 16] },
 }
 
 pub struct SessionChannel {
@@ -141,7 +148,7 @@ impl SessionChannel {
                     uart::write(buf);
                     Ok(buf.len())
                 }
-                ChannelKind::Ssh { .. } | ChannelKind::Panel => {
+                ChannelKind::Ssh { .. } | ChannelKind::Panel | ChannelKind::Rnsh { .. } => {
                     let mut ring = self.from_session.lock();
                     let n = core::cmp::min(RING_CAP.saturating_sub(ring.len()), buf.len());
                     ring.extend(buf[..n].iter().copied());
@@ -176,7 +183,7 @@ impl SessionChannel {
                 }
                 Ok(buf.len())
             }
-            ChannelKind::Panel | ChannelKind::Ssh { .. } => {
+            ChannelKind::Panel | ChannelKind::Ssh { .. } | ChannelKind::Rnsh { .. } => {
                 let mut ring = self.from_session.lock();
                 let mut taken = 0usize;
                 for (body, nl) in onlcr_chunks(buf) {
@@ -223,7 +230,9 @@ impl SessionChannel {
                 }
                 got
             }
-            ChannelKind::Panel | ChannelKind::Ssh { .. } => pop(&self.to_session, buf),
+            ChannelKind::Panel | ChannelKind::Ssh { .. } | ChannelKind::Rnsh { .. } => {
+                pop(&self.to_session, buf)
+            }
         };
         if n == 0 {
             return Err(KError::WouldBlock);
@@ -357,7 +366,7 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         // id rather than a fresh one per connection, because connecting a
         // keyboard is not a login event.
         ChannelKind::Panel => PANEL_SESSION,
-        ChannelKind::Ssh { .. } => NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        ChannelKind::Ssh { .. } | ChannelKind::Rnsh { .. } => NEXT_ID.fetch_add(1, Ordering::Relaxed),
     };
     let chan = Arc::new(SessionChannel {
         id,
@@ -454,6 +463,7 @@ pub fn list_sessions() -> Vec<(SessionId, String, &'static str, bool)> {
             // names a seat rather than the way it names a remote terminal.
             ChannelKind::Panel => "seat0",
             ChannelKind::Ssh { .. } => "pts/0",
+            ChannelKind::Rnsh { .. } => "rnsh",
         };
         out.push((id, user, kind_str, chan.is_open()));
     }

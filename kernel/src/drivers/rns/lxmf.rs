@@ -1058,6 +1058,19 @@ pub fn reply_last(text: &str) -> KResult<usize> {
 
 /// Announces the delivery destination so clients can find it.
 pub fn announce() -> KResult<()> {
+    let bytes = announce_bytes()?;
+    super::transport::send_raw(bytes)?;
+    ANNOUNCED.fetch_add(1, Ordering::Relaxed);
+    println!("[lxmf] delivery destination announced");
+    Ok(())
+}
+
+/// The announce packet for the delivery destination, built but not sent.
+///
+/// Separate from `announce` so that the path-request handler can answer with the
+/// announce for whichever destination was asked about without also counting a
+/// transmission it did not make.
+pub fn announce_bytes() -> KResult<Vec<u8>> {
     if super::wall_secs_pub() < 1_577_836_800 {
         return Err(KError::WouldBlock);
     }
@@ -1078,11 +1091,7 @@ pub fn announce() -> KResult<()> {
         e.finish()
     };
 
-    let bytes = super::announce_for(APP_NAME, ASPECTS, Some(&app_data)).map_err(|_| KError::IoError)?;
-    super::transport::send_raw(bytes)?;
-    ANNOUNCED.fetch_add(1, Ordering::Relaxed);
-    println!("[lxmf] delivery destination announced");
-    Ok(())
+    super::announce_for(APP_NAME, ASPECTS, Some(&app_data)).map_err(|_| KError::IoError)
 }
 
 /// `true` if the delivery destination has been announced at least once.

@@ -2639,3 +2639,38 @@ No defect from this cycle remains open, and the node now survives a reboot witho
 - User Test: PASS
 
 ---
+
+## 82 COMMIT Unreleased 2026-12-12T10:41:40-07:00
+
+#### Coming From:
+
+Unreleased bf6c288
+
+#### Purpose:
+
+Make the `rnsh` remote-shell client usable against this node by implementing the side of Reticulum's Channel protocol it needs, and fix the peer-key regression that entry 81's own persistence change introduced.
+
+#### Outcome:
+
+`rnsh` works from the operator's terminal and was accepted. The blocker was not configuration: the client installs with RNS 1.5.7 and derives its address from app name `rnsh`, so it was asking for `6cddf55309935ac98d74a69f77d9e702`, an address nothing announced and no link request was answered for. What it needed was Reticulum's **Channel**, a reliable ordered bidirectional message stream on top of a Link that this kernel did not have. The new `kernel/src/drivers/rns/rnsh.rs` is the server half: it registers the `rnsh` destination, accepts link requests addressed to it, and implements the envelope framing (`>u16 msgtype, >u16 sequence, >u16 length`, carried as a link DATA packet with context `0x0E`), the receive window with out-of-order holding, the send window with delivery proofs and retransmission, and the rnsh message set -- VersionInfo, ExecuteCommand, StreamData, CommandExited, Error and Noop -- against `RNS/Utilities/rnsh/protocol.py`. A command runs in its own task on a session channel exactly as the SSH channel does, because running it inside the net task would take wi-fi and SSH down with it; a new `ChannelKind::Rnsh` carries that session's bytes, and `kernel/src/session.rs` gained the arms for it. Getting there took three defects that the hardware found and reading would not have. The first was structural: `DestinationName::new` hashes `"app.aspects"`, so an application with no aspects needs `SHA256("rnsh")[:10]` as its name hash rather than an empty aspect, which hashes `"rnsh."` and yields an address no client would use; `address_with_name` and `announce_with_name` exist for that. The second was that channel packets were sent twice, because `flush_one` queued a packet and also returned it to a caller that queued everything it received, so the peer saw a duplicate sequence and declared the channel broken. The third was that inbound channel packets were never proved: a Channel packet holds its window slot until the sender sees a delivery proof, so the client retried five times, tore the link down and showed nothing, while the node had quietly run the command three times -- the fix is a `delivery_proof` on that context, and the client's failure mode is recorded because it presents as a silent node rather than as a protocol error. A fourth defect was in how output was read: the shell's bytes land in the session's output ring and `read` drains the input ring, so the drain looked like a command that printed nothing until it used `take_output`. The regression is the more serious finding. Entry 81 persisted peer keys but `save_peer_keys` could run before `load_peer_keys`, so the first announce after a boot wrote a record holding only the peers heard since that boot and overwrote the stored table -- the exact failure the mechanism was added to prevent, and it surfaced during this cycle as Sideband pings going unanswered. Both `remember_peer_key` and `save_peer_keys` now load first. Verified on the board: `rnsh <dest> -- uname -a` printed the kernel's own uname line, `ls /` printed the root listing, `cat /proc/net/rns` returned 71 lines so multi-packet output and windowing hold, `echo hello | tr a-z A-Z` returned `HELLO` so the shell pipeline path is intact, `rnsh -m ... -- nosuchcommand` exited 127 and `-- true` exited 0 so the remote status reaches the caller, and an interactive request under a pty printed the deliberate refusal `this node has no PTY`. Counters after eleven sessions read 11 links, 9 commands, 9 exits, zero malformed envelopes and zero retransmissions, and every session cleaned up. The peer-key fix was verified by announcing a second identity, rebooting, and receiving `pong` from the Sideband identity that had not announced. LXMF, telemetry and the allow list were re-tested on the final image and still answer. Four limits are deliberate and recorded rather than hidden: there is no PTY, so no interactive shell; stdin is accepted and discarded; stdout and stderr merge into one ring because a session has one output ring; and the command runs as root, so the allow list decides who may ask and not what runs, which should be settled before this is exposed beyond a LAN. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, with no new warnings and 468 of 468 host tests; the image is 2534224 bytes, 60.42 percent of the 4 MB slot, sha256 `1008fb48ec43910082558c7702793c20caad13e57ad5b9298c3f8e2722c1aa52`, flashed by espflash 3.3.0 at 0x20000 to `/dev/ttyACM0`. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 81 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-two entries against the hundred allowed.
+
+#### Next Steps:
+
+The interactive case is now the only structural gap on the remote-shell path, and it is a scheduler problem rather than a protocol one: `rnsh` without a command asks for a terminal, and this kernel has no PTY, so the honest next step is either a PTY built on the session channel or a decision that line-oriented execution is the intended shape. Stdin is discarded for the same reason and would follow the PTY. Two smaller items belong with the protocol as it stands: stdout and stderr are merged because a session has one output ring, which a second ring per session would fix, and commands run as root, so the uid an allow entry carries is still reported but not enforced -- that enforcement has to be written at the call site before a privileged verb exists to protect. Beyond `rnsh` the queue is unchanged from entry 81: `pwm disable` should be reproduced before it gets a cycle because the current `disable_channel` has no panic and bounds-checks first, then the 32-byte key ring in `kernel/src/drivers/att.rs` that drops keystrokes silently, the BLE and ATT counters reachable only by ioctl rather than through `/proc/net/rns`, the panel banner that asserts `ready` as literal text, the parked LEDC backlight, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, no line editor, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential in history at `a5d0161`. The NVS map is now sectors 0 to 4 in use with sector 5 free, which should be written into `.ai/core-reference.md` before another record needs one. The console goes silent after a flash until `espflash reset` is issued, and the port alternates between `/dev/ttyACM0` and `/dev/ttyACM1`.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/link.rs
+- kernel/src/drivers/rns/lxmf.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/rnsh.rs
+- kernel/src/drivers/rns/transport.rs
+- kernel/src/session.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

@@ -77,6 +77,8 @@ const CONTEXT_LINKCLOSE: u8 = 0xFC;
 /// A peer naming itself on a link. LXMF sends this immediately after it wires
 /// its reply callback, so it marks the moment a reply becomes receivable.
 const CONTEXT_LINKIDENTIFY: u8 = 0xFB;
+/// Reticulum's Channel context. See `super::rnsh`.
+const CONTEXT_CHANNEL: u8 = 0x0E;
 const CONTEXT_LRPROOF: u8 = 0xFF;
 
 const HASH_LEN: usize = 16;
@@ -417,7 +419,14 @@ pub fn handle_request(raw: &[u8], payload: &[u8], dest: &[u8; HASH_LEN]) -> Opti
         hex(&link_id),
         mtu
     );
-    let _ = dest;
+
+    // A link to the `rnsh` destination is a remote-command session. The session
+    // is created here rather than on the first channel packet so that a client
+    // that opens a link and then says nothing still has somewhere for its
+    // version message to land.
+    if super::rnsh::is_our_destination(dest) {
+        super::rnsh::link_opened(&link_id);
+    }
 
     Some(pkt)
 }
@@ -434,6 +443,23 @@ fn packet_hashable(raw: &[u8]) -> Vec<u8> {
     v.push(raw[0] & 0x0F);
     v.extend_from_slice(&raw[2..]);
     v
+}
+
+/// The hash a delivery proof is made over: the flags byte with its header type
+/// cleared, then the hops byte and everything after it. A peer signs this same
+/// value for the packets it receives from us, so a proof we accept and a proof we
+/// send agree by construction.
+pub fn packet_hash(raw: &[u8]) -> [u8; 32] {
+    super::transport::full_hash_pub(&packet_hashable(raw))
+}
+
+/// Tells a link's peer that this node is done with it.
+pub fn close_link(link_id: &[u8; HASH_LEN]) {
+    let mut t = LINKS.lock();
+    if let Some(l) = t.links.iter_mut().find(|l| l.valid && l.link_id == *link_id) {
+        l.status = LinkStatus::Closed;
+        l.valid = false;
+    }
 }
 
 /// A delivery proof: PROOF, context NONE, addressed to the link id, carrying the
@@ -493,11 +519,14 @@ pub fn handle_link_packet(
     }
 
     if context == CONTEXT_LINKCLOSE {
-        let mut t = LINKS.lock();
-        if let Some(l) = t.links.iter_mut().find(|l| l.valid && l.link_id == *dest) {
-            l.status = LinkStatus::Closed;
-            l.valid = false;
+        {
+            let mut t = LINKS.lock();
+            if let Some(l) = t.links.iter_mut().find(|l| l.valid && l.link_id == *dest) {
+                l.status = LinkStatus::Closed;
+                l.valid = false;
+            }
         }
+        super::rnsh::link_closed(dest);
         println!("[rns] link {} closed by peer", hex(dest));
         return None;
     }
@@ -513,6 +542,30 @@ pub fn handle_link_packet(
     };
 
     touch_rx(dest);
+
+    // Reticulum's Channel. `rnsh` is built on it, and it is the one context that
+    // carries a framed, ordered message stream rather than one payload.
+    //
+    // The proof is not optional here. A Channel packet keeps its window slot
+    // until the sender sees a delivery proof, so a peer whose packets are never
+    // proved retries five times and then tears the link down -- which is exactly
+    // what happened before this line existed: the node ran the command three
+    // times and the client reported "retry count exceeded" and never showed the
+    // output.
+    if context == CONTEXT_CHANNEL {
+        {
+            let mut t = LINKS.lock();
+            t.bytes_in = t.bytes_in.saturating_add(plaintext.len() as u32);
+            if let Some(l) = t.links.iter_mut().find(|l| l.valid && l.link_id == *dest) {
+                l.data_in = l.data_in.saturating_add(1);
+            }
+        }
+        if let Some(p) = delivery_proof(raw, dest) {
+            super::transport::send_raw(p).ok();
+        }
+        super::rnsh::handle_channel(dest, &plaintext);
+        return None;
+    }
 
     match context {
         // The initiator reports its measured RTT immediately after the link
@@ -589,6 +642,17 @@ pub fn is_link(dest: &[u8; HASH_LEN]) -> bool {
 /// and sent without ever announcing: the link key is already agreed, so no
 /// identity public key is needed to answer.
 pub fn send_encrypted(link_id: &[u8; HASH_LEN], plaintext: &[u8]) -> Option<Vec<u8>> {
+    send_encrypted_ctx(link_id, 0x00, plaintext)
+}
+
+/// As `send_encrypted`, but with an explicit link context.
+///
+/// The context byte is what tells the peer's link layer where a payload belongs.
+/// `0x00` is application data, which is what LXMF uses; `0x0E` is Reticulum's
+/// Channel, which is what `rnsh` speaks. Sending channel data under `0x00`
+/// arrives intact and is discarded, because the peer routes it to the LXMF
+/// handler instead of the channel.
+pub fn send_encrypted_ctx(link_id: &[u8; HASH_LEN], context: u8, plaintext: &[u8]) -> Option<Vec<u8>> {
     let key = {
         let t = LINKS.lock();
         let e = t
@@ -609,7 +673,7 @@ pub fn send_encrypted(link_id: &[u8; HASH_LEN], plaintext: &[u8]) -> Option<Vec<
     pkt.push(flags);
     pkt.push(0);
     pkt.extend_from_slice(link_id);
-    pkt.push(0x00); // context NONE: application data, encrypted
+    pkt.push(context);
     pkt.extend_from_slice(&token);
 
     {

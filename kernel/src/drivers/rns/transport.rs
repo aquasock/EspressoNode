@@ -582,6 +582,10 @@ fn load_peer_keys() {
 /// Writes the live table to flash. Takes a snapshot under the lock and does the
 /// erase and write with no lock held, for the reason in `API-001`.
 fn save_peer_keys() {
+    // Same reason as in `remember_peer_key`: a save must never be the first thing
+    // that touches the table, or it writes an empty record over a good one.
+    load_peer_keys();
+
     let mut rec = alloc::vec![0u8; PEER_REC_HDR + PEER_KEY_LEN * PEER_REC_LEN + 4];
     let count = {
         let st = STATE.lock();
@@ -634,6 +638,17 @@ fn remember_peer_key(raw: &[u8], payload_off: usize, destination: &[u8; HASH_LEN
         Err(_) => return,
     };
     let dest = *destination;
+
+    // Merge what flash holds into the live table before touching it.
+    //
+    // Without this, the first announce after a boot writes a record containing
+    // only the peers heard since that boot: `flush_peer_keys` runs in `pump`
+    // whether or not anything has been loaded, so the save that follows a single
+    // announce overwrote the stored table with the live one and silently dropped
+    // every key learned before the reboot. The symptom was an allowlisted client
+    // going quiet after a restart even though its key had been persisted, which
+    // is exactly what this mechanism was added to prevent.
+    load_peer_keys();
 
     // One lock, one scope, and the dirty flag set after it is released. The
     // flag is a store of `changed` rather than a `drop` in each arm because a
@@ -766,6 +781,10 @@ pub fn pump() {
         queue_tx(pkt);
     }
 
+    for pkt in super::rnsh::pump() {
+        queue_tx(pkt);
+    }
+
     // Persist any peer key learned since the last pass. Here rather than in the
     // announce handler because this is outside every lock and a flash erase is
     // tens of milliseconds; `API-001` is the rule and this is the reason.
@@ -809,10 +828,18 @@ fn handle_inbound(b: &[u8], now: u32) -> Option<Vec<u8>> {
     // PROOF with the link id in the destination field, where a destination hash
     // would normally be.
     if super::link::is_link(&hdr.destination) {
-        // Proofs on a link answer packets we sent. This node does not request
-        // proofs, so they are ignored rather than fed to the payload decryptor,
-        // where they would count as decryption failures and bury real ones.
+        // Proofs on a link answer packets we sent. LXMF does not ask for proofs,
+        // so for a long time these were dropped wholesale; a Channel does, because
+        // an unproved packet keeps its window slot and is retransmitted until the
+        // peer gives up on the link. The payload is the proven packet's hash and
+        // the peer's signature over it.
         if hdr.packet_type == TYPE_PROOF {
+            let payload = &b[hdr.payload_off..];
+            if payload.len() >= 32 {
+                let mut h = [0u8; 32];
+                h.copy_from_slice(&payload[..32]);
+                super::rnsh::note_proof(&hdr.destination, &h);
+            }
             return None;
         }
         let payload = &b[hdr.payload_off..];
@@ -870,7 +897,10 @@ fn handle_inbound(b: &[u8], now: u32) -> Option<Vec<u8>> {
             // A client opens a link to whichever destination it is talking to:
             // the node itself, or its lxmf.delivery address. Both are ours, so
             // both must answer.
-            if hdr.destination == own_destination() || super::lxmf::is_our_delivery(&hdr.destination) {
+            if hdr.destination == own_destination()
+                || super::lxmf::is_our_delivery(&hdr.destination)
+                || super::rnsh::is_our_destination(&hdr.destination)
+            {
                 let payload = &b[hdr.payload_off..];
                 return super::link::handle_request(b, payload, &hdr.destination);
             }
@@ -910,6 +940,14 @@ fn handle_path_request(b: &[u8], hdr: &Header, _now: u32) {
     // quiet because the periodic timer has not elapsed.
     if wanted == own_destination() {
         let _ = announce_now();
+    } else if super::rnsh::is_our_destination(&wanted) || super::lxmf::is_our_delivery(&wanted) {
+        // A client that already knows this node's identity asks for the path to
+        // one of its other destinations. Answering here is what makes the first
+        // `rnsh` to a node that has not announced that destination yet work
+        // instead of waiting out the announce interval.
+        if let Ok(bytes) = super::announce_for_destination(&wanted) {
+            queue_tx(bytes);
+        }
     }
 }
 
