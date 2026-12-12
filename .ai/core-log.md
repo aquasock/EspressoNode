@@ -2765,3 +2765,35 @@ Input routing is the next decision on this path and it is a design choice rather
 - User Test: PASS
 
 ---
+
+## 86 COMMIT Unreleased 2026-12-12T12:55:22-07:00
+
+#### Coming From:
+
+Unreleased 461785f
+
+#### Purpose:
+
+Make the arrow keys work on the panel console, which also makes the shell's existing command history reachable for the first time.
+
+#### Outcome:
+
+The arrow keys work on the glass and the operator accepted them, and the premise that prompted the cycle was wrong in a way worth recording. Command history already existed and was working: `userland/apps/src/bin/sh.rs` keeps twelve entries in memory plus `/root/.sh_history` on flash, and the board held 1134 lines and 13843 bytes of it from this session's typing. What was missing was the way to reach it. `hid_to_ascii` in `kernel/src/drivers/att.rs` returns `None` for HID keyboard-page usages 0x4F to 0x52 -- right, left, down and up -- so every arrow keycode was dropped before it reached the key ring, and the shell's line editor, which has understood `ESC [ A` through `ESC [ D` for recall, cursor movement and the return to a draft, never received one. The arrows were not merely slow or mis-mapped; they produced nothing at all, and the same was true of left and right, which had never been exercised. A new `hid_escape` table maps the four usages to the standard cursor sequences and is consulted before the character table, `push_bytes` pushes a sequence whole or not at all so a consumer cannot take the `ESC` without the bytes behind it, and the panel now drains what is queued and forwards it in one `push_input` call instead of one character per loop iteration -- otherwise the loop could yield between the `ESC` and the `[`, and the shell gives up on a partial sequence after 20 ms per byte and draws the bracket as text. A fifth counter, `hid_keys_escaped`, makes an arrow that arrives but goes nowhere distinguishable from one that never arrived, which is exactly the ambiguity that made this take a cycle to find. Both halves were verified separately on hardware, since the receiving half does not need Bluetooth: the serial console runs the same userland `sh`, so a genuine `ESC [ A` sent down the wire redrew the prompt as the previous command followed by `ESC [ K`, and Enter re-ran it, printing `ARROW-MARKER` a second time. The mapping is covered by five new host tests in `tools/tests/logic_tests.py` beside the existing ports: the four usages map, the neighbouring usages 0x49 to 0x4E and 0x53 do not, a sequence arrives whole, a sequence that does not fit is refused without leaving a partial tail, and the ring is unaffected by a sequence that was accepted. The suite is 480 of 480 where it was 475. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2535760 bytes, 60.46 percent of the 4 MB slot, sha256 `e2f3fddd36da19d1cdd573bf4bcbf3bb194bafbd7ad389132390d674b391168a`, flashed at 0x20000 and confirmed on the board by reading `ble att` and `ble panel` after the reset. One limit is unchanged and now matters more: history is twelve entries, so a recalled line survives a dozen commands and no more, and the file on flash grows without a ceiling. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 85 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-six entries against the hundred allowed.
+
+#### Next Steps:
+
+History depth is the obvious follow-on now that it is reachable: twelve entries is a round number rather than a useful one, and `/root/.sh_history` has no ceiling at all, so the work is a chosen limit on both and a trim when the file is rewritten, on the card if one is fitted and in ramfs otherwise. The keys the escape table still omits are worth a decision rather than a default: Home, End, Delete, Page Up and Page Down (usages 0x4A, 0x4D, 0x4C, 0x4B and 0x4E) are read by no editor here and are dropped, and Tab is sent as a bare `0x09` with no completion behind it. Everything else is unchanged from entry 85: the panel and `BLE_KEY_READ` competing for one key queue, the PTY question and the line-oriented shell it leaves the panel with, `rnsh` discarding stdin and merging stdout with stderr, the uid on an allow entry being reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/drivers/att.rs
+- kernel/src/drivers/panelterm.rs
+- tools/tests/logic_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

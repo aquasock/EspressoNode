@@ -188,11 +188,12 @@ pub fn render() -> alloc::string::String {
     // The key ring, which had no line here at all: a full ring dropped
     // keystrokes and nothing anywhere said so.
     out.push_str(&alloc::format!(
-        "hid_keys_pending: {}\nhid_keys_taken: {}\nhid_keys_dropped: {}\nhid_key_ring: {}\n",
+        "hid_keys_pending: {}\nhid_keys_taken: {}\nhid_keys_dropped: {}\nhid_key_ring: {}\nhid_keys_escaped: {}\n",
         keys_pending(),
         keys_taken(),
         key_drops(),
         KEY_RING,
+        escapes(),
     ));
     // Raw last notification, so the layout can be confirmed by eye.
     let n = LAST_NTF_LEN.load(Ordering::Relaxed) as usize;
@@ -580,6 +581,10 @@ static KEYS: Mutex<KeyRing> = Mutex::new(KeyRing::new());
 static KEY_DROPS: AtomicU32 = AtomicU32::new(0);
 /// Keystrokes handed to a consumer.
 static KEY_TAKEN: AtomicU32 = AtomicU32::new(0);
+/// Keys decoded into an escape sequence rather than a character, so an arrow
+/// that arrives but is dropped downstream can be told apart from one that never
+/// arrived at all.
+static ESCAPES: AtomicU32 = AtomicU32::new(0);
 
 fn note_report(payload: &[u8]) {
     if payload.len() < 8 {
@@ -595,7 +600,10 @@ fn note_report(payload: &[u8]) {
         }
         // Only presses are queued. A release contributes nothing to a line
         // editor that has no notion of holding a key down.
-        if let Some(c) = hid_to_ascii(k, mods) {
+        if let Some(seq) = hid_escape(k) {
+            push_bytes(seq);
+            ESCAPES.fetch_add(1, Ordering::Relaxed);
+        } else if let Some(c) = hid_to_ascii(k, mods) {
             push_char(c);
         }
     }
@@ -603,18 +611,35 @@ fn note_report(payload: &[u8]) {
 }
 
 fn push_char(c: u8) {
+    push_bytes(&[c]);
+}
+
+/// Pushes several bytes as one unit.
+///
+/// Atomic on purpose, and that is what makes arrow keys work. A key that carries
+/// an escape sequence is three bytes, and the shell reads them as three
+/// characters with a 20 ms window per byte; if the ring let a consumer take the
+/// `ESC` before the rest arrived, the shell would see a bare escape, time out
+/// and swallow the following bytes as ordinary text. Whole-or-nothing keeps the
+/// sequence contiguous for whoever reads it next.
+fn push_bytes(seq: &[u8]) {
+    if seq.is_empty() {
+        return;
+    }
     let mut q = KEYS.lock();
-    if q.len() >= KEY_RING {
+    if q.len() + seq.len() > KEY_RING {
         // Full. Drop rather than block the net task -- but count it. This is the
         // line whose absence made a lost keystroke invisible: the only evidence
         // was a character that never appeared.
         drop(q);
-        KEY_DROPS.fetch_add(1, Ordering::Relaxed);
+        KEY_DROPS.fetch_add(seq.len() as u32, Ordering::Relaxed);
         return;
     }
-    let slot = (q.head % KEY_RING as u32) as usize;
-    q.buf[slot] = c;
-    q.head = q.head.wrapping_add(1);
+    for &c in seq {
+        let slot = (q.head % KEY_RING as u32) as usize;
+        q.buf[slot] = c;
+        q.head = q.head.wrapping_add(1);
+    }
 }
 
 /// Pops one decoded character, if any.
@@ -644,6 +669,35 @@ pub fn key_drops() -> u32 {
 /// Characters handed to a consumer, since boot.
 pub fn keys_taken() -> u32 {
     KEY_TAKEN.load(Ordering::Relaxed)
+}
+
+/// Keys decoded as escape sequences, since boot.
+pub fn escapes() -> u32 {
+    ESCAPES.load(Ordering::Relaxed)
+}
+
+/// Keys whose meaning is an ANSI escape sequence rather than a character.
+///
+/// The arrows were absent from this driver entirely, which is why they did
+/// nothing on the glass: `hid_to_ascii` returns `None` for usage 0x4F to 0x52,
+/// so the keycode was dropped before it reached the ring. The shell's line
+/// editor has understood `ESC [ A` through `ESC [ D` all along -- it is how
+/// history recall, cursor movement and the down arrow back to the draft are
+/// implemented in `userland/apps/src/bin/sh.rs` -- and nothing ever sent them
+/// (core-log entry 86).
+///
+/// Usages are HID keyboard page 0x07: 0x4F right, 0x50 left, 0x51 down, 0x52 up.
+/// The mapping is to the standard cursor sequences and not to the application
+/// ones, because the shell matches the standard form and a terminal in cursor
+/// mode would send the other.
+fn hid_escape(code: u8) -> Option<&'static [u8]> {
+    Some(match code {
+        0x52 => b"\x1b[A", // up
+        0x51 => b"\x1b[B", // down
+        0x4F => b"\x1b[C", // right
+        0x50 => b"\x1b[D", // left
+        _ => return None,
+    })
 }
 
 /// Maps a boot-protocol keycode to ASCII, honouring shift.

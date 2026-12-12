@@ -661,6 +661,18 @@ class RamFs:
 KEY_RING = 128
 U32 = 1 << 32
 
+# Espeja hid_escape() en att.rs. Usos HID pagina 0x07.
+HID_ESC = {
+    0x52: b"\x1b[A",  # arriba
+    0x51: b"\x1b[B",  # abajo
+    0x4F: b"\x1b[C",  # derecha
+    0x50: b"\x1b[D",  # izquierda
+}
+
+
+def hid_escape(code):
+    return HID_ESC.get(code)
+
 
 class KeyRing:
     """Replica de drivers::att::{KeyRing, push_char, read_char}."""
@@ -677,11 +689,19 @@ class KeyRing:
         return (self.head - self.tail) % U32
 
     def push(self, c):
-        if self.len() >= self.cap:
-            self.dropped += 1
+        return self.push_bytes(bytes([c]))
+
+    def push_bytes(self, seq):
+        """Todo o nada: una secuencia de escape no puede partirse."""
+        seq = bytes(seq)
+        if not seq:
+            return True
+        if self.len() + len(seq) > self.cap:
+            self.dropped += len(seq)
             return False
-        self.buf[self.head % self.cap] = c
-        self.head = (self.head + 1) % U32
+        for c in seq:
+            self.buf[self.head % self.cap] = c
+            self.head = (self.head + 1) % U32
         return True
 
     def pop(self):
@@ -3336,6 +3356,44 @@ class TestKeyRing(unittest.TestCase):
         self.assertEqual(r.pop(), ord("k"))
         self.assertIsNone(r.pop(), "la segunda lectura no puede devolver la misma tecla")
         self.assertEqual(r.taken, 1)
+
+
+class TestArrowKeys(unittest.TestCase):
+    """Las flechas: usos HID 0x4F..0x52 deben dar una secuencia ANSI."""
+
+    def test_las_cuatro_flechas_mapean(self):
+        self.assertEqual(hid_escape(0x52), b"\x1b[A")  # arriba
+        self.assertEqual(hid_escape(0x51), b"\x1b[B")  # abajo
+        self.assertEqual(hid_escape(0x4F), b"\x1b[C")  # derecha
+        self.assertEqual(hid_escape(0x50), b"\x1b[D")  # izquierda
+
+    def test_los_usos_vecinos_no_mapean(self):
+        """0x49 insert, 0x4A home, 0x4B page-up, 0x4C delete, 0x4D end, 0x4E pgdn."""
+        for code in (0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x53):
+            self.assertIsNone(hid_escape(code), f"0x{code:02x} no debe mapear")
+
+    def test_la_secuencia_llega_entera(self):
+        """Todo o nada: el anillo no puede entregar el ESC sin el resto."""
+        r = KeyRing()
+        self.assertTrue(r.push_bytes(hid_escape(0x52)))
+        self.assertEqual(r.pending(), 3)
+        self.assertEqual(bytes([r.pop(), r.pop(), r.pop()]), b"\x1b[A")
+
+    def test_la_secuencia_no_cabe_si_no_hay_sitio(self):
+        r = KeyRing()
+        for _ in range(KEY_RING - 1):
+            r.push(ord("x"))
+        self.assertFalse(r.push_bytes(hid_escape(0x52)),
+                         "quedan 1 byte libre: la secuencia de 3 no cabe")
+        self.assertEqual(r.pending(), KEY_RING - 1, "un rechazo no deja cola parcial")
+        self.assertEqual(r.dropped, 3)
+
+    def test_el_anillo_queda_intacto_tras_la_secuencia(self):
+        r = KeyRing()
+        r.push_bytes(b"ab")
+        r.push_bytes(hid_escape(0x50))
+        r.push_bytes(b"z")
+        self.assertEqual(bytes([r.pop() for _ in range(6)]), b"ab\x1b[Dz")
 
 
 if __name__ == "__main__":

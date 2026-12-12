@@ -294,13 +294,33 @@ fn panel_task(arg: usize) {
             busy = true;
         }
 
-        // Input: move decoded keys into the session. One per iteration keeps the
-        // loop responsive; a burst is drained over several passes.
-        if let Some(c) = crate::drivers::att::read_char() {
-            if chan.push_input(&[c]) > 0 {
-                KEYS_TAKEN.fetch_add(1, Ordering::Relaxed);
-            } else {
-                KEYS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        // Input: move decoded keys into the session.
+        //
+        // A burst rather than one byte per pass. The reason is arrow keys: they
+        // arrive as `ESC [ A`, and the shell reads the three bytes with a 20 ms
+        // window between them. Handing over one byte per iteration let the loop
+        // yield between the `ESC` and the `[`, after which the shell gave up on
+        // the sequence and drew the bracket as a character. Draining what is
+        // queued and pushing it in one call keeps a sequence together; the cap
+        // only bounds a single pass so a paste cannot starve the redraw.
+        let mut keys = [0u8; 32];
+        let mut n = 0usize;
+        while n < keys.len() {
+            match crate::drivers::att::read_char() {
+                Some(c) => {
+                    keys[n] = c;
+                    n += 1;
+                }
+                None => break,
+            }
+        }
+        if n > 0 {
+            let pushed = chan.push_input(&keys[..n]);
+            if pushed > 0 {
+                KEYS_TAKEN.fetch_add(pushed as u32, Ordering::Relaxed);
+            }
+            if pushed < n {
+                KEYS_DROPPED.fetch_add((n - pushed) as u32, Ordering::Relaxed);
             }
             busy = true;
         }
