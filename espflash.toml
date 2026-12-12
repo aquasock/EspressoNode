@@ -2,9 +2,22 @@ partition_table = "partitions.csv"
 
 [connection]
 
+# Both consoles this board exposes, so `cargo espflash` finds the port without
+# `--port` whichever one is plugged in.
+#
+# 1a86:55d3 is the on-board CH343 USB-to-UART bridge (UART0). 303a:1001 is the
+# ESP32-S3's native USB-Serial-JTAG peripheral on GPIO19/20, which is what this
+# board enumerates as when the native USB port is used. Neither is in espflash's
+# own KNOWN_DEVICES, which carries only CP210x and CH340, so both must be named
+# here -- omitting the JTAG one makes espflash fall through to an interactive
+# port prompt instead of recognising the board.
 [[usb_device]]
 vid = "1a86"
 pid = "55d3"
+
+[[usb_device]]
+vid = "303a"
+pid = "1001"
 
 [flash]
 size = "16MB"

@@ -2253,3 +2253,33 @@ The interaction loop is closed and the next agent should treat the terminal as l
 - User Test: PASS
 
 ---
+
+## 70 COMMIT Unreleased 2026-12-11T23:58:41-07:00
+
+#### Coming From:
+
+Unreleased 41e4019
+
+#### Purpose:
+
+Teach `espflash.toml` about the USB identity this board actually enumerates as, so `cargo espflash` finds the port without an explicit `--port`.
+
+#### Outcome:
+
+The board presents as `303a:1001`, the ESP32-S3's native USB-Serial-JTAG peripheral, while `espflash.toml` named only `1a86:55d3`, the CH343 bridge. Reading espflash 3.3.0's own source settled why that mattered: `usb_device` is a `Vec<UsbDevice>` matched by exact `vid == vid && pid == pid` equality and chained with a built-in `KNOWN_DEVICES` list that carries only CP210x and CH340, so neither identity was known and the single configured entry covered only one of the board's two ports. The fix names both rather than replacing one with the other, because the CH343 entry is what makes the UART port work and swapping it would trade one blind port for another. Verification was measured instead of inferred: `espflash board-info` with no `--port` reported `Serial port: '/dev/ttyACM0'`, `esp32s3 (revision v0.2)`, `16MB`, `MAC 7c:0c:5f:4a:2b:94`, and an A/B run of the unchanged config copied into a scratch directory failed with `espflash::dialoguer_error: IO error: not a terminal`, which is espflash falling through to an interactive port prompt because it recognised nothing. So the added entry is what moved the tool from "no idea which port" to "this port". One behaviour is worth recording because it cost time and will cost it again: `espflash board-info` leaves the board in a state where the console is silent, and neither clearing nor asserting DTR brought it back, while the chip itself answered normally to espflash and to esptool; a hard reset restored a clean boot with the shell prompt, the SSH host key loaded from NVS at `0x0000_A000`, and a DHCP address of `10.10.0.32`, after which `uptime` and `ble conn` both responded and the keyboard reconnected by itself at handle `0x0001`. One earlier capture during that recovery showed a register dump, but the following boot was clean and the fault did not recur, so it is noted and not explained. Two limits on the claim being made: there is no `lsusb` capture from before the cable was changed, so this records what the board enumerates as now rather than asserting the cable caused the change, and the README still describes the console as UART0 over the CH343 with the `uart` feature when `kernel/Cargo.toml` sets `esp-println` to `jtag-serial`, which is a separate documentation inaccuracy left alone here. No source was compiled, nothing was flashed, and the operator has not yet run the tool, so all three status stages are not applicable to this cycle. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 69 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds seventy entries against the hundred allowed.
+
+#### Next Steps:
+
+`cargo espflash flash` should now locate the board on either port without `--port`, and the operator should confirm that directly since the tool has not been run by them and its success is the only test that closes this cycle. Two follow-ons belong to whoever picks this up. The README's console paragraph is wrong for this fork and should be corrected in its own documentation cycle, since `jtag-serial` is the transport actually compiled and a reader following the README would look for a CH343 that is not carrying the console. And the silent-console state after a flash-stub reset is a real operational nuisance distinct from any firmware fault: the chip answers espflash and esptool while the running app says nothing, so the recovery is a hard reset rather than a reflash, and that is worth writing down where the next agent will see it before concluding the image is bad. Beyond that the queue is unchanged from entry 69: the unreproducible notification difference with shallower discovery than entry 66, no line editor, the 32-byte key ring that drops silently, counters reachable through `ble hci` but not `/proc/net/rns`, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential at `a5d0161`.
+
+#### Files Modified:
+
+- espflash.toml
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---
