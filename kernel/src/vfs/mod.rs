@@ -139,23 +139,52 @@ pub fn init() -> KResult<()> {
 }
 
 pub fn cleanup_process_fds(pid: Pid) {
-    let orphan_owners: Vec<u32> = {
+    let (orphan_owners, gone): (Vec<u32>, Vec<Arc<dyn Inode>>) = {
         let mut tables = PROCESS_FD_TABLES.lock();
         let removed = match tables.remove(&pid) {
             Some(t) => t,
             None => return,
         };
         let mut out = Vec::new();
+        let mut inodes: Vec<Arc<dyn Inode>> = Vec::new();
         for slot in removed.entries.into_iter().flatten() {
             let owner = slot.lock_owner;
             if !out.contains(&owner) && !owner_still_open(&tables, owner) {
                 out.push(owner);
             }
+            inodes.push(slot.inode.clone());
         }
-        out
+        (out, inodes)
     };
     for owner in orphan_owners {
         release_flock_owner(owner);
+    }
+
+    // Tell each inode its last handle is gone, the same way `close` does.
+    //
+    // This was missing, and the omission is the kind that stays invisible until
+    // something depends on it. `close` calls `on_close` when the last reference
+    // goes, and the FAT32 driver uses that to declare its volume clean again --
+    // which it must not do between chunks of one upload, hence the deferral. A
+    // process that exited holding a file therefore never triggered it, and the
+    // volume stayed dirty until something else happened to close the same inode.
+    //
+    // The first thing to depend on this for more than a flag was the pty: a pair
+    // marks its ends open on open and closed on `on_close`, so a child that ran
+    // under a pty and exited left the pair permanently "open" and its slot
+    // unrecoverable. Four runs of the pty probe used all four slots and left
+    // `/dev/ptmx` answering ENOSPC forever. Slot reuse is the test.
+    //
+    // Called outside the lock, after the table is gone, because `on_close` may reach
+    // a driver and block on I/O.
+    for inode in gone {
+        let still = {
+            let tables = PROCESS_FD_TABLES.lock();
+            inode_open_elsewhere(&tables, &inode)
+        };
+        if !still {
+            let _ = inode.on_close();
+        }
     }
 }
 
@@ -257,6 +286,14 @@ pub fn open(path: &str, flags: OpenFlags) -> KResult<Fd> {
             create_path(path, InodeKind::File)?
         }
         Err(e) => return Err(e),
+    };
+
+    // A node that mints a new object per open replaces itself here. `/dev/ptmx` is
+    // the only such node: each open must create its own pty pair, so the inode the
+    // path resolves to is a factory and not the thing the fd will refer to.
+    let inode = match inode.open_fresh()? {
+        Some(fresh) => fresh,
+        None => inode,
     };
 
     if inode.kind() == InodeKind::Dir && flags.contains(OpenFlags::WRONLY) {

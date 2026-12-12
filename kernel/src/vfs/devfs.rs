@@ -16,7 +16,15 @@ pub trait Device: Send + Sync {
     }
 }
 
-type DevTable = Arc<Mutex<Vec<(String, Arc<dyn Device>)>>>;
+/// What `/dev` holds, one entry per name.
+///
+/// Nodes and not devices, so that `/dev/pts` can be a directory beside the
+/// character devices. A table of `Arc<dyn Device>` was enough while everything in
+/// here was flat, and the first thing that is not -- the pty directory -- cannot be
+/// expressed as one: a device has no `lookup`, so a name beneath it can never be
+/// resolved. `register` still takes a `Device` and wraps it, so nothing that
+/// already calls it had to change.
+type DevTable = Arc<Mutex<Vec<(String, Arc<dyn Inode>)>>>;
 
 pub struct DevFs {
     table: DevTable,
@@ -76,9 +84,9 @@ impl Inode for DevRoot {
     fn readdir(&self, index: usize) -> KResult<Option<DirEntry>> {
         let table = self.table.lock();
         match table.get(index) {
-            Some((name, _)) => Ok(Some(DirEntry {
+            Some((name, node)) => Ok(Some(DirEntry {
                 name: name.clone(),
-                kind: InodeKind::Device,
+                kind: node.kind(),
                 ino: (index as u64).saturating_add(1),
                 meta: None,
             })),
@@ -88,9 +96,9 @@ impl Inode for DevRoot {
 
     fn lookup(&self, name: &str) -> KResult<Arc<dyn Inode>> {
         let table = self.table.lock();
-        for (n, dev) in table.iter() {
+        for (n, node) in table.iter() {
             if n == name {
-                return Ok(Arc::new(DevNode { dev: dev.clone() }));
+                return Ok(node.clone());
             }
         }
         Err(KError::NotFound)
@@ -135,7 +143,10 @@ impl Inode for DevNode {
     }
 }
 
-pub fn register(devfs: &Arc<DevFs>, name: &str, dev: Arc<dyn Device>) -> KResult<()> {
+/// Adds a node under `/dev` by name.
+///
+/// Used for things that are not plain devices, such as the pty directory.
+pub fn register_node(devfs: &Arc<DevFs>, name: &str, node: Arc<dyn Inode>) -> KResult<()> {
     if name.len() > MAX_NAME_LEN {
         return Err(KError::NameTooLong);
     }
@@ -143,8 +154,12 @@ pub fn register(devfs: &Arc<DevFs>, name: &str, dev: Arc<dyn Device>) -> KResult
     if table.iter().any(|(n, _)| n == name) {
         return Err(KError::AlreadyExists);
     }
-    table.push((String::from(name), dev));
+    table.push((String::from(name), node));
     Ok(())
+}
+
+pub fn register(devfs: &Arc<DevFs>, name: &str, dev: Arc<dyn Device>) -> KResult<()> {
+    register_node(devfs, name, Arc::new(DevNode { dev }))
 }
 
 pub fn init() -> KResult<Arc<DevFs>> {
@@ -174,6 +189,10 @@ pub fn init() -> KResult<Arc<DevFs>> {
     register(&devfs, "random", rand_dev.clone())?;
     register(&devfs, "urandom", rand_dev)?;
     register(&devfs, "log", Arc::new(LogDevice))?;
+
+    // `/dev/ptmx` and `/dev/pts`. Registered as nodes rather than devices because
+    // `/dev/pts` is a directory, and ptmx is a factory that mints a pair per open.
+    crate::drivers::pty::init(&devfs)?;
     Ok(devfs)
 }
 

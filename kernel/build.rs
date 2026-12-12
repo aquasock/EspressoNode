@@ -21,7 +21,7 @@ const APPS: &[&str] = &[
     "mkfifo", "cmp", "sort", "uniq", "logger", "xargs",
     "cron", "watch", "strings", "mktemp", "ipcs", "timeout",
     "ed", "id", "su", "tar", "vmstat", "diff",
-    "test", "expr", "patch", "arp", "logrotate", "fbtest",
+    "test", "expr", "patch", "arp", "logrotate", "fbtest", "ptytest",
     "nc", "printenv", "comm", "nl", "fold", "split",
     "yes", "rev", "paste", "expand", "unexpand", "factor",
     "seq", "nohup", "shuf", "od", "realpath", "cksum",

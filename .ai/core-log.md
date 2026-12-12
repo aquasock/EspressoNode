@@ -2893,3 +2893,42 @@ The PTY is what remains of the terminal work, and one part of it is now cheaper 
 - User Test: PASS
 
 ---
+
+## 90 COMMIT Unreleased 2026-12-12T16:26:22-07:00
+
+#### Coming From:
+
+Unreleased 3472ddf
+
+#### Purpose:
+
+Give the kernel pseudoterminals: a master and slave pair with a line discipline on the slave, so a program can be run under a terminal instead of under pipes.
+
+#### Outcome:
+
+The terminal work is now an interface and not a set of workarounds. `/dev/ptmx` mints a fresh pair on each open and `/dev/pts/N` resolves by name, backed by four static slots each holding two byte rings, a line buffer, a geometry and two wait lists. The part that makes it a terminal rather than a pipe with extra steps is the discipline: in canonical mode the kernel consumes erase and kill-line itself, accumulates until a newline, and echoes back to whoever is typing, so the program on the slave reads finished lines and never sees a backspace. The probe is built around exactly that, because it is the one thing a pipe cannot fake -- it types `abX`, a backspace, `c` and Enter into the master and runs `/bin/head -n 1` on the slave, then checks both halves of what comes back: `abX` + BS-space-BS + `c` + CRLF is the echo the discipline produced without the program's involvement, and `abc\r\n` is what the program received. `head` has no line editor and no notion of backspace, so if `abc` comes back then the kernel removed the `X` before the program could see it. It also reports `isatty` on both ends and, honestly, `false` for `/dev/null`, and a geometry set through the slave that the master reports back, because a size only one end knows about is not a shared terminal. Four things had to change outside the driver. `devfs` held `Arc<dyn Device>` and therefore could not contain a directory, since a device has no `lookup` and a name beneath it could never resolve; it now holds `Arc<dyn Inode>` with `register` wrapping a device as before, so nothing that already called it changed. `vfs::open` gained one hook, `open_fresh`, because `/dev/ptmx` is a factory and the inode a path resolves to must not be the object the fd ends up holding -- before this `open` had no per-open step at all, which is right for a file and wrong for a multiplexer. The terminal ioctls moved to module level in `session.rs` so a program holding an fd does not have to know which kind of terminal it holds, and gained `TC_SETWINSIZE`, `TC_ISATTY` and `TC_PTSNAME`; `isatty` is a request rather than a `tcgetattr` probe because a program that only wants to know whether to colour its output does not need a termios struct to find out. Two faults found on hardware were worth more than the feature. The first: a pty read returned `EAGAIN` when the ring was empty, and `cat` treats a failed read as fatal -- it printed "read error" and exited. That is the ordinary behaviour of ordinary programs and not a bug in `cat`, so a terminal read has to wait, which is why POSIX gives one `VMIN` and `VTIME` at all; the pair now blocks on the pipe's established pattern, enqueue the tid and go Blocked while still holding the state lock so a waker cannot see the tid without also seeing it Blocked, and wakes the opposite end on write and both ends on close. The second: `cleanup_process_fds` removed a dead process's descriptor table and never called `on_close` on anything in it, so a child that exited while holding a pty left the pair permanently open and its slot unrecoverable -- four runs of the probe used all four slots and `/dev/ptmx` answered ENOSPC forever afterwards. The same omission means FAT32's volume-clean flag, which the driver defers to `on_close` precisely so it does not fire between chunks of one upload, has never fired on process exit either. Fixed by collecting the inodes, dropping the table lock, and notifying each one whose last reference is gone, the same way `close` does; verified by six consecutive runs of the probe all reusing slot 0. The probe itself was wrong twice before the kernel was, and that is worth recording rather than hiding: the first two hangs were a drain loop waiting for end of file on a pair whose other end was deliberately still open, and the fix that found it was splitting the probe into an echo-only mode that needs no child process at all, which separated a sound discipline from a broken test. Two smaller confusions cost build cycles: `AtomicU64` does not exist on this target, the same constraint that made `getuid` pack two ids into a `usize`, and `open` returns `isize` while `dup2` takes an `i32`, so the probe needed casts. The operator then ran `pytest` instead of `ptytest` and got "Error executing", which was a bad name on my part and not a fault in the system. The suite is 516 of 516 where it was 505, including eleven tests for the discipline model covering erase, kill-line, the CRLF that must not produce a blank line, raw mode passing bytes and echoing nothing, ONLCR on the program's output, and a line that overflows `MAX_CANON` being delivered cut rather than growing without bound. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2554416 bytes, 60.90 percent of the 4 MB slot, sha256 `24c23ee51632f8f28810f947ffd7cba9c233e8e37b3c48cf49f08a165c8dd5f7`, flashed at 0x20000 and confirmed by the probe on the board and by the operator on the glass. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 89 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and ninety entries against the hundred allowed.
+
+#### Next Steps:
+
+Job control is the next piece and the one that makes this a terminal a shell can run under: `^C` currently passes through as a byte rather than becoming `SIGINT` to the foreground group, the `fg_pgid` that `tcsetpgrp` stores is still read by nothing, and there is no `SIGWINCH` when a size changes. Then `sh` needs to notice that it is running under a pty and stop editing its own lines, which without the check will double-echo and re-order keystrokes against the discipline -- that check is `isatty(0)`, which now answers. With those two, `rnsh` can serve an interactive session instead of refusing at `rnsh.rs:584`, and full-screen programs become possible. Smaller and nearer: the `Ssh` arm of `winsize()` still answers zero because connecting a channel does not read the size from the pty request, and `ptytest` deserves a rename, since `pytest` collides with a well-known name and the operator typed it first. Everything else is unchanged from entry 89: the twelve-entry history and the uncapped `/root/.sh_history`, the keys the escape table still omits, Tab with no completion, the panel and `BLE_KEY_READ` competing for one key queue, `rnsh` discarding stdin and merging stdout with stderr, the uid on an allow entry reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/build.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/pty.rs
+- kernel/src/session.rs
+- kernel/src/vfs/devfs.rs
+- kernel/src/vfs/inode.rs
+- kernel/src/vfs/mod.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/ptytest.rs
+- userland/libc/src/lib.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

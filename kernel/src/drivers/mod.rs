@@ -19,6 +19,7 @@ pub mod ntp;
 pub mod panelterm;
 pub mod passwd;
 pub mod power;
+pub mod pty;
 pub mod pwm;
 pub mod rgb;
 pub mod rns;

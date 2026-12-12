@@ -1,0 +1,429 @@
+#![no_std]
+#![no_main]
+
+//! Exercises a pseudoterminal end to end.
+//!
+//! ## What it demonstrates
+//!
+//! A pty is only a pty if the *kernel* does the line editing. A pipe plus a
+//! userspace wrapper can move bytes in both directions and would look identical
+//! until you press backspace, so this probe is built around exactly that case:
+//!
+//! 1. Open `/dev/ptmx`, take the master, and ask it for its slave number.
+//! 2. Open `/dev/pts/N` and set the size from the slave side.
+//! 3. Hand the slave to `/bin/head -n 1` as its stdin, stdout and stderr.
+//! 4. Type `abX`, a backspace, `c` and Enter into the master.
+//! 5. Read the master back.
+//!
+//! The result that matters is the two things that come back:
+//!
+//! * The echo the discipline produced, which shows the terminal reacted to a
+//!   keystroke without the program being involved.
+//! * `cat`'s own output, which shows what the program *received*. `cat` has no line
+//!   editor and no idea what a backspace is. If `abc` comes back from `cat`, the
+//!   kernel removed the `X` and `cat` never saw it. That is the whole point of a
+//!   line discipline, and it cannot be faked from userland.
+//!
+//! `isatty` is checked on both ends and on a file, because a terminal that reports
+//! itself as a terminal to everything is not reporting anything.
+
+use libc::{
+    close, dup2, isatty, open, open_ptmx, ptsname, println, read, set_winsize, spawn, waitpid,
+    winsize, write, O_RDWR, O_WRONLY, Winsize,
+};
+
+/// The slave number the probe expects to be handed. Any value is valid; printing it
+/// is what makes a failure diagnosable.
+const EXPECT_TRUE: i32 = 1;
+
+fn open_slave(n: u32) -> i32 {
+    let mut path = [0u8; 32];
+    let pre = b"/dev/pts/";
+    for (i, &b) in pre.iter().enumerate() {
+        path[i] = b;
+    }
+    let mut i = pre.len();
+    if n >= 10 {
+        path[i] = b'0' + (n / 10) as u8;
+        i += 1;
+    }
+    path[i] = b'0' + (n % 10) as u8;
+    i += 1;
+    // A path on the stack is not NUL-terminated, which `open` does not need.
+    let s = match core::str::from_utf8(&path[..i]) {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    open(s, O_RDWR) as i32
+}
+
+/// Reads until end of file.
+///
+/// A pty read waits, so this returns either when the other end has closed or when
+/// `passes` reads have come back -- the bound only exists so a bug cannot wedge the
+/// probe forever.
+fn drain(fd: i32, out: &mut [u8], passes: usize) -> usize {
+    let mut n = 0usize;
+    for _ in 0..passes {
+        let mut tmp = [0u8; 64];
+        let r = read(fd, &mut tmp);
+        if r <= 0 {
+            break; // end of file, or the bound on a wedged peer
+        }
+        let take = core::cmp::min(r as usize, out.len().saturating_sub(n));
+        for k in 0..take {
+            out[n + k] = tmp[k];
+        }
+        n += take;
+        if n >= out.len() {
+            break;
+        }
+    }
+    n
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() > hay.len() {
+        return false;
+    }
+    for start in 0..=(hay.len() - needle.len()) {
+        if &hay[start..start + needle.len()] == needle {
+            return true;
+        }
+    }
+    false
+}
+
+/// One read, and no more.
+///
+/// For a probe where the other end stays open on purpose. Looping until end of file
+/// would wait for a close that is not coming -- a pty read blocks, which is the whole
+/// point of it -- and the probe would hang with the data already returned.
+fn read_once(fd: i32, out: &mut [u8]) -> usize {
+    let r = read(fd, out);
+    if r > 0 {
+        r as usize
+    } else {
+        0
+    }
+}
+
+fn dump(label: &str, buf: &[u8], n: usize) {
+    println!("{}: {} bytes", label, n);
+    let mut shown = [b'.'; 160];
+    let take = core::cmp::min(n, shown.len());
+    for i in 0..take {
+        let b = buf[i];
+        shown[i] = if b >= 0x20 && b < 0x7f { b } else { b'.' };
+    }
+    if take > 0 {
+        if let Ok(s) = core::str::from_utf8(&shown[..take]) {
+            println!("  [{}]", s);
+        }
+    }
+}
+
+/// Checks the discipline with no child process at all.
+///
+/// The full probe depends on a spawned child being scheduled, reading, and exiting;
+/// when it hangs it is not immediately obvious whether the pty or the child is at
+/// fault. This mode removes the child: open both ends, write into the master, and
+/// the echo the discipline produces comes back on the master. If this passes and the
+/// full mode hangs, the pty is sound and the fault is in the child path.
+fn probe_echo_only() -> i32 {
+    let master = open_ptmx();
+    if master < 0 {
+        println!("ptytest: cannot open /dev/ptmx");
+        return 1;
+    }
+    let n = match ptsname(master) {
+        Some(n) => n,
+        None => {
+            println!("ptytest: no slave name");
+            return 1;
+        }
+    };
+    // The slave is opened and kept open: the master's read would otherwise see end
+    // of file immediately, because a pair with nobody on the other end has no future.
+    let slave = open_slave(n);
+    if slave < 0 {
+        println!("ptytest: cannot open the slave");
+        return 1;
+    }
+
+    let w = write(master, b"abX\x7fc\n");
+    println!("ptytest: wrote {} bytes", w);
+
+    let mut buf = [0u8; 128];
+    let got = read_once(master, &mut buf);
+    dump("ptytest: master echo", &buf, got);
+
+    let mut failures = 0i32;
+    if contains(&buf[..got], b"abX\x08 \x08c") {
+        println!("ptytest: OK   discipline echoed the erase");
+    } else {
+        println!("ptytest: FAIL no erase in the echo");
+        failures += 1;
+    }
+    close(slave);
+    close(master);
+    if failures == 0 {
+        println!("ptytest echo: PASS");
+        0
+    } else {
+        println!("ptytest echo: FAIL");
+        1
+    }
+}
+
+/// Runs a child that never reads, to separate "the child is scheduled" from "the
+/// child blocks on the pty".
+///
+/// `/bin/echo` writes and exits. If its output reaches the master, then spawning,
+/// inheriting the slave through 0/1/2, and writing to the slave all work, and a hang
+/// in the full probe is the read handoff and nothing else.
+fn probe_child_writes() -> i32 {
+    let master = open_ptmx();
+    if master < 0 {
+        println!("ptytest: cannot open /dev/ptmx");
+        return 1;
+    }
+    let n = match ptsname(master) {
+        Some(n) => n,
+        None => return 1,
+    };
+    let slave = open_slave(n);
+    if slave < 0 {
+        println!("ptytest: cannot open the slave");
+        return 1;
+    }
+    let saved_out = dup2(1, 21) as i32;
+    let saved_err = dup2(2, 22) as i32;
+    let d1 = dup2(slave, 1);
+    let d2 = dup2(slave, 2);
+    let argv: [*const u8; 2] = [b"/bin/echo\0".as_ptr(), core::ptr::null()];
+    let pid = spawn("/bin/echo", argv.as_ptr()) as i32;
+    let _ = dup2(saved_out, 1);
+    let _ = dup2(saved_err, 2);
+    close(slave);
+    println!("ptytest: echo child pid {} wired={}", pid, d1 >= 0 && d2 >= 0);
+    let mut status = 0i32;
+    let _ = waitpid(pid, &mut status, 0);
+    println!("ptytest: child reaped, status {}", status);
+    let mut buf = [0u8; 512];
+    let got = read_once(master, &mut buf);
+    dump("ptytest: master got", &buf, got);
+    close(master);
+    if got > 0 {
+        println!("ptytest childw: PASS");
+        0
+    } else {
+        println!("ptytest childw: FAIL (no output from the child)");
+        1
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    if argc > 1 {
+        let a = unsafe { libc::arg(argv, 1) };
+        if a == "echo" {
+            return probe_echo_only();
+        }
+        if a == "childw" {
+            return probe_child_writes();
+        }
+    }
+    let mut failures = 0i32;
+
+    // 1. The master.
+    let master = open_ptmx();
+    if master < 0 {
+        println!("ptytest: cannot open /dev/ptmx ({})", master);
+        return 1;
+    }
+    let n = match ptsname(master) {
+        Some(n) => n,
+        None => {
+            println!("ptytest: master has no slave name");
+            return 1;
+        }
+    };
+    println!("ptytest: master fd {} -> /dev/pts/{}", master, n);
+
+    // 2. The slave, by name.
+    let slave = open_slave(n);
+    if slave < 0 {
+        println!("ptytest: cannot open /dev/pts/{} ({})", n, slave);
+        return 1;
+    }
+    println!("ptytest: slave fd {}", slave);
+
+    // 3. Both ends are terminals; a file is not.
+    if isatty(master) {
+        println!("ptytest: OK   master is a tty");
+    } else {
+        println!("ptytest: FAIL master is not a tty");
+        failures += 1;
+    }
+    if isatty(slave) {
+        println!("ptytest: OK   slave is a tty");
+    } else {
+        println!("ptytest: FAIL slave is not a tty");
+        failures += 1;
+    }
+    let f = open("/dev/null", O_WRONLY) as i32;
+    if f >= 0 {
+        if isatty(f) {
+            println!("ptytest: FAIL /dev/null claims to be a tty");
+            failures += 1;
+        } else {
+            println!("ptytest: OK   /dev/null is not a tty");
+        }
+        close(f);
+    }
+
+    // 4. The size, set through the slave and read back from the master, because a
+    //    size only one end knows about is not a shared terminal.
+    set_winsize(slave, 80, 24);
+    match winsize(master) {
+        Winsize::Known(cols, rows) => {
+            if cols == 80 && rows == 24 {
+                println!("ptytest: OK   size 80x24 shared across the pair");
+            } else {
+                println!("ptytest: FAIL size is {}x{}, expected 80x24", cols, rows);
+                failures += 1;
+            }
+        }
+        _ => {
+            println!("ptytest: FAIL master does not report a size");
+            failures += 1;
+        }
+    }
+
+    // 5. Hand the slave to a program that has no line editor of its own.
+    //    Everything it writes goes to the slave, which is why `descend` matters: the
+    //    child inherits whatever is in 0/1/2 at spawn time.
+    let saved_in = dup2(0, 20) as i32;
+    let saved_out = dup2(1, 21) as i32;
+    let saved_err = dup2(2, 22) as i32;
+    // Checked rather than ignored: a silent failure here leaves the child reading
+    // the serial console, where it waits for a line nobody will type, and the probe
+    // then waits on the child. That is a hang with the cause three calls back.
+    let d0 = dup2(slave, 0);
+    let d1 = dup2(slave, 1);
+    let d2 = dup2(slave, 2);
+    let wired = d0 >= 0 && d1 >= 0 && d2 >= 0;
+
+    // `head -n 1` and not `cat`, because the child has to leave on its own. Reads on
+    // a pty wait for input -- that is what makes them usable by ordinary programs --
+    // so a child that keeps reading after the test line would sit in a read forever
+    // while this probe sat in its own, and each would be waiting for the other. A
+    // child that reads one line and exits closes the slave, which is what turns this
+    // probe's next read into end of file.
+    let argv: [*const u8; 4] = [
+        b"/bin/head\0".as_ptr(),
+        b"-n\0".as_ptr(),
+        b"1\0".as_ptr(),
+        core::ptr::null(),
+    ];
+    let pid = spawn("/bin/head", argv.as_ptr()) as i32;
+
+    // Back to our own console immediately, whether or not the spawn worked.
+    let _ = dup2(saved_in, 0);
+    let _ = dup2(saved_out, 1);
+    let _ = dup2(saved_err, 2);
+
+    if pid < 0 {
+        println!("ptytest: cannot spawn /bin/head ({})", pid);
+        return 1;
+    }
+    println!("ptytest: head is pid {}, stdio wired={}", pid, wired);
+    if !wired {
+        println!("ptytest: FAIL could not attach the slave to 0/1/2");
+        failures += 1;
+    }
+
+    // Our own slave fd goes now that the child holds its own copies. Two things
+    // depend on it: the pair's slave end stays "open" for as long as any fd
+    // references it, so holding this one would keep the master from ever seeing end
+    // of file; and the child is only guaranteed to be the last holder once ours is
+    // gone.
+    close(slave);
+
+    // Let it get as far as its first read before typing at it.
+    libc::sleep_ms(40);
+
+    // 6. Type `abX`, erase the X, then `c` and Enter.
+    //
+    // The backspace has to be 0x7f, which is what a real keyboard sends for the key
+    // above Enter. `cat` will never see it: the discipline turns it into an erase
+    // and echoes BS-space-BS so the character visibly disappears.
+    let typed: &[u8] = b"abX\x7fc\n";
+    let w = write(master, typed);
+    if w < 0 {
+        println!("ptytest: write to master failed ({})", w);
+        failures += 1;
+    } else {
+        println!("ptytest: typed {} bytes into the master", w);
+    }
+
+    // 7. Wait for the child before reading anything.
+    //
+    // The order is forced by when this kernel closes a process's descriptors: at
+    // *reap* time, which is what `waitpid` does, and not when the task exits. So the
+    // slave end only becomes closed once the child has been waited for, and until
+    // then a read on the master waits -- correctly -- for a writer that is still
+    // notionally there. Draining first would hang with the output already sitting in
+    // the ring, which is exactly what the first run of this probe did.
+    let mut status = 0i32;
+    let _ = waitpid(pid, &mut status, 0);
+
+    // 8. What came back.
+    //
+    // One read, not a loop. Everything the pair produced is already in the ring by
+    // now -- the echo went in when we typed, and the child's output went in before it
+    // exited -- so a single read returns all of it. Looping for more would wait for
+    // end of file, and end of file only arrives when the slave's last reference is
+    // closed; a device fd is not guaranteed to be closed at reap time here, so that
+    // wait can be forever. Bounding it this way keeps the probe honest about what the
+    // kernel actually promises rather than relying on a cleanup that may not happen.
+    let mut buf = [0u8; 512];
+    let got = read_once(master, &mut buf);
+    dump("ptytest: master received", &buf, got);
+
+    // The echo proves the discipline saw the keystroke.
+    if contains(&buf[..got], b"abX\x08 \x08c") {
+        println!("ptytest: OK   discipline echoed the erase");
+    } else {
+        println!("ptytest: FAIL no erase echoed -- the line discipline did not run");
+        failures += 1;
+    }
+
+    // The child's output proves the program was handed the edited line. This is the
+    // assertion a pipe would fail: with no discipline the child would have written
+    // `abX\x7fc` and the X would still be there.
+    let child_saw_x = contains(&buf[..got], b"abX\r\n") || contains(&buf[..got], b"abX\n");
+    if contains(&buf[..got], b"abc\r\n") || contains(&buf[..got], b"abc\n") {
+        println!("ptytest: OK   the program received the edited line");
+    } else {
+        println!("ptytest: FAIL the program did not receive `abc`");
+        failures += 1;
+    }
+    if child_saw_x {
+        println!("ptytest: FAIL the program received the erased character");
+        failures += 1;
+    } else {
+        println!("ptytest: OK   the program never saw the erased character");
+    }
+
+    close(master);
+
+    if failures == 0 {
+        println!("ptytest: PASS");
+        0
+    } else {
+        println!("ptytest: FAIL ({} checks)", failures);
+        EXPECT_TRUE
+    }
+}

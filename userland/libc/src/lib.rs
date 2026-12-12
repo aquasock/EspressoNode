@@ -286,6 +286,52 @@ pub const TC_WINSIZE: u32 = 0x7002;
 /// leaves the ioctl's presence unverifiable from userland -- which is exactly the
 /// kind of thing that turns "the feature shipped" into "the feature cannot be
 /// observed".
+/// `TC_SETWINSIZE`: sets terminal geometry, argument packed `rows << 16 | cols`.
+pub const TC_SETWINSIZE: u32 = 0x7003;
+
+/// `TC_ISATTY`: returns 1 for a terminal, `ENOTTY` for anything else.
+///
+/// The kernel's `isatty`, spelled as a request rather than as "did the termios get
+/// succeed". A program that only wants to know whether to colour its output does not
+/// need a whole termios struct to find out.
+pub const TC_ISATTY: u32 = 0x7004;
+
+/// `TC_PTSNAME`: returns the slave number of the pty this fd is an end of.
+pub const TC_PTSNAME: u32 = 0x7005;
+
+/// True when `fd` is a terminal.
+///
+/// A pipe and a file both refuse `TC_ISATTY`, so a false answer here means "not a
+/// terminal" rather than "the question failed" -- the two cases a caller cares about
+/// are the same case, which is why this returns a bool and not an error.
+pub fn isatty(fd: i32) -> bool {
+    ioctl(fd, TC_ISATTY, 0) > 0
+}
+
+/// Opens `/dev/ptmx`, returning the master fd, or a negative errno.
+///
+/// Every successful call creates a fresh pair; the slave is `/dev/pts/N` where `N`
+/// is what [`ptsname`] reports for this fd.
+pub fn open_ptmx() -> i32 {
+    open("/dev/ptmx", O_RDWR) as i32
+}
+
+/// The slave number of the pair behind master `fd`, or `None` if `fd` is not a pty
+/// master.
+pub fn ptsname(fd: i32) -> Option<u32> {
+    let r = ioctl(fd, TC_PTSNAME, 0);
+    if r < 0 {
+        None
+    } else {
+        Some(r as u32)
+    }
+}
+
+/// Sets the geometry the program on the other side of a pty will report.
+pub fn set_winsize(fd: i32, cols: u16, rows: u16) -> isize {
+    ioctl(fd, TC_SETWINSIZE, ((rows as usize) << 16) | cols as usize)
+}
+
 /// The three answers `TC_WINSIZE` can give.
 ///
 /// An enum rather than `Result`, both because the three cases are equally

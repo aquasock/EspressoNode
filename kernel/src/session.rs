@@ -21,6 +21,33 @@ pub const PANEL_SESSION: SessionId = 1;
 
 const RING_CAP: usize = 16 * 1024;
 
+// Terminal control requests, shared by every console-shaped node: the session
+// consoles and the pty pair both answer these.
+//
+// Numbers in one block so a caller can tell a terminal ioctl from a driver's own at
+// a glance, and defined here rather than per-driver because a program holding an fd
+// should not have to know which kind of terminal it is holding to ask how wide it
+// is. `TC_WINSIZE` returns `rows << 16 | cols` in the ioctl's value, so there is no
+// user pointer to validate; `TC_SETWINSIZE` takes the same packing as its argument.
+
+/// 1 stops output post-processing, 0 restores it. Binary on the wire, text on the
+/// screen.
+pub const TC_RAW: u32 = 0x7001;
+/// Terminal geometry as `rows << 16 | cols`. Zeroes mean the console cannot say.
+pub const TC_WINSIZE: u32 = 0x7002;
+/// Sets terminal geometry, argument packed the same way as `TC_WINSIZE` returns.
+pub const TC_SETWINSIZE: u32 = 0x7003;
+/// Returns 1 for a terminal and `ENOTTY` for anything else.
+///
+/// The kernel's `isatty`. POSIX spells this as "did `tcgetattr` succeed", which
+/// needs a termios struct this kernel does not have; a request whose whole purpose
+/// is to answer the question is both smaller and impossible to misread, and a
+/// program that only wants to know whether to colour its output does not need the
+/// rest of termios to find out.
+pub const TC_ISATTY: u32 = 0x7004;
+/// Returns the slave number of this pair, for building `/dev/pts/N`.
+pub const TC_PTSNAME: u32 = 0x7005;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChannelKind {
     /// The serial console. Bytes go straight out through the UART driver, which
@@ -507,7 +534,7 @@ pub struct SessionConsole {
 
 impl SessionConsole {
     /// `TC_RAW`: 1 turns output post-processing off, 0 turns it back on.
-    pub const TC_RAW: u32 = 0x7001;
+    pub const TC_RAW: u32 = TC_RAW;
 
     /// `TC_WINSIZE`: the terminal's geometry, packed `rows << 16 | cols`.
     ///
@@ -521,7 +548,7 @@ impl SessionConsole {
     /// user pointer on the fd path for four numbers that fit in the value the
     /// ioctl already returns. The same reasoning as `getuid`, which packs uid
     /// and gid into one usize for the same reason.
-    pub const TC_WINSIZE: u32 = 0x7002;
+    pub const TC_WINSIZE: u32 = TC_WINSIZE;
 
     pub fn new(chan: Arc<SessionChannel>) -> Arc<dyn Inode> {
         Arc::new(SessionConsole { chan })

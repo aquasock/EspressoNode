@@ -3877,6 +3877,155 @@ class TestTerminalWinsize(unittest.TestCase):
         self.assertEqual(self.pack(24, 30), 1966104)
 
 
+class LineDiscipline(object):
+    """Espeja discipline() de drivers/pty.rs.
+
+    Lo que se prueba es lo que hace que un pty no sea un tubo: el kernel edita la
+    entrada y el programa nunca ve el backspace.
+    """
+
+    MAX_CANON = 256
+    RING = 4096
+
+    def __init__(self, canonical=True, echo=True):
+        self.canonical = canonical
+        self.echo = echo
+        self.editing = []
+        self.lines = []       # lo que el programa puede leer
+        self.output = []      # lo que vuelve a quien teclea (eco)
+        self.erases = 0
+
+    def feed(self, data):
+        if isinstance(data, str):
+            data = data.encode()
+        back = bytearray()
+        for b in data:
+            if not self.canonical:
+                self.lines.append(b)
+                continue
+            if b in (0x7f, 0x08):
+                if self.editing:
+                    self.editing.pop()
+                    back += b"\x08 \x08"
+                    self.erases += 1
+            elif b == 0x15:
+                n = len(self.editing)
+                self.editing = []
+                back += b"\x08 \x08" * n
+            elif b in (0x0d, 0x0a):
+                if b == 0x0a and not self.editing and self.lines and self.lines[-1] == 0x0a:
+                    continue
+                line = bytes(self.editing) + b"\n"
+                self.editing = []
+                self.lines.extend(line)
+                back += b"\r\n"
+            else:
+                self.editing.append(b)
+                back.append(b)
+                if len(self.editing) >= self.MAX_CANON:
+                    line = bytes(self.editing) + b"\n"
+                    self.editing = []
+                    self.lines.extend(line)
+                    back += b"\r\n"
+        if self.echo and self.canonical:
+            self.output.extend(back)
+
+    def program_sees(self):
+        return bytes(self.lines)
+
+    def typed_sees(self):
+        return bytes(self.output)
+
+    def slave_write(self, data):
+        """Escribe el programa: post-procesado ONLCR si es canonico."""
+        if isinstance(data, str):
+            data = data.encode()
+        for b in data:
+            if self.canonical and b == 0x0a:
+                self.output.append(0x0d)
+            self.output.append(b)
+
+
+class TestPtyLineDiscipline(unittest.TestCase):
+    """La disciplina de linea: editar, eco, y CRLF (entrada 90)."""
+
+    def test_el_backspace_edita_en_el_kernel(self):
+        d = LineDiscipline()
+        d.feed(b"abX\x7fc\n")
+        self.assertEqual(d.program_sees(), b"abc\n",
+                         "el programa nunca debe ver la X borrada")
+        self.assertEqual(d.erases, 1)
+
+    def test_el_eco_muestra_el_borrado(self):
+        d = LineDiscipline()
+        d.feed(b"abX\x7fc\n")
+        self.assertIn(b"abX\x08 \x08c", d.typed_sees(),
+                      "quien teclea debe ver desaparecer el caracter")
+
+    def test_el_eco_termina_la_linea_con_crlf(self):
+        d = LineDiscipline()
+        d.feed(b"hi\n")
+        self.assertTrue(d.typed_sees().endswith(b"\r\n"),
+                        "Enter debe verse como Enter, no como salto sin retorno")
+
+    def test_la_linea_no_llega_al_programa_hasta_el_newline(self):
+        d = LineDiscipline()
+        d.feed(b"abc")
+        self.assertEqual(d.program_sees(), b"",
+                         "canonico acumula: el programa no ve una linea a medias")
+        d.feed(b"\n")
+        self.assertEqual(d.program_sees(), b"abc\n")
+
+    def test_kill_line_borra_todo(self):
+        d = LineDiscipline()
+        d.feed(b"garbage\x15ok\n")
+        self.assertEqual(d.program_sees(), b"ok\n")
+
+    def test_crlf_no_produce_linea_vacia(self):
+        """Un cliente remoto puede mandar \r\n: no debe salir una linea en blanco."""
+        d = LineDiscipline()
+        d.feed(b"x\r\n")
+        self.assertEqual(d.program_sees(), b"x\n")
+
+    def test_raw_no_edita_ni_hace_eco(self):
+        d = LineDiscipline(canonical=False)
+        d.feed(b"ab\x7fc\n")
+        self.assertEqual(d.program_sees(), b"ab\x7fc\n",
+                         "en raw el programa ve los bytes tal cual")
+        self.assertEqual(d.typed_sees(), b"", "en raw no hay eco del kernel")
+
+    def test_la_salida_del_programa_gana_cr(self):
+        d = LineDiscipline()
+        d.slave_write(b"hello\n")
+        self.assertTrue(d.typed_sees().endswith(b"\r\n"),
+                        "ONLCR: un \n escrito como fichero debe llegar como CRLF")
+        d2 = LineDiscipline(canonical=False)
+        d2.slave_write(b"hello\n")
+        self.assertEqual(d2.typed_sees(), b"hello\n", "en raw no hay post-procesado")
+
+    def test_una_linea_demasiado_larga_se_corta(self):
+        """MAX_CANON fuerza el fin de linea en vez de crecer sin limite."""
+        d = LineDiscipline()
+        d.feed(b"z" * 300)
+        self.assertEqual(d.program_sees().count(0x0a), 1,
+                         "una linea de 300 se entrega cortada en 256")
+        self.assertEqual(len(d.program_sees()), 257, "256 caracteres y el \\n")
+        self.assertEqual(len(d.editing), 44,
+                         "lo que sobra empieza una linea nueva, no se pierde")
+
+    def test_el_borrado_no_atraviesa_el_newline(self):
+        d = LineDiscipline()
+        d.feed(b"a\n")
+        d.feed(b"\x7f")   # editar con editing vacio: no puede tocar la linea ya entregada
+        self.assertEqual(d.program_sees(), b"a\n")
+
+    def test_borrar_mas_de_lo_tecleado_no_rompe(self):
+        d = LineDiscipline()
+        d.feed(b"\x7f\x7f\x7f")
+        self.assertEqual(d.program_sees(), b"")
+        self.assertEqual(d.editing, [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

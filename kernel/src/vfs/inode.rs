@@ -120,6 +120,22 @@ pub trait Inode: Send + Sync {
         Some(self as *const Self as *const () as usize as u64)
     }
 
+    /// A fresh inode to use instead of this one, for a node that hands out a new
+    /// object per open.
+    ///
+    /// `/dev/ptmx` is the reason: every open of it must create a *new* pty pair, so
+    /// the inode the path resolves to cannot be the thing the fd ends up pointing
+    /// at. Until now `open` had no per-open step at all -- it resolved a path,
+    /// wrapped the result and inserted it -- which is right for a file and for a
+    /// device with no per-open state, and wrong for a multiplexer.
+    ///
+    /// `None` means "use me", which is every existing filesystem. Doing this as a
+    /// hook rather than a special case in `vfs::open` keeps the knowledge of what
+    /// ptmx means inside the driver that implements it, where the rest of pty is.
+    fn open_fresh(&self) -> KResult<Option<Arc<dyn Inode>>> {
+        Ok(None)
+    }
+
     /// Called when the last fd referring to this inode is closed.
     ///
     /// Exists so a filesystem can settle whatever it deferred while the file was
