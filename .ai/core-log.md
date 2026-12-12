@@ -1851,3 +1851,33 @@ None.
 - User Test: N/A
 
 ---
+
+## 58 COMMIT Unreleased 2026-12-11T19:09:46-07:00
+
+#### Coming From:
+
+Unreleased 7a5b7b9
+
+#### Purpose:
+
+Record the operator's confirmation that the node works from Sideband, and the client-side fault that made it look broken first.
+
+#### Outcome:
+
+The operator reported the node working perfectly from Sideband, which closes the user test entry 57 could not run and supersedes that entry's `User Test: N/A`. The board's own counters agree and are the independent half: `lxmf_messages_rx: 3` with `lxmf_replies_tx: 3` and `lxmf_messages_rx_bad: 0`, so three messages arrived, verified and were answered with nothing rejected; `announces_tx: 7`, `link_proofs_tx: 3` and `rx_datagrams: 40` show the link layer doing real work rather than sitting idle; and `clock_source: gps_fix` held throughout, with `allow_mode: list` and one entry, so the gate is open for exactly one peer. Before that confirmation there was a fault, and it was not the node. Sideband stalled at "establishing link", which was diagnosed by opening links from the host with RNS 1.5.7: the new node's delivery destination `dbc7b28a041f47e76c182d8c0b451cee` went ACTIVE in 0.4 seconds, its own destination `4f21e878c4528c17430c6d113e6fe78a` went ACTIVE in 0.3 seconds, and the retired Nano destination `cf9410107ffdb40cfd2531f168025440` reached status 4, CLOSED, and never went active at all. So the failure was a stored path to a board that no longer exists, not a defect in this kernel, and it is recorded because a dead destination that still resolves looks exactly like a live node that will not answer. Two cleanups followed on the operator's instruction. Sideband's `announce` table held forty-nine rows and was emptied, taking `sideband.db` from 315392 to 65536 bytes, with a backup taken first and `conv`, `lxm` and `telemetry` verified unchanged at zero rows, so no message history was touched because none existed. Reticulum's own storage still carries a path to `cf9410107ffdb40cfd2531f168025440` in `destination_table` and `known_destinations`, and that was deliberately not pruned: it is global state shared with the Escapement watch rather than project state, and deleting the wrong entry would cost that node's path too, so it is named here as a known residue instead. No code changed and nothing was built or deployed, so the image on the board remains sha256 `f65102b0491f382047f104dc5823719f8ca8c2b59d261a3adfb0f3d7c848f741`. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 57 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, and confirmed the log holds fifty-eight entries against the hundred allowed.
+
+#### Next Steps:
+
+A fresh 16 MiB backup should be taken before any further work, because the dump at 18:21 predates every NVS write this arc made -- the Wi-Fi record, `ESHK` for the SSH host key and `ERAL` for the allowlist -- and a restore from it would return a node on no network holding no host key and authorising nobody, which is the opposite of the state now proven working. With credentials, authorisation and a confirmed round trip in place, the Reticulum shell is unblocked and is the next real work rather than a hypothesis; the shape settled in conversation is per-message execution with output returned as reply content, no session state so `cd` and persistent programs do not work, and a prefix on message content rather than `FIELD_COMMANDS` because the client's ordinary message box can send that today. Two facts should be established before that code is written: whether Sideband will send an arbitrary command id to an ordinary peer, which decides whether the protocol-native field is usable at all, and that `parse_commands` matches keys with `as_u64`, so a plugin-style string command name is currently skipped and would need the parser widened. Beyond that the queue is unchanged: the display stays dark until an ST7789 driver exists for GPIO 45/40/42/41/39 with its backlight on GPIO 46, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
