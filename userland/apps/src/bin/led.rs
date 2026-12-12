@@ -17,14 +17,18 @@ const O_RDONLY: u32 = 1;
 const RGB_IOC_SET: u32 = 0x5201;
 const RGB_IOC_GET: u32 = 0x5202;
 const RGB_IOC_OFF: u32 = 0x5203;
+const RGB_IOC_HEARTBEAT: u32 = 0x5204;
 
 fn usage() {
-    println!("Usage: led <r> <g> <b> | led #RRGGBB | led <off|get|status>");
-    println!("  <r> <g> <b>  set the bead, each channel 0-255");
-    println!("  #RRGGBB      set the bead from a hex colour");
-    println!("  off          turn the bead off");
-    println!("  get          print the last colour sent");
-    println!("  status       driver state and RMT register readback");
+    println!("Usage: led <r> <g> <b> | led #RRGGBB | led <off|get|status> | led heartbeat <on|off>");
+    println!("  <r> <g> <b>    set the bead, each channel 0-255");
+    println!("  #RRGGBB        set the bead from a hex colour");
+    println!("  off            turn the bead off");
+    println!("  get            print the last colour sent");
+    println!("  status         driver state, RMT register readback and heartbeat");
+    println!("  heartbeat on   resume the status heartbeat");
+    println!("  heartbeat off  stop it and leave the bead off");
+    println!("Setting a colour or turning the bead off pauses the heartbeat.");
 }
 
 fn show_status() -> i32 {
@@ -33,7 +37,7 @@ fn show_status() -> i32 {
         println!("led: cannot open /dev/rgb0");
         return 1;
     }
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 2048];
     let n = read(fd as i32, &mut buf);
     close(fd as i32);
     if n > 0 {
@@ -76,6 +80,22 @@ fn parse_hex(s: &str) -> Option<u32> {
 
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    if argc == 3 && unsafe { arg(argv, 1) } == "heartbeat" {
+        let on = match unsafe { arg(argv, 2) } {
+            "on" => 1,
+            "off" => 0,
+            other => {
+                println!("led: heartbeat takes on or off, not '{}'", other);
+                return 1;
+            }
+        };
+        let rc = do_ioctl(RGB_IOC_HEARTBEAT, on);
+        if rc < 0 {
+            println!("led: heartbeat failed ({})", rc);
+            return 1;
+        }
+        return 0;
+    }
     if argc == 4 {
         let mut rgb: u32 = 0;
         for i in 1..4 {

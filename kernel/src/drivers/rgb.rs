@@ -50,7 +50,9 @@
 //! one frame, then put back. The lock is held only to take and return it,
 //! because this kernel's Mutex masks interrupts for the life of the guard
 //! (API-001) and a frame takes about 740 us. A second caller arriving
-//! mid-frame gets `Busy` rather than waiting.
+//! mid-frame gets `Busy` rather than waiting, except a manual colour from
+//! `/dev/rgb0`, which retries briefly so it is not lost to a heartbeat frame
+//! (`drivers::statusled`).
 //!
 //! esp-hal's `SingleShotTxTransaction::wait` spins on the channel's done flag
 //! with no timeout. A frame that never completed would hang the caller until
@@ -202,9 +204,45 @@ fn note_error(what: &'static str) {
     st.last_error = what;
 }
 
+pub fn is_ready() -> bool {
+    STATE.lock().ready
+}
+
 /// Sends one frame. Returns `Busy` if another frame is in flight and
 /// `NotSupported` if `init` never succeeded.
 pub fn set(r: u8, g: u8, b: u8) -> KResult<()> {
+    send(r, g, b, None).map(|_| ())
+}
+
+/// Sends one frame only if `gate` still holds once the channel is in hand.
+/// Returns whether the frame was sent.
+///
+/// The status heartbeat sends through this with its enable flag as the gate,
+/// and `set_manual` clears that flag before it takes the channel. A heartbeat
+/// frame that took the channel first is sent and then overwritten by the manual
+/// one; a heartbeat frame that took it second sees the flag clear and is
+/// dropped. Either way the manual colour is what stays on the bead.
+pub fn set_gated(r: u8, g: u8, b: u8, gate: fn() -> bool) -> KResult<bool> {
+    send(r, g, b, Some(gate))
+}
+
+/// A colour chosen by a person rather than by the heartbeat: pauses the
+/// heartbeat, then sends. A heartbeat frame can hold the channel for about a
+/// millisecond, so `Busy` is retried for up to 10 ms rather than returned.
+pub fn set_manual(r: u8, g: u8, b: u8) -> KResult<()> {
+    crate::drivers::statusled::pause();
+    let deadline = crate::arch::xtensa::timer::uptime_ms() + 10;
+    loop {
+        match set(r, g, b) {
+            Err(KError::Busy) if crate::arch::xtensa::timer::uptime_ms() < deadline => {
+                core::hint::spin_loop();
+            }
+            other => return other,
+        }
+    }
+}
+
+fn send(r: u8, g: u8, b: u8, gate: Option<fn() -> bool>) -> KResult<bool> {
     if !STATE.lock().ready {
         return Err(KError::NotSupported);
     }
@@ -217,6 +255,12 @@ pub fn set(r: u8, g: u8, b: u8) -> KResult<()> {
             return Err(KError::Busy);
         }
     };
+    if let Some(gate) = gate {
+        if !gate() {
+            *CHANNEL.lock() = Some(channel);
+            return Ok(false);
+        }
+    }
 
     let data = frame(r, g, b);
     match channel.transmit(&data) {
@@ -226,7 +270,7 @@ pub fn set(r: u8, g: u8, b: u8) -> KResult<()> {
                 let mut st = STATE.lock();
                 st.colour = ((r as u32) << 16) | ((g as u32) << 8) | b as u32;
                 st.frames = st.frames.saturating_add(1);
-                Ok(())
+                Ok(true)
             }
             Err((_, channel)) => {
                 *CHANNEL.lock() = Some(channel);
@@ -347,7 +391,7 @@ fn render_status() -> String {
         } else {
             " (fun_ie=0: not a pad reading)"
         },
-    )
+    ) + &crate::drivers::statusled::render()
 }
 
 /// Sets the bead from 0x00RRGGBB.
@@ -356,6 +400,9 @@ pub const RGB_IOC_SET: u32 = 0x5201;
 pub const RGB_IOC_GET: u32 = 0x5202;
 /// Sends black.
 pub const RGB_IOC_OFF: u32 = 0x5203;
+/// The status heartbeat: 1 resumes it, 0 stops it and leaves the bead off.
+/// Setting a colour or sending black also stops it.
+pub const RGB_IOC_HEARTBEAT: u32 = 0x5204;
 
 fn split(rgb: u32) -> (u8, u8, u8) {
     ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
@@ -385,18 +432,21 @@ impl crate::vfs::devfs::Device for RgbDevice {
         Ok(n)
     }
 
-    /// Text verbs: `off`, or `set RRGGBB`. Unlike the other device nodes an
-    /// unrecognised verb is an error here, because the only thing this node
-    /// does is change a colour and a silent no-op would look like a dead bead.
+    /// Text verbs: `off`, `set RRGGBB`, or `heartbeat on|off`. Unlike the
+    /// other device nodes an unrecognised verb is an error here, because the
+    /// only thing this node does is change a colour and a silent no-op would
+    /// look like a dead bead.
     fn write(&self, _off: u64, buf: &[u8]) -> KResult<usize> {
         let cmd = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
         let mut words = cmd.split_whitespace();
         match (words.next(), words.next()) {
-            (Some("off"), None) => set(0, 0, 0)?,
+            (Some("off"), None) => set_manual(0, 0, 0)?,
             (Some("set"), Some(hex)) => {
                 let (r, g, b) = split(parse_hex(hex).ok_or(KError::InvalidArgument)?);
-                set(r, g, b)?
+                set_manual(r, g, b)?
             }
+            (Some("heartbeat"), Some("on")) => crate::drivers::statusled::set_enabled(true),
+            (Some("heartbeat"), Some("off")) => set_manual(0, 0, 0)?,
             _ => return Err(KError::InvalidArgument),
         }
         Ok(buf.len())
@@ -409,10 +459,18 @@ impl crate::vfs::devfs::Device for RgbDevice {
                     return Err(KError::InvalidArgument);
                 }
                 let (r, g, b) = split(arg as u32);
-                set(r, g, b).map(|_| 0)
+                set_manual(r, g, b).map(|_| 0)
             }
             RGB_IOC_GET => Ok(colour() as usize),
-            RGB_IOC_OFF => set(0, 0, 0).map(|_| 0),
+            RGB_IOC_OFF => set_manual(0, 0, 0).map(|_| 0),
+            RGB_IOC_HEARTBEAT => match arg {
+                0 => set_manual(0, 0, 0).map(|_| 0),
+                1 => {
+                    crate::drivers::statusled::set_enabled(true);
+                    Ok(0)
+                }
+                _ => Err(KError::InvalidArgument),
+            },
             _ => Err(KError::InvalidArgument),
         }
     }

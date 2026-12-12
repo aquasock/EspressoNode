@@ -32,8 +32,6 @@ use esp_println::println;
 
 use crate::prelude::*;
 
-const LED_GPIO: u8 = 2;
-
 const PRIO_DEFAULT: u8 = 20;
 
 const HEARTBEAT_MS: u64 = 500;
@@ -427,6 +425,24 @@ fn main() -> ! {
         Err(e) => println!("[kernel] warning: could not create heartbeat: {:?}", e),
     }
 
+    // The status heartbeat on the RGB bead: one 0.25 s flash per status bit
+    // every 10 s (drivers::statusled). Only started if the bead came up, so a
+    // dark bead after boot with `rgb::init failed` above is the driver, not
+    // this task.
+    if drivers::rgb::is_ready() {
+        match scheduler::spawn(
+            "statusled",
+            drivers::statusled::task,
+            0,
+            layout::DEFAULT_STACK_SIZE,
+            PRIO_DEFAULT,
+            false,
+        ) {
+            Ok(tid) => println!("[kernel] task 'statusled' created (tid={})", tid),
+            Err(e) => println!("[kernel] warning: could not create statusled: {:?}", e),
+        }
+    }
+
     // Nodo Reticulum: identidad y announce. Va ANTES de ceder `peripherals.RNG`
     // a la pila Wi-Fi porque `drivers::rns` toma su propio handle de RNG con
     // `steal` (fuente sin estado, no colisiona). No necesita red todavía: este
@@ -517,13 +533,15 @@ fn init_supervisor_task(_arg: usize) {
     }
 }
 
+/// Feeds the watchdog and runs the housekeeping below every 500 ms.
+///
+/// Upstream EspressoOS also toggled an LED on GPIO 2 here. On the Waveshare
+/// ESP32-S3-LCD-1.47B GPIO 2 is a header pin (BRD-001), so the toggle drove a
+/// 1 Hz square wave into whatever was wired to it; it was removed in core-log
+/// entry 78, and the visible heartbeat is now the RGB bead's
+/// (drivers::statusled).
 fn heartbeat_task(_arg: usize) {
-    let _ = drivers::gpio::configure(LED_GPIO, drivers::gpio::PinMode::Output);
-
-    let mut encendido = false;
     loop {
-        encendido = !encendido;
-        let _ = drivers::gpio::write(LED_GPIO, encendido);
         drivers::watchdog::feed();
 
         // Deferred chain freeing also runs here, not only in the net task.

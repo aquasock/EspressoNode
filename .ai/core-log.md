@@ -2508,3 +2508,38 @@ The palette is for a kernel-side status layer, which is the next cycle to propos
 - User Test: PASS
 
 ---
+
+## 78 COMMIT Unreleased 2026-12-12T03:31:16-07:00
+
+#### Coming From:
+
+Unreleased f094fcc
+
+#### Purpose:
+
+Start a status heartbeat on the RGB bead at boot that flashes one palette colour per status bit every 10 s, wire its Wi-Fi and Bluetooth bits to the kernel's own state, and stop the inherited heartbeat from toggling header pin GPIO 2.
+
+#### Outcome:
+
+The heartbeat works as the operator specified it and was accepted on hardware, including after a power cycle. The new `kernel/src/drivers/statusled.rs` runs as the kernel task `statusled`, spawned in `kernel/src/main.rs` after the scheduler starts and only if `rgb::is_ready()`, and repeats a 10 s beat in which slot 0 flashes white at 0.00 s, slot 1 green at 0.50 s and slot 2 blue at 1.00 s, each lit for 0.25 s and dark for 0.25 s, followed by about 8.5 s dark. The operator chose that shape from two host-side previews that typed `led` commands at the console: 0.5 s solid slots first, then 0.25 s flashes, which were preferred. A clear bit leaves its slot dark rather than closing the gap, so each colour keeps its offset and the beat reads by position. Bit 0 is reserved for a general status not yet defined and is lit on every beat, so it doubles as proof that the kernel is scheduling the task. Bit 1 is lit when `wifi::status()` reports `Connected`, which `kernel/src/drivers/wifi.rs` sets only after DHCP assigns an address, so connecting, failed and down all leave it dark. Bit 2 is lit once `ble::init` has stored the BLE connector, recorded by a new `ENABLED` flag and `ble::is_enabled()` in `kernel/src/drivers/ble.rs`, because the connector itself is taken out of its mutex for every HCI exchange and would flicker. Bit 2 means the controller is up, not that a peer is connected, so nothing can turn it dark at runtime today, and `ble_hci::handle()` is the source if it should mean a connection instead. Beats are anchored to the first beat's start rather than chained, so they do not drift, and the task re-anchors if it falls more than a period behind. Waits yield to the scheduler as `sleep_ms` does, because this kernel has no timed sleep. In `kernel/src/drivers/rgb.rs` a manual colour from `/dev/rgb0` now goes through `set_manual`, which pauses the heartbeat and then retries `Busy` for up to 10 ms. The heartbeat's own frames go through `set_gated`, which checks the enable flag after taking the RMT channel, so a manual colour always ends up on the bead whichever frame wins the channel. The new ioctl `0x5204` and the text verb `heartbeat on|off` resume or stop the heartbeat. `led status` appends the heartbeat's state, beat count, current slot and each bit's live and last-beat value. `userland/apps/src/bin/led.rs` gains `led heartbeat on|off`, and its status buffer was raised to 2048 bytes for the longer readout. The upstream `heartbeat_task` had configured GPIO 2 as an output and toggled it every 500 ms; GPIO 2 is a header pin on this board (BRD-001), so it had been carrying a 1 Hz square wave since boot. The toggle and `LED_GPIO` were removed, and the task keeps its watchdog feed, deferred FAT frees and GNSS time offer at 500 ms. The build was clean with esp-16.1.0_20260609. The image is 2519008 bytes, 60.06 percent of the 4 MB slot, sha256 `2bb3808f4e6adae66a2b6c398fcdb2f4fc5991958700ff3065f8bff40d179a2a`, written by esptool at 0x20000 to `/dev/ttyACM0` with a verified hash. After boot `led status` showed the heartbeat running with all three bits lit, Wi-Fi `Connected` on `yogurt` at `10.10.0.32`, and 11 frames after two beats, consistent with Wi-Fi coming up during the first beat. `led 255 0 255` paused it mid-beat and the colour was still `#ff00ff` after a full period. `led heartbeat on` resumed it. GPIO 2's output bit read 0 on six `gpio status` samples 2.5 s apart, an interval the old toggle would have shown alternating. The operator confirmed the beat, the Wi-Fi bit going dark on `wifi disconnect`, the heartbeat starting by itself after a power cycle, and manual colour with resume, all by eye. BRD-001 now records the removed GPIO 2 toggle and BRD-006 records the heartbeat as the bead's default owner; both parse as YAML and the index and the 77 records still agree in order. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 77 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and seventy-eight entries against the hundred allowed.
+
+#### Next Steps:
+
+This is the handoff at the end of the 2026-12-12 session, and the board is running this entry's image with the heartbeat live. The open decision for the next session is what bit 0, the general status, should report, and whether bit 2 should mean a Bluetooth peer connected rather than the controller up. Each bit is one `lit` function in the `SLOTS` table of `kernel/src/drivers/statusled.rs`, and a new bit is a new slot. Its colour must come from `tools/led_palette.py`, and red and green must never be the only difference between two states. A pattern layer beyond the 0.25 s flash, such as blink rates or a fault override, was discussed in entry 77's Next Steps but not approved. The heartbeat busy-yields like every waiting task in this kernel, so a timed sleep in the scheduler would benefit it along with `sleep_ms` and the userland `sleep`. The port number alternates between `/dev/ttyACM0` and `/dev/ttyACM1` across resets and rewiring, so tools glob for it, and MAC `7c:0c:5f:4a:2b:94` identifies the board. The rest of the queue is unchanged from entry 76: the parked LEDC backlight, now with a working RMT reference to compare against; an unbounded RMT `wait`; the unexplained `IllegalInstruction` dump from entry 76; TOL-001's espflash claim; the dead `panel.rs`; the seven unparseable reference records; then the older items carried since entry 74. `.ai/core.md` still names the Arduino Nano ESP32 and the T Watch Ultra and duplicates workflow step 7; it is restricted and changes only at the operator's explicit request.
+
+#### Files Modified:
+
+- kernel/src/drivers/statusled.rs
+- kernel/src/drivers/rgb.rs
+- kernel/src/drivers/ble.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/main.rs
+- userland/apps/src/bin/led.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

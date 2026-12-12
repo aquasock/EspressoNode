@@ -8,6 +8,12 @@ use esp_wifi::ble::controller::BleConnector;
 static ADVERTISING: Mutex<bool> = Mutex::new(false);
 static CONNECTOR: Mutex<Option<BleConnector<'static>>> = Mutex::new(None);
 
+/// Set once `init` has stored the connector. Kept apart from `CONNECTOR`
+/// because the connector is taken out of its mutex for every HCI exchange, so
+/// "is it there right now" flickers while "was the controller brought up" does
+/// not. Read by the status heartbeat (`drivers::statusled`, bit 2).
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
 /// D-4: petición de advertise ENCOLADA desde el ioctl. El `net_task` la consume con
 /// `poll_advertise()` en su service loop — así el ioctl del llamador (p.ej. `/bin/ble`) NO
 /// bloquea, y las escrituras HCI se hacen en el contexto del net_task, que es donde el
@@ -38,6 +44,13 @@ pub fn init(
     crate::arch::xtensa::interrupts::critical_section(|| {
         *CONNECTOR.lock() = Some(conn);
     });
+    ENABLED.store(true, Ordering::Release);
+}
+
+/// Whether the BLE controller has been brought up. Not whether a peer is
+/// connected: that is `ble_hci::handle`.
+pub fn is_enabled() -> bool {
+    ENABLED.load(Ordering::Acquire)
 }
 
 pub fn start_advertising() {

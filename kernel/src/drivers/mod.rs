@@ -26,6 +26,7 @@ pub mod rns;
 pub mod sd;
 pub mod sensors;
 pub mod spi;
+pub mod statusled;
 pub mod st7789;
 pub mod ssh;
 pub mod uart;
