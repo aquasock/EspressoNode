@@ -7,11 +7,30 @@ use core::sync::atomic::{AtomicBool, Ordering};
 const LEDC_BASE: usize = 0x6001_9000;
 const LEDC_CONF_REG: usize = LEDC_BASE + 0x00D0;
 
+// Channel cluster layout, from the esp32s3 PAC: CONF0 at 0x00, HPOINT at 0x04,
+// DUTY at 0x08, CONF1 at 0x0C, stride 0x14. The duty offset was 0x04 here for a
+// long time, which is HPOINT -- so every duty write landed in the high-point
+// register and the duty itself stayed at its reset value of zero. That reads as
+// "the channel is enabled and configured" while the pin sits low forever, which
+// is exactly how it presented: the backlight went dark instead of dimming.
 const LEDC_CH_CONF0_BASE: usize = LEDC_BASE + 0x0000;
-const LEDC_CH_DUTY_BASE: usize = LEDC_BASE + 0x0004;
+const LEDC_CH_HPOINT_BASE: usize = LEDC_BASE + 0x0004;
+const LEDC_CH_DUTY_BASE: usize = LEDC_BASE + 0x0008;
 const LEDC_CH_CONF1_BASE: usize = LEDC_BASE + 0x000C;
 
 const LEDC_TIMER0_CONF_REG: usize = LEDC_BASE + 0x00A0;
+
+// Peripheral clock and reset control. On the ESP32-S3 the LEDC gate is not in
+// the LEDC block: it is SYSTEM_PERIP_CLK_EN0 bit 11, with the matching release
+// in SYSTEM_PERIP_RST_EN0 bit 11. Miss it and every write to an LEDC register is
+// accepted and discarded -- the block reads back its reset value no matter what
+// was written, while the GPIO matrix write beside it lands normally and quietly
+// moves the pin onto a signal that never toggles. That combination is what took
+// this driver from "reports enabled" to "backlight dark with no error".
+const SYSTEM_BASE: usize = 0x600C_0000;
+const SYSTEM_PERIP_CLK_EN0: usize = SYSTEM_BASE + 0x0018;
+const SYSTEM_PERIP_RST_EN0: usize = SYSTEM_BASE + 0x0020;
+const LEDC_PERIP_BIT: u32 = 11;
 
 const GPIO_BASE: usize = 0x6000_4000;
 const GPIO_ENABLE_W1TS: usize = GPIO_BASE + 0x0024;
@@ -20,8 +39,18 @@ const GPIO_ENABLE1_W1TS: usize = GPIO_BASE + 0x0030;
 const GPIO_ENABLE1_W1TC: usize = GPIO_BASE + 0x0034;
 const GPIO_FUNC_OUT_SEL_BASE: usize = GPIO_BASE + 0x0554;
 
-const LEDC_LS_SIG_OUT0_IDX: u32 = 45;
-const SIG_GPIO_OUT_IDX: u32 = 128;
+// 73, not 45. The GPIO matrix signal index is per-chip, and 45 belongs to a
+// different SoC. esp-hal's esp32s3 table gives LEDC_LS_SIG0 = 73 through
+// LEDC_LS_SIG7 = 80, so a channel's output signal is 73 + channel. With the
+// wrong index the pin is routed to an unrelated peripheral: the LEDC block
+// reads back perfectly configured, the duty is correct, the timer runs, and the
+// pad never moves. That is indistinguishable from a dark LED until the signal
+// number is checked.
+const LEDC_LS_SIG_OUT0_IDX: u32 = 73;
+// 256, not 128. gpio.rs records the same correction: 256 selects "plain GPIO
+// output" on the S3 and 128 selects a different peripheral signal, so the old
+// value left a disabled channel still driven by whatever 128 was.
+const SIG_GPIO_OUT_IDX: u32 = 256;
 const MAX_CHANNELS: usize = 8;
 const MAX_PINS: u8 = 48;
 const APB_CLK_HZ: u32 = 80_000_000;
@@ -68,9 +97,62 @@ pub fn init() {
     if PWM_INITIALIZED.swap(true, Ordering::SeqCst) {
         return;
     }
-    // Enable APB clock for LEDC peripheral
     unsafe {
-        reg_write(LEDC_CONF_REG, 1);
+        // Release the peripheral from reset, then enable its clock. Both are
+        // read-modify-write because this register is shared with every other
+        // peripheral in the system block.
+        let rst = reg_read(SYSTEM_PERIP_RST_EN0);
+        reg_write(SYSTEM_PERIP_RST_EN0, rst & !(1 << LEDC_PERIP_BIT));
+
+        let clk = reg_read(SYSTEM_PERIP_CLK_EN0);
+        reg_write(SYSTEM_PERIP_CLK_EN0, clk | (1 << LEDC_PERIP_BIT));
+
+        // Global config: bits 0:1 = 1 selects APB_CLK as the source for all four
+        // timers; bit 31 forces the register clock on. Without the APB selection
+        // the timers run from the slow clock and the frequency is meaningless.
+        reg_write(LEDC_CONF_REG, (1 << 31) | 1);
+    }
+}
+
+/// Parks the pad on the GPIO matrix so a peripheral signal can reach it.
+///
+/// The IO_MUX half is not optional, and its absence is what kept this dark: a
+/// pad whose MCU_SEL points at something other than the GPIO function is driven
+/// by its IO_MUX alternate function and ignores OUT_SEL entirely. The matrix
+/// write lands, reads back, and reaches nothing. `gpio.rs` has always done this;
+/// this driver did not.
+fn io_mux_to_matrix(pin: u8) {
+    const IO_MUX_BASE: usize = 0x6000_9000;
+    let reg = IO_MUX_BASE + 0x04 + (pin as usize) * 4;
+    unsafe {
+        let mut v = reg_read(reg);
+        v &= !(0x7 << 12);
+        v |= 1 << 12; // MCU_SEL = 1, the GPIO function on this part
+        v &= !(0x3 << 10);
+        v |= 2 << 10; // FUN_DRV = ~20 mA
+        v &= !(1 << 1); // SLP_SEL = 0, IO_MUX rather than pad hold
+        v |= 1 << 9; // FUN_IE, so the driven level can be read back
+        reg_write(reg, v);
+    }
+}
+
+/// Reads the pad level through the input path, for diagnostics.
+///
+/// This is the difference between "the peripheral says it is driving" and "the
+/// pad is actually high". Those are different claims, and only the second one
+/// lights an LED.
+pub fn pin_level(pin: u8) -> Option<bool> {
+    if pin > MAX_PINS {
+        return None;
+    }
+    const GPIO_IN_REG: usize = 0x6000_4000 + 0x003C;
+    const GPIO_IN1_REG: usize = 0x6000_4000 + 0x0040;
+    unsafe {
+        Some(if pin < 32 {
+            reg_read(GPIO_IN_REG) & (1 << pin) != 0
+        } else {
+            reg_read(GPIO_IN1_REG) & (1 << (pin - 32)) != 0
+        })
     }
 }
 
@@ -78,6 +160,7 @@ fn set_gpio_matrix(pin: u8, sig_idx: u32, enable: bool) {
     if pin > MAX_PINS {
         return;
     }
+    io_mux_to_matrix(pin);
     unsafe {
         reg_write(
             GPIO_FUNC_OUT_SEL_BASE + (pin as usize) * 4,
@@ -100,8 +183,10 @@ pub fn configure_channel(ch: usize, pin: u8, freq_hz: u32, duty_percent: u8) -> 
     let freq = if freq_hz == 0 { 1000 } else { freq_hz.min(40_000_000) };
     init();
 
-    // 10-bit resolution (1024 levels)
+    // 10-bit resolution (1024 levels). The register field holds the counter's
+    // range index, which is one less than the bit count.
     let res_bits = 10u32;
+    let res_field = res_bits - 1;
     let max_val = 1u32 << res_bits;
     // Calculate clock divider: APB_CLK / (freq * 1024) * 256 (fixed point 10.8)
     let div_fp = ((APB_CLK_HZ as u64 * 256) / (freq as u64 * max_val as u64)) as u32;
@@ -110,7 +195,19 @@ pub fn configure_channel(ch: usize, pin: u8, freq_hz: u32, duty_percent: u8) -> 
     unsafe {
         // Configure Timer 0 (used by default for channels)
         // bit 0..3: duty_res, bit 4..21: clock_div, bit 24: tick_sel (1 = apb_clk)
-        let timer_conf = (res_bits & 0x0F) | (div_clamped << 4) | (1 << 24);
+        // Bit 22 pause = 0, bit 23 rst = 0 (the reset value has rst set, which
+        // holds the counter still), bit 24 tick_sel = 1, and bit 25 para_up =
+        // 1. para_up is not optional: the divisor and duty resolution do not
+        // latch without it, so duty_res stays at its reset value of 0 -- a
+        // range of two -- and a duty written for a 10-bit range is far outside
+        // it, which leaves the output pinned low. That is why the channel
+        // reported ENABLED while the pin never moved.
+        // tick_sel (bit 24) stays 0: with LEDC_CONF's apb_clk_sel set to 1 that
+        // means the timer counts APB. Setting it to 1 selects REF_TICK, a 1 MHz
+        // reference, which turns a requested 5 kHz into 0.24 Hz -- a four-second
+        // period. para_up (bit 25) latches the divisor and duty_res; without it
+        // both keep their reset values and the duty range is two.
+        let timer_conf = (res_field & 0x0F) | (div_clamped << 4) | (1 << 25);
         reg_write(LEDC_TIMER0_CONF_REG, timer_conf);
 
         // Configure Channel CONF0
@@ -118,14 +215,22 @@ pub fn configure_channel(ch: usize, pin: u8, freq_hz: u32, duty_percent: u8) -> 
         // timer_sel = 0 (bits 0..1), sig_out_en = 1 (bit 2)
         reg_write(conf0_addr, 1 << 2);
 
-        // Configure Duty: duty_percent * 1023 / 100, shifted by 4
-        let duty_val = ((duty_percent as u32 * (max_val - 1)) / 100) << 4;
-        let duty_addr = LEDC_CH_DUTY_BASE + ch * 0x14;
-        reg_write(duty_addr, duty_val);
+        // High-point zero: the output goes high at the start of each period.
+        reg_write(LEDC_CH_HPOINT_BASE + ch * 0x14, 0);
 
-        // Latch duty in CONF1 (bit 31 = duty_start)
+        // Configure Duty: duty_percent * 1023 / 100, shifted by 4. The DUTY
+        // field is 19 bits with the low four as the fractional part, which is
+        // the same convention esp-hal uses.
+        let duty_val = ((duty_percent as u32 * (max_val - 1)) / 100) << 4;
+        reg_write(LEDC_CH_DUTY_BASE + ch * 0x14, duty_val);
+
+        // Latch in CONF1. duty_start alone is not enough: the fade machinery
+        // has to be told to apply the value once, immediately, or the write
+        // never takes effect. Fields are duty_scale 0..9 = 0 (no fractional
+        // step), duty_cycle 10..19 = 1, duty_num 20..29 = 1, duty_inc bit 30,
+        // duty_start bit 31.
         let conf1_addr = LEDC_CH_CONF1_BASE + ch * 0x14;
-        reg_write(conf1_addr, 1u32 << 31);
+        reg_write(conf1_addr, (1 << 31) | (1 << 30) | (1 << 20) | (1 << 10));
     }
 
     // Connect channel output to GPIO pin
@@ -153,11 +258,9 @@ pub fn set_duty(ch: usize, duty_percent: u8) -> KResult<()> {
     let duty_val = ((duty_percent as u32 * (max_val - 1)) / 100) << 4;
 
     unsafe {
-        let duty_addr = LEDC_CH_DUTY_BASE + ch * 0x14;
-        reg_write(duty_addr, duty_val);
-
+        reg_write(LEDC_CH_DUTY_BASE + ch * 0x14, duty_val);
         let conf1_addr = LEDC_CH_CONF1_BASE + ch * 0x14;
-        reg_write(conf1_addr, 1u32 << 31);
+        reg_write(conf1_addr, (1 << 31) | (1 << 30) | (1 << 20) | (1 << 10));
     }
 
     guard[ch].duty_percent = duty_percent;
@@ -206,6 +309,38 @@ impl crate::vfs::devfs::Device for PwmDevice {
                 "{:2}  {}  {:8}  {:7}  {}\n",
                 i, pin_str, ch.freq_hz, ch.duty_percent, status
             ));
+            // The registers for an enabled channel, because the counters above
+            // can only report what was asked for. Every fault this driver has
+            // had so far looked correct in the table and wrong in the hardware:
+            // a duty written to the wrong offset, a resolution that never
+            // latched. Reading back is the only way to see the difference.
+            if ch.enabled {
+                let pin = ch.pin;
+                let out_sel = if pin <= MAX_PINS {
+                    unsafe { reg_read(GPIO_FUNC_OUT_SEL_BASE + (pin as usize) * 4) }
+                } else {
+                    0
+                };
+                // The pad level is the claim that matters. Every register above
+                // can be correct while the pin stays low, and only this line
+                // distinguishes "the peripheral says it is driving" from "the
+                // pad is actually high".
+                let level = match pin_level(pin) {
+                    Some(true) => "high",
+                    Some(false) => "low",
+                    None => "?",
+                };
+                s.push_str(&alloc::format!(
+                    "      regs: conf0={:#010x} hpoint={:#010x} duty={:#010x} conf1={:#010x}\n                            timer0={:#010x} out_sel={:#06x} pad={}\n",
+                    unsafe { reg_read(LEDC_CH_CONF0_BASE + i * 0x14) },
+                    unsafe { reg_read(LEDC_CH_HPOINT_BASE + i * 0x14) },
+                    unsafe { reg_read(LEDC_CH_DUTY_BASE + i * 0x14) },
+                    unsafe { reg_read(LEDC_CH_CONF1_BASE + i * 0x14) },
+                    unsafe { reg_read(LEDC_TIMER0_CONF_REG) },
+                    out_sel,
+                    level
+                ));
+            }
         }
 
         let bytes = s.as_bytes();

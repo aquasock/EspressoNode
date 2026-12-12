@@ -2381,3 +2381,33 @@ The panel can now draw frames and text together, which was the blocker for anyth
 - User Test: PASS
 
 ---
+
+## 74 COMMIT Unreleased 2026-12-12T01:24:12-07:00
+
+#### Coming From:
+
+Unreleased 319b678
+
+#### Purpose:
+
+Bring up the panel backlight on PWM as a way to exercise the previously untested LEDC driver, on the way to driving the board's addressable RGB bead.
+
+#### Outcome:
+
+The cycle failed: PWM is not working, and the cycle is recorded as a failure rather than carried forward as progress. Six genuine defects were found and fixed in `kernel/src/drivers/pwm.rs`, every one verified against the esp32s3 PAC and esp-hal rather than from memory, and the driver still does not drive a pin. The defects, in the order they surfaced because each hid the next: the duty register was written at `0x04`, which is HPOINT, where duty actually lives at `0x08`; `para_up` (bit 25) was never set, so the clock divisor and the duty resolution never latched and duty_res stayed at its reset value of zero, a range of two against a duty written for a range of 1024; the LEDC peripheral clock was never enabled at all, so `SYSTEM_PERIP_CLK_EN0` bit 11 being clear meant every LEDC register write was silently discarded and the block read back its reset values while `pwm status` reported the channel ENABLED; `LEDC_LS_SIG_OUT0_IDX` was 45, which belongs to a different SoC, where the ESP32-S3's own table gives `LEDC_LS_SIG0 = 73`, confirmed by reading the `OutputSignal` enum in esp-hal's `soc/esp32s3/gpio.rs`; `tick_sel` (bit 24) was set, which selects REF_TICK at 1 MHz over the APB source the global config had just selected, turning a requested 5 kHz into roughly 0.24 Hz; and the pad's IO_MUX was never parked on the GPIO function, which `gpio.rs` has always done and this driver did not. After all six, the register readback is entirely correct -- duty `0x00003ff0` at 100%, conf0 `0x00000004` with sig_out_en set, conf1 `0xc0100400` latched, timer0 `0x0000fa09` showing APB with divisor 15.625 and duty_res 9 for 5 kHz, out_sel `0x0049` being 73 -- and the pad reads low. The fault is therefore isolated to the handoff between the LEDC peripheral and the GPIO matrix, and its cause is not known. What is known is the boundary: the same pad driven through the GPIO driver works, with `gpio write 46 0` followed by `gpio read 46` reporting 0 and the same pair reporting 1, so the pad, the IO_MUX and output enable are all sound and only the LEDC signal fails to arrive. That also means the operator's actual request is already satisfied without code: the backlight can be turned fully on and off with `gpio write 46 0` and `gpio write 46 1`, demonstrated on hardware during this cycle. Two further faults were observed and are not fixed. `pwm disable` panics: the kernel printed a register dump and the USB port dropped, twice, requiring a physical power cycle to recover, and the cause was never diagnosed. And the backlight now has two owners, `st7789::set_backlight` through esp-hal and `pwm` through LEDC, so whichever wrote last wins and a reboot hands the pin back to the GPIO path. The diagnostic that made the later faults visible at all was adding register readback to `pwm status`, including a pad-level read through the input path; without it the first two fixes were invisible and the later three undiagnosable, and adding it before the first flash rather than after the second would have saved several cycles. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 73 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds seventy-four entries against the hundred allowed.
+
+#### Next Steps:
+
+The RGB bead is the actual goal and it has not been started; the backlight was only ever a way to exercise the LEDC driver, so the next agent should go to the bead rather than continuing this archaeology. The bead is addressable WS2812-class and needs a bit-timed single-wire protocol of roughly 0.4 us and 0.8 us pulses with a long low reset, which PWM cannot express at any duty cycle; it is driven from GPIO38 per the Waveshare wiki, and that pin is unused everywhere in the kernel today, so it is free. RMT is the peripheral for it and the operator chose it explicitly; `esp-hal` 0.23 has RMT and the `unstable` feature is already enabled in `kernel/Cargo.toml`, but nothing in the tree has ever touched that peripheral, so it is new driver work and should be treated as such. On the backlight, do not resume the LEDC route without a specific hypothesis to test: six fixes are in and the signal still does not reach the pad, so a seventh attempt at register values is a guess. If dimming becomes a requirement the cheaper path is esp-hal's own LEDC driver, which would also settle whether the fault is this register code or something about the peripheral on this part, at the cost of restructuring for peripheral ownership. Three items must not be lost in the handoff. `pwm disable` panics and drops the USB port, so any test sequence that includes it will cost a physical power cycle; until it is fixed, use a reboot to release a channel. The backlight has two owners, so a change to one that appears to do nothing may simply have been overwritten by the other. And `pwm status` now prints register readback including pad level, which is the only reason any of this cycle was diagnosable and should be kept. The queue behind that is unchanged from entry 73: the shell's startup line duplicating the welcome banner, the heavy and double box sets never seen on glass, the banner asserting `ready` unconditionally, the unreproducible notification difference with shallower discovery than entry 66, no line editor, the 32-byte key ring in `att.rs`, counters absent from `/proc/net/rns`, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential at `a5d0161`.
+
+#### Files Modified:
+
+- kernel/src/drivers/pwm.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: FAIL
+
+---
