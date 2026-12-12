@@ -1881,3 +1881,39 @@ None.
 - User Test: PASS
 
 ---
+
+## 59 COMMIT Unreleased 2026-12-11T19:41:17-07:00
+
+#### Coming From:
+
+Unreleased c4d6121
+
+#### Purpose:
+
+Expose the Waveshare's onboard BOOT button as an input device through the project's existing devfs and ioctl convention, and prove it counts presses.
+
+#### Outcome:
+
+`/dev/btn0` exists and counts presses, and the operator confirmed three presses were counted as three. The button is GPIO 0, the ESP32-S3 boot-mode strapping pin: the ROM samples it at reset and nothing reads it again, so after reset it is an ordinary input held high by its pull-up and pulled to ground when pressed, which is what makes it usable at all. Measured before writing any driver: it idles high, and a 60-second capture polling through the shell at 22.3 Hz recorded six presses with six raw edges, so no debounce was needed to separate them and the shortest press was 90 ms. That 90 ms figure is why the driver does not rely on the heartbeat's own 500 ms period: `poll` is called from the yield loop inside `sleep_ms`, which runs whenever the heartbeat is idle, and it is one register read plus arithmetic, so effective sampling is whatever the scheduler yields at rather than the sleep interval. Edges are counted rather than a level reported, because a caller that reads only when it feels like it cannot be relied on to have observed a level that has already passed, and the debounce is 20 ms against a level that must hold, which rejects contact bounce while sitting far below the shortest real press measured. The interface follows the convention the other device nodes already use rather than inventing one: ioctl codes keyed to the module initial, `BTN_IOC_READ` 0x4201, `BTN_IOC_PRESSES` 0x4202, `BTN_IOC_STATUS` 0x4203 and `BTN_IOC_CLEAR` 0x4204, taking 0x42 as the one free slot between ADC at 0x41 and GPIO at 0x47, with `status` packing the debounced level in bit 0 and the count above bit 8 so a level and a count cannot be read from two different instants; a `Device` implementation with a text read for a human summary and a `clear` verb; registration as `btn0` in `vfs::devfs::init`; and a `button` userland tool with `status`, `read`, `count` and `clear`. The risk that cannot be engineered away is recorded where the pin is named: holding this button while power is applied or the chip is reset keeps it in ROM download mode and the system does not start, so nothing destructive should be bound to it. Two failures of my own belong in this entry because both cost time and both were mine. First, the board entered a watchdog reset loop immediately after the first flash of this build, and diagnosing it took several wrong turns: I suspected the watchdog firing during userland deployment, then measured `/proc/bootstat` at `userland_deploy_ms 368` against a 10-second timeout, which disproved that. The board had in fact reached the scheduler in 1985 ms and the hang was later; the captured boot showed it stopping after `flash: 16 MB usable` with no progress, so the kernel was hanging in the espfs mount and the watchdog was resetting it every cycle. The recovery was to erase only the fs partition, `0x820000` for `0x7D0000`, leaving NVS intact so Wi-Fi credentials, the SSH host key and the allowlist all survived, after which two firmwares booted cleanly. What corrupted espfs is not established and is recorded as unconfirmed rather than given a mechanism, though the partition had been rewritten many times during this session. Second, the first button flash silently did not take: my flash command reported nothing, the board booted the previous image, and reading `0x20000` back and comparing proved the flashed app was still `ws-gpio.bin`. Separately, the `button` binary was never built at all, because `kernel/build.rs` compiles userland from an explicit `APPS` list and adding a source file alone does nothing, which surfaced only when the shell answered `Error executing: /bin/button`; adding it to the list brought the embedded app count to 214. The `gpio` tool also gained a `read` verb, since `read` appeared in its usage text but no arm implemented it, which is what allowed the pin to be measured at all. A 16 MiB backup was taken from the recovered state before this cycle's flashing, `backups/esp32s3-flash-2026-12-11T1934-waveshare-net.bin`, sha256 `ad102899fcb213c02be8bfcb1e179cb9a2de631de93aec2d5f8016180f4e07f3`, which is the first dump to include the Wi-Fi record, `ESHK` and `ERAL` and therefore the first that restores a reachable, authorised node. Build PASS, image 2452 KB with sha256 `31cd42fb2e921dd8fc549f8326076614489ec122744bd75bb28b6c7a1a1636bf`, written at 0x20000 with a verified hash. The operator's three presses were counted as three with three releases and a last-press timestamp, which is the acceptance test for this cycle. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 58 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds fifty-nine entries against the hundred allowed.
+
+#### Next Steps:
+
+The button is a device, not yet a policy: nothing consumes `/dev/btn0` on its own, so the first use is a decision rather than a task. What the device already provides is enough to build on without new kernel work, since a task can read the packed status from one ioctl and act on a count it did not have to be watching for. The Reticulum shell remains the larger open item and is unblocked rather than blocked, with the shape agreed in conversation: per-message execution with output returned as reply content, no session state so `cd` and persistent programs do not work, prefixed content rather than `FIELD_COMMANDS` so it works from the client's ordinary message box, gated by the existing allowlist. Two facts should be settled before that code is written: whether Sideband offers arbitrary command ids to an ordinary peer, and that `parse_commands` matches keys with `as_u64` so a plugin-style string command name is currently skipped. Beyond Reticulum the queue is unchanged: the display stays dark until an ST7789 driver exists for GPIO 45/40/42/41/39 with its backlight on GPIO 46, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision. The espfs corruption is worth watching for recurrence, since the same symptom would present again as a boot loop that a reflash of the app partition does not fix.
+
+#### Files Modified:
+
+- kernel/src/drivers/button.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/main.rs
+- kernel/src/vfs/devfs.rs
+- kernel/build.rs
+- userland/apps/src/bin/button.rs
+- userland/apps/src/bin/gpio.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

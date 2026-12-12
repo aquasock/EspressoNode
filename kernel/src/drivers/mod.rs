@@ -1,5 +1,6 @@
 pub mod adc;
 pub mod ble;
+pub mod button;
 pub mod clock;
 pub mod crypto;
 pub mod device;

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use libc::{arg, close, open, print, println, read, write};
+use libc::{arg, close, ioctl, open, print, println, read, write};
 
 const O_RDONLY: u32 = 1;
 const O_WRONLY: u32 = 2;
@@ -98,6 +98,36 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
                 }
             } else {
                 1
+            }
+        }
+        "read" => {
+            if argc < 3 {
+                println!("Usage: gpio read <pin>");
+                return 1;
+            }
+            let pin_s = unsafe { arg(argv, 2) };
+            let pin: u8 = match pin_s.parse::<u8>() {
+                Ok(v) => v,
+                Err(_) => {
+                    println!("gpio: bad pin '{}'", pin_s);
+                    return 1;
+                }
+            };
+            // Read goes through ioctl, not the text command channel: the text
+            // path only carries setup verbs, and a level has to come back.
+            let fd = open("/dev/gpio", O_RDONLY);
+            if fd < 0 {
+                println!("gpio: cannot open /dev/gpio");
+                return 1;
+            }
+            let rc = ioctl(fd as i32, 0x4703 /* GPIO_IOC_READ */, pin as usize);
+            close(fd as i32);
+            if rc < 0 {
+                println!("gpio: read {} failed ({})", pin, rc);
+                1
+            } else {
+                println!("gpio: pin {} = {}", pin, rc);
+                0
             }
         }
         "toggle" => {

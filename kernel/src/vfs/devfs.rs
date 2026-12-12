@@ -164,6 +164,7 @@ pub fn init() -> KResult<Arc<DevFs>> {
     register(&devfs, "gpio", crate::drivers::gpio::devfs_device())?;
     register(&devfs, "watchdog", crate::drivers::watchdog::devfs_device())?;
     register(&devfs, "pwm0", crate::drivers::pwm::devfs_device())?;
+    register(&devfs, "btn0", crate::drivers::button::devfs_device())?;
     register(&devfs, "adc0", crate::drivers::adc::devfs_device())?;
     register(&devfs, "fb0", crate::drivers::fb::devfs_device())?;
 

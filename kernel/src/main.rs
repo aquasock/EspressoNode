@@ -124,6 +124,19 @@ fn main() -> ! {
         Err(e) => println!("[kernel] warning: devfs::init failed: {:?}", e),
     }
 
+    // The BOOT button. Configured here rather than lazily so the counters
+    // start from a known level: a first sample taken by `poll` while the pin
+    // was still a strapping input would be indistinguishable from a settled
+    // one, and a press held across boot would otherwise count as an edge the
+    // moment sampling began.
+    match drivers::button::init() {
+        Ok(()) => println!(
+            "[button] BOOT on GPIO{} ready as /dev/btn0",
+            drivers::button::BTN_GPIO
+        ),
+        Err(e) => println!("[kernel] warning: button::init failed: {:?}", e),
+    }
+
     let flash_cap = drivers::flash::capacity() as u32;
     println!("[kernel] flash: {} MB usable", flash_cap / (1024 * 1024));
     if flash_cap < layout::FLASH_SIZE {
@@ -503,6 +516,12 @@ fn sleep_ms(ms: u64) {
     let inicio = arch::xtensa::timer::uptime_ms();
     while arch::xtensa::timer::uptime_ms().saturating_sub(inicio) < ms {
         session::poll_uart_signals();
+        // Sampled here, not once per sleep: the heartbeat's period is 500 ms
+        // and a press on this board measured as short as 90 ms, so a sample
+        // per period would miss real presses. This loop runs whenever the
+        // heartbeat is idle, which is most of the time, and the poll is one
+        // register read plus arithmetic.
+        drivers::button::poll();
         scheduler::yield_now();
     }
 }
