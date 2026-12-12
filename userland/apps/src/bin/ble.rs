@@ -11,6 +11,11 @@ const BLE_SCAN_STATUS: u32 = 3;
 const BLE_HCI_PENDING: u32 = 4;
 const BLE_HCI_DRAIN: u32 = 5;
 const BLE_SCAN_STEP: u32 = 6;
+const BLE_CONNECT: u32 = 7;
+const BLE_CONN_STATUS: u32 = 8;
+const BLE_DISCONNECT: u32 = 9;
+const BLE_SEEN: u32 = 10;
+const BLE_CONNECT_INDEX: u32 = 11;
 const BLE_ADVERTISE_SYNC_DIAG: u32 = 0xD1A6; // DIAGNÓSTICO temporal (experimento de pila)
 
 /// ble(1): `ble status` (lee `/dev/ble0`, D-3) o `ble advertise` (ioctl → anuncia como
@@ -98,6 +103,78 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
                 3 => "scanning", 4 => "wait disable ack", _ => "?",
             };
             println!("scan step: {} ({})", rc, name);
+            0
+        }
+        "connidx" => {
+            if argc < 3 {
+                println!("Usage: ble connidx N   (N = index in 'ble seen' list, 0-based)");
+                return 1;
+            }
+            let s = unsafe { arg(argv, 2) };
+            let idx: usize = match s.parse() {
+                Ok(v) => v,
+                Err(_) => { println!("ble: '{}' is not a number", s); return 1; }
+            };
+            let rc = ioctl(fd, BLE_CONNECT_INDEX, idx);
+            if rc < 0 {
+                println!("ble connidx: failed ({}), is the index in range?", rc);
+                1
+            } else {
+                println!("BLE: connect requested for seen[{}]", idx);
+                0
+            }
+        }
+        "connect" => {
+            if argc < 3 {
+                println!("Usage: ble connect AA:BB:CC:DD:EE:FF");
+                return 1;
+            }
+            let s = unsafe { arg(argv, 2) };
+            let mut a = [0u8; 6];
+            let mut n = 0usize;
+            for part in s.split(|c| c == ':' || c == '-') {
+                if n >= 6 { break; }
+                match u8::from_str_radix(part, 16) {
+                    Ok(b) => { a[n] = b; n += 1; }
+                    Err(_) => { println!("ble: bad address '{}'", s); return 1; }
+                }
+            }
+            if n != 6 {
+                println!("ble: address needs six octets");
+                return 1;
+            }
+            // Little-endian packing to match how the controller reports it.
+            let mut packed: usize = 0;
+            for i in 0..6 { packed |= (a[i] as usize) << (8 * i); }
+            let rc = ioctl(fd, BLE_CONNECT, packed);
+            if rc < 0 {
+                println!("ble connect: failed ({})", rc);
+                1
+            } else {
+                println!("BLE: connect requested");
+                0
+            }
+        }
+        "conn" => {
+            let rc = ioctl(fd, BLE_CONN_STATUS, 0);
+            let step = ioctl(fd, BLE_SCAN_STEP, 0);
+            let label = match step {
+                5 => "connecting", 6 => "connected", 3 => "scanning", _ => "idle",
+            };
+            if rc < 0 || rc == usize::MAX as isize {
+                println!("link: none ({})", label);
+            } else {
+                println!("link: handle 0x{:04x} ({})", rc, label);
+            }
+            0
+        }
+        "disconnect" => {
+            let rc = ioctl(fd, BLE_DISCONNECT, 0);
+            if rc < 0 { println!("ble disconnect: failed ({})", rc); 1 }
+            else { println!("BLE: disconnected"); 0 }
+        }
+        "seen" => {
+            ioctl(fd, BLE_SEEN, 0);
             0
         }
         "pending" => {

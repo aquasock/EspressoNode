@@ -2056,3 +2056,35 @@ Connection is the next HCI step and it is a different shape from scanning: `LE C
 - User Test: N/A
 
 ---
+
+## 64 COMMIT Unreleased 2026-12-11T22:00:01-07:00
+
+#### Coming From:
+
+Unreleased 9863dab
+
+#### Purpose:
+
+Connect to the Rii K06 keyboard over BLE, taking the central role from scan to an established link.
+
+#### Outcome:
+
+The board connects to the K06 and holds the link, at `link: handle 0x0001` stable across thirty seconds of polling, which is the first time this kernel has held a BLE connection rather than only advertised. Getting there took five defects, every one of them mine, and the documentation the operator pointed at removed most of the guesswork about what the far end expects. That documentation lives in two sibling projects rather than this one: `Escapement/docs/bluetooth-bond.md` records the K06 pairing on hardware with its peer address and a 170-byte bond blob, and `TinyTang/docs/bt-profiles/k06-ble-keyboard-3aff.json` holds BlueZ's view of the same device, including the decoded HID report descriptor. The descriptor is what makes the rest of this tractable: report `0x01` is eight bytes with modifiers in byte 0, a constant byte 1 and six keycodes in bytes 2 to 7, which is the standard boot keyboard layout, so no runtime descriptor parsing is needed. The profile also names the consumer report `0x02` and the touchpad report `0x03`, so nothing about the device has to be discovered before it can be driven. Addresses are the one thing that cannot be taken from the documentation: Escapement recorded `DB:88:A7:81:DA:44` and TinyTang `D1:0E:38:F6:3A:FF`, and this board saw `D1:13:38:F6:3A:FF`, so the address regenerates across pairings and only the last two octets have been stable. Scanning and identifying by advertised name is therefore the only workable route, and the new `ble seen` list exists for that: it keeps up to eight advertisers with the name from their advertising data, which is what turned a stream of 911 anonymous reports into one line reading `D1:13:38:F6:3A:FF -61 dBm K06 BLE Keyboard`. The five defects are worth listing because four of them shared a shape -- a value that looked right and was silently not what was intended. First, `connect` was called directly from the ioctl, on a userland process's stack, and the board reset about a second later; `ble.rs` already carries the lesson that HCI writes belong in the net task, and this ignored it, so the request is now deferred the same way advertising and scanning are. Second, the connect was issued while a scan was still running, putting two commands in flight so their acknowledgements could not be told apart; a `ConnectPending` state now stops the scan and issues the connection on its acknowledgement. Third, that state was then never advanced, because `stop_scan` deliberately left the state alone and `poll` had no arm for it, so the disable acknowledgement arrived and was discarded -- the machine sat at step 5 with nothing happening. Fourth, and worst, the peer address was packed into the single `usize` an ioctl carries, which is four bytes on this 32-bit target, so a request for `D1:13:38:F6:3A:FF` became a connection attempt to `FF:FB:F6:38:FF:FB`, an address belonging to nothing; the fix is to pass an index into the seen list and let the kernel hold the bytes. That failure was diagnosed from the console line alone, which is why the connect path logs the address it actually used rather than only that it tried. Fifth, `poll` took the connector out of its mutex and then called a helper that took it again, so the second take returned None and the connection was never written while the state fell quietly back to idle. What is not established is anything above the link: no ATT traffic has been exchanged, so no MTU has been agreed and no service discovered, and the keyboard's notifications are not yet subscribed to. `ble pending` and `ble drain` both read zero while connected, which is consistent with a link that is up and idle rather than one being polled badly, but it is also what a broken inbound path would look like and the two have not been distinguished. A 16 MiB backup was taken before this commit, `backups/esp32s3-flash-2026-12-11T2159-waveshare-ble.bin`, sha256 `be5c281a50a243e80fc81c571410272c5665a32f62f528b5b813c0c22b92f8e0`, verified by the partition table parsing, the app region at 0x20000 hashing byte-identical to the flashed image, and all three NVS secrets present at `ESHK` 0xa000, `ERNS` 0xb000 and `ERAL` 0xc000. Build PASS. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 63 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-four entries against the hundred allowed.
+
+#### Next Steps:
+
+ATT is the next layer and nothing of it exists: L2CAP framing on the ACL channel, an MTU exchange, primary service discovery for `0x1812`, characteristic discovery for the Report characteristic `0x2A4D`, a CCCD write to subscribe, and then parsing report `0x01` into keycodes using the layout TinyTang's profile already documents. That is several hundred lines and a state machine with more states than this one, but the discipline that made the connection work applies unchanged: one request in flight, advance only on its reply, and log the values actually used rather than the values intended. Two things should be settled before it is written. The link is up only while the keyboard is out of pairing mode and the board has not been reflashed, so either ATT is developed against a live link in one sitting or the reconnect path is made first, and entry 63's bonded-reconnect question is now concrete: the K06 keeps its address stable until it is re-paired, so a reconnect after a reboot should work without pairing mode, and that is worth proving before it is relied on. And the operator should confirm whether the keyboard's LED shows a solid connected state, since that is the only independent evidence that the link is real rather than a handle this driver believes in. Wiring `ble_hci::render()` into `/proc/net/rns` is still outstanding from entry 63 and now has more to report. The character path from entry 62 is ready to receive a keystroke as soon as one can be produced. Beyond BLE the queue is unchanged: the Reticulum shell is unblocked with its two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/ble_hci.rs
+- kernel/src/drivers/ble.rs
+- userland/apps/src/bin/ble.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: N/A
+
+---

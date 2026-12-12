@@ -20,6 +20,16 @@ static ADVERTISE_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// live, and doing them in the caller's context hangs the board.
 static SCAN_REQUEST: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// A pending connect, carrying the six address bytes. Stored rather than passed
+/// through the queue because the queue's items are commands, not addresses.
+static CONNECT_REQUEST: [core::sync::atomic::AtomicU8; 6] = [
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+];
+static CONNECT_PENDING: AtomicBool = AtomicBool::new(false);
+static DISCONNECT_PENDING: AtomicBool = AtomicBool::new(false);
+
 pub fn init(
     bt_periph: esp_hal::peripherals::BT,
     init_ref: &'static esp_wifi::EspWifiController<'static>,
@@ -125,6 +135,27 @@ pub fn poll_advertise() {
         },
         _ => {}
     }
+
+    if CONNECT_PENDING.swap(false, Ordering::AcqRel) {
+        let mut a = [0u8; 6];
+        for i in 0..6 {
+            a[i] = CONNECT_REQUEST[i].load(Ordering::Acquire);
+        }
+        match crate::drivers::ble_hci::connect(a) {
+            Ok(()) => esp_println::println!(
+                "[ble] connecting to {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                a[5], a[4], a[3], a[2], a[1], a[0]
+            ),
+            Err(e) => esp_println::println!("[ble] connect failed: {:?}", e),
+        }
+    }
+
+    if DISCONNECT_PENDING.swap(false, Ordering::AcqRel) {
+        match crate::drivers::ble_hci::disconnect() {
+            Ok(()) => esp_println::println!("[ble] disconnected"),
+            Err(e) => esp_println::println!("[ble] disconnect failed: {:?}", e),
+        }
+    }
 }
 
 /// Asks the net task to begin or end a scan. Non-blocking, like `request_advertise`.
@@ -141,6 +172,11 @@ pub const BLE_SCAN_STATUS: u32 = 3;
 pub const BLE_HCI_PENDING: u32 = 4;
 pub const BLE_HCI_DRAIN: u32 = 5;
 pub const BLE_SCAN_STEP: u32 = 6;
+pub const BLE_CONNECT: u32 = 7;
+pub const BLE_CONN_STATUS: u32 = 8;
+pub const BLE_DISCONNECT: u32 = 9;
+pub const BLE_SEEN: u32 = 10;
+pub const BLE_CONNECT_INDEX: u32 = 11;
 /// DIAGNÓSTICO temporal (experimento de hipótesis de pila). Solo existe bajo la
 /// feature `diag-ble-sync`; el build por defecto NO lo compila (0xD1A6 cae en
 /// InvalidArgument). QUITAR el código tras cerrar el experimento.
@@ -168,7 +204,7 @@ impl crate::vfs::devfs::Device for BleDevice {
     fn write(&self, _off: u64, _buf: &[u8]) -> KResult<usize> {
         Err(KError::NotSupported)
     }
-    fn ioctl(&self, cmd: u32, _arg: usize) -> KResult<usize> {
+    fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
         match cmd {
             BLE_ADVERTISE => {
                 // D-4: ENCOLA (no bloquea al llamador); el net_task ejecuta las escrituras
@@ -194,6 +230,30 @@ impl crate::vfs::devfs::Device for BleDevice {
             BLE_HCI_PENDING => Ok(crate::drivers::ble_hci::hci_data_pending() as usize),
             BLE_HCI_DRAIN => Ok(crate::drivers::ble_hci::drain_all()),
             BLE_SCAN_STEP => Ok(crate::drivers::ble_hci::step_number()),
+            BLE_SEEN => {
+                // Rendered to the console rather than returned through ioctl:
+                // it is a list, and the ioctl ABI returns one word.
+                esp_println::print!("{}", crate::drivers::ble_hci::render_seen());
+                Ok(0)
+            }
+            BLE_CONNECT_INDEX => {
+                // Index into the seen list, not a packed address: six bytes do
+                // not fit the usize an ioctl returns on a 32-bit target.
+                let a = match crate::drivers::ble_hci::seen_addr(arg) {
+                    Some(a) => a,
+                    None => return Err(KError::InvalidArgument),
+                };
+                for i in 0..6 {
+                    CONNECT_REQUEST[i].store(a[i], Ordering::Release);
+                }
+                CONNECT_PENDING.store(true, Ordering::Release);
+                Ok(0)
+            }
+            BLE_CONN_STATUS => Ok(crate::drivers::ble_hci::handle().map(|h| h as usize).unwrap_or(usize::MAX)),
+            BLE_DISCONNECT => {
+                DISCONNECT_PENDING.store(true, Ordering::Release);
+                Ok(0)
+            }
 
             #[cfg(feature = "diag-ble-sync")]
             BLE_ADVERTISE_SYNC_DIAG => {

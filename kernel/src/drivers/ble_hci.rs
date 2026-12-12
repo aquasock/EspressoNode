@@ -38,9 +38,11 @@
 //! held, put it back.
 
 use crate::prelude::*;
-use bt_hci::cmd::le::{LeSetScanEnable, LeSetScanParams};
+use bt_hci::cmd::le::{LeCreateConn, LeSetScanEnable, LeSetScanParams};
 use bt_hci::cmd::Cmd;
-use bt_hci::param::{AddrKind, BdAddr, Duration, LeScanKind, ScanningFilterPolicy};
+use bt_hci::param::{
+    AddrKind, BdAddr, ConnHandle, Duration, LeScanKind, ScanningFilterPolicy,
+};
 use bt_hci::transport::WithIndicator;
 use bt_hci::{ControllerToHostPacket, ReadHci, WriteHci};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -79,6 +81,17 @@ enum Step {
     ScanEnablePending,
     Scanning,
     ScanDisablePending,
+    /// A connect was requested while scanning; the scan is being stopped first
+    /// and LE Create Connection follows on the disable acknowledgement.
+    ///
+    /// Issuing both commands back to back would put two replies in the queue,
+    /// and the state machine would have no way to tell which acknowledgement
+    /// belonged to which command.
+    ConnectPending,
+    /// LE Create Connection issued; waiting for Connection Complete.
+    Connecting,
+    /// Connected; ATT traffic above this point is not implemented yet.
+    Connected,
 }
 
 static STEP: Mutex<Step> = Mutex::new(Step::Idle);
@@ -133,7 +146,12 @@ pub fn stop_scan() -> KResult<()> {
     let r = send(&mut conn, LeSetScanEnable::new(false, false));
     put_connector(conn);
     if r.is_ok() {
-        *STEP.lock() = Step::ScanDisablePending;
+        // Only demote to a plain disable if a connect is not already waiting on
+        // this stop; otherwise the waiting state would be lost and the connect
+        // would never be issued.
+        if *STEP.lock() != Step::ConnectPending {
+            *STEP.lock() = Step::ScanDisablePending;
+        }
     }
     r
 }
@@ -146,6 +164,8 @@ pub fn poll() -> usize {
     if step == Step::Idle {
         return 0;
     }
+    // A connected link must keep draining events even though no scan is running:
+    // that is where notifications arrive from here on.
 
     let mut conn = match take_connector() {
         Some(c) => c,
@@ -183,6 +203,14 @@ pub fn poll() -> usize {
     // single poll saw no answer.
     if command_complete {
         match step {
+            Step::Connecting => {
+                // Connection Complete arrives as its own event, handled in
+                // note_event; the command's own reply only confirms the attempt
+                // started. If a handle appeared, the link is up.
+                if HANDLE.lock().is_some() {
+                    *STEP.lock() = Step::Connected;
+                }
+            }
             Step::ScanParamsPending => {
                 if send(&mut conn, LeSetScanEnable::new(true, false)).is_ok() {
                     *STEP.lock() = Step::ScanEnablePending;
@@ -195,6 +223,25 @@ pub fn poll() -> usize {
             Step::ScanDisablePending => {
                 SCANNING.store(false, Ordering::Release);
                 *STEP.lock() = Step::Idle;
+            }
+            Step::ConnectPending => {
+                // This acknowledgement is the scan-disable sent by `connect`.
+                //
+                // `connect` sets ConnectPending and then calls `stop_scan`, which
+                // leaves the state alone so the pending connect is not lost --
+                // but that meant the acknowledgement arrived while the machine
+                // was in ConnectPending, so the ScanDisablePending arm above
+                // never ran and the connect was never issued. A scan that stopped
+                // successfully and then nothing happened was the symptom.
+                SCANNING.store(false, Ordering::Release);
+                if let Some((addr, _)) = peer() {
+                    // The connector held here is the one to use; taking another
+                    // would fail because this one is out of the mutex.
+                    let _ = issue_connect(&mut conn, addr);
+                }
+                if *STEP.lock() != Step::Connecting {
+                    *STEP.lock() = Step::Idle;
+                }
             }
             _ => {}
         }
@@ -226,9 +273,25 @@ fn note_event(ev: &bt_hci::event::Event<'_>) {
                     let n = core::cmp::min(raw.len(), 6);
                     a[..n].copy_from_slice(&raw[..n]);
                     *LAST_ADDR.lock() = Some((a, rep.rssi));
+                    note_peer(a, rep.rssi, rep.data);
                 } else {
                     EVENTS_OTHER.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+        }
+        Event::Le(LeEvent::LeConnectionComplete(cc)) => {
+            if cc.status == bt_hci::param::Status::SUCCESS {
+                *HANDLE.lock() = Some(cc.handle.into_inner());
+                // The peer address the controller reports is authoritative: it is
+                // what the link is actually bound to, which for a random address
+                // need not be byte-identical to what the scan saw if the device
+                // rotated it between report and connect.
+                let mut a = [0u8; 6];
+                let n = core::cmp::min(cc.peer_addr.raw().len(), 6);
+                a[..n].copy_from_slice(&cc.peer_addr.raw()[..n]);
+                *PEER.lock() = Some((a, 0));
+            } else {
+                EVENTS_OTHER.fetch_add(1, Ordering::Relaxed);
             }
         }
         _ => {
@@ -277,7 +340,131 @@ pub fn drain_all() -> usize {
     n
 }
 
-/// 0 idle, 1 params pending, 2 enable pending, 3 scanning, 4 disable pending
+/// Connection handle once established, and the peer it belongs to.
+///
+/// Eight-bit address and int8 RSSI, matching what an advertising report carries,
+/// so a caller can scan, pick a report and connect to it without re-encoding.
+static HANDLE: Mutex<Option<u16>> = Mutex::new(None);
+static PEER: Mutex<Option<([u8; 6], u8)>> = Mutex::new(None);
+
+/// Up to this many distinct advertisers are remembered, with the name from
+/// their advertising data when one is present.
+///
+/// A list rather than only the most recent report, because the whole point is to
+/// pick one device out of a crowd: a keyboard is identified by what it calls
+/// itself, and a single "last seen" is whatever advertised most recently.
+const SEEN_MAX: usize = 8;
+
+struct Seen {
+    addr: [u8; 6],
+    rssi: i8,
+    name: [u8; 20],
+    name_len: usize,
+}
+
+static SEEN: Mutex<[Option<Seen>; SEEN_MAX]> = Mutex::new([const { None }; SEEN_MAX]);
+static SEEN_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Finds the length-type entry for a device name in advertising data.
+///
+/// AD structures are a length byte, a type byte, then that many bytes minus one
+/// of payload. Types 0x08 and 0x09 are shortened and complete local name; a
+/// keyboard that is not connectable yet often sends the shortened form.
+fn adv_name(data: &[u8]) -> Option<&[u8]> {
+    let mut i = 0usize;
+    while i < data.len() {
+        let len = data[i] as usize;
+        if len == 0 || i + 1 + len > data.len() {
+            return None;
+        }
+        let ty = data[i + 1];
+        if ty == 0x08 || ty == 0x09 {
+            let start = i + 2;
+            let end = i + 1 + len;
+            if end > start {
+                return Some(&data[start..end]);
+            }
+        }
+        i += 1 + len;
+    }
+    None
+}
+
+/// Records or refreshes an advertiser.
+fn note_peer(addr: [u8; 6], rssi: i8, data: &[u8]) {
+    let mut seen = SEEN.lock();
+    let mut free: Option<usize> = None;
+    for i in 0..SEEN_MAX {
+        match &mut seen[i] {
+            Some(s) if s.addr == addr => {
+                s.rssi = rssi;
+                if let Some(found) = adv_name(data) {
+                    let n = core::cmp::min(found.len(), s.name.len());
+                    s.name[..n].copy_from_slice(&found[..n]);
+                    s.name_len = n;
+                }
+                return;
+            }
+            Some(_) => {}
+            None => {
+                if free.is_none() {
+                    free = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(i) = free {
+        let mut name = [0u8; 20];
+        let mut name_len = 0usize;
+        if let Some(n) = adv_name(data) {
+            name_len = core::cmp::min(n.len(), name.len());
+            name[..name_len].copy_from_slice(&n[..name_len]);
+        }
+        seen[i] = Some(Seen { addr, rssi, name, name_len });
+        SEEN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Address of the nth remembered advertiser, if present.
+///
+/// Exists because a six-byte address does not fit the single `usize` an ioctl
+/// carries on this 32-bit target. The first version packed the address into that
+/// word and the top two octets were silently dropped, so a request for
+/// D1:13:38:F6:3A:FF became a connection attempt to FF:FB:F6:38:FF:FB -- an
+/// address belonging to nothing. Passing an index avoids the encoding entirely.
+pub fn seen_addr(index: usize) -> Option<[u8; 6]> {
+    let seen = SEEN.lock();
+    seen.get(index).and_then(|s| s.as_ref()).map(|s| s.addr)
+}
+
+/// Renders the remembered advertisers, newest slot first, for the console.
+pub fn render_seen() -> alloc::string::String {
+    let seen = SEEN.lock();
+    let mut s = alloc::string::String::new();
+    for i in 0..SEEN_MAX {
+        if let Some(p) = &seen[i] {
+            let a = p.addr;
+            let mut line = alloc::format!(
+                "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}  {:4} dBm  ",
+                a[5], a[4], a[3], a[2], a[1], a[0], p.rssi
+            );
+            if p.name_len > 0 {
+                if let Ok(n) = core::str::from_utf8(&p.name[..p.name_len]) {
+                    line.push_str(n);
+                }
+            }
+            line.push('\n');
+            s.push_str(&line);
+        }
+    }
+    if s.is_empty() {
+        s.push_str("(no advertisers seen)\n");
+    }
+    s
+}
+
+/// 0 idle, 1 params pending, 2 enable pending, 3 scanning, 4 disable pending,
+/// 5 connecting, 6 connected
 pub fn step_number() -> usize {
     match *STEP.lock() {
         Step::Idle => 0,
@@ -285,7 +472,108 @@ pub fn step_number() -> usize {
         Step::ScanEnablePending => 2,
         Step::Scanning => 3,
         Step::ScanDisablePending => 4,
+        Step::ConnectPending => 5,
+        Step::Connecting => 6,
+        Step::Connected => 7,
     }
+}
+
+/// Connects to a peer found by scanning.
+///
+/// The address comes from an advertising report, so the caller passes what the
+/// scan already saw rather than a value typed in: a K06 reports a random static
+/// address, and two pairings of the same keyboard were recorded with different
+/// addresses (DB:88:A7:81:DA:44 by the T-Watch and D1:0E:38:F6:3A:FF by the
+/// Tang), so hard-coding one would be wrong the next time it is re-paired.
+///
+/// Scanning stops first. A controller that is scanning while asked to connect
+/// either refuses the command or keeps reporting advertisements that the state
+/// machine has to interleave with connection events, and neither is useful here.
+pub fn connect(addr: [u8; 6]) -> KResult<()> {
+    *PEER.lock() = Some((addr, 0));
+
+    // Stop scanning first, and let the state machine issue the connection once
+    // the disable has been acknowledged. `poll` does that from `ConnectPending`.
+    if SCANNING.load(Ordering::Acquire) || *STEP.lock() == Step::Scanning {
+        *STEP.lock() = Step::ConnectPending;
+        return stop_scan();
+    }
+
+    let mut conn = match take_connector() {
+        Some(c) => c,
+        None => return Err(KError::NotSupported),
+    };
+    let r = issue_connect(&mut conn, addr);
+    put_connector(conn);
+    r
+}
+
+/// Writes LE Create Connection on a connector the caller already owns.
+///
+/// Taking the connector from the mutex inside here was a defect: `connect` calls
+/// this after `stop_scan` has returned it, but `poll` calls it while it is still
+/// holding one, so `take_connector` returned None and the connection was never
+/// issued -- the state fell back to idle and the keyboard saw nothing.
+fn issue_connect(conn: &mut BleConnector<'static>, addr: [u8; 6]) -> KResult<()> {
+    let r = send(
+        conn,
+        LeCreateConn::new(
+            Duration::<10_000>::from_u16(0x0060), // 60 ms scan interval
+            Duration::<10_000>::from_u16(0x0030), // 30 ms scan window
+            false,
+            AddrKind::RANDOM, // a K06 reports a random static address
+            BdAddr::new(addr),
+            AddrKind::PUBLIC,
+            Duration::<1_250>::from_u16(24),  // 30 ms min interval
+            Duration::<1_250>::from_u16(40),  // 50 ms max interval
+            0,                                 // no peripheral latency
+            Duration::<10_000>::from_u16(400), // 4 s supervision timeout
+            Duration::<625>::from_u16(0),
+            Duration::<625>::from_u16(0),
+        ),
+    );
+
+    if r.is_ok() {
+        *STEP.lock() = Step::Connecting;
+    }
+    r
+}
+
+/// The connection handle, once a link is up.
+pub fn handle() -> Option<u16> {
+    *HANDLE.lock()
+}
+
+/// The peer this link belongs to, as scanned.
+pub fn peer() -> Option<([u8; 6], u8)> {
+    *PEER.lock()
+}
+
+pub fn disconnect() -> KResult<()> {
+    let h = match handle() {
+        Some(h) => h,
+        None => return Err(KError::NotSupported),
+    };
+    let mut conn = match take_connector() {
+        Some(c) => c,
+        None => return Err(KError::NotSupported),
+    };
+    // Handle 0x0000 terminating a connection is not portable; ask for a
+    // deliberate disconnect so the keyboard drops the link and can be reused.
+    let cmd = bt_hci::cmd::link_control::Disconnect::new(
+        ConnHandle::new(h),
+        // No "local host terminated" variant exists in this enum; the remote
+        // user-terminated reason is the closest that a keyboard will treat as
+        // a deliberate hang-up rather than an error.
+        bt_hci::param::DisconnectReason::RemoteUserTerminatedConn,
+    );
+    let r = send(&mut conn, cmd);
+    put_connector(conn);
+    if r.is_ok() {
+        *HANDLE.lock() = None;
+        *STEP.lock() = Step::Idle;
+    }
+    r
 }
 
 pub fn is_scanning() -> bool {
