@@ -49,8 +49,13 @@ const SPI_INIT_HZ: u32 = 400_000;
 /// harness are, and 4 MHz measured clean on this unit.
 const SPI_RUN_HZ: u32 = 4_000_000;
 
-/// Select pin: SJ1 bridged, so D4 at GPIO 7 (BRD-009).
-const SD_CS_PIN: u8 = 7;
+/// Card select.
+///
+/// On the ASX00061 carrier this was GPIO 7, routed by the SJ1 solder jumper. On
+/// the Waveshare ESP32-S3-LCD-1.47B the socket is internal and wired for SDMMC,
+/// where D3 doubles as the SPI chip select; in SPI mode the same pin selects the
+/// card, and it is GPIO 21 here.
+const SD_CS_PIN: u8 = 21;
 
 const CMD0: u8 = 0;
 const CMD8: u8 = 8;

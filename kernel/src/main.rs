@@ -265,47 +265,33 @@ fn main() -> ! {
 
     // Telemetry sources. A failure is reported and leaves the fields absent.
     drivers::sensors::init();
+    // SPI2 now serves the Waveshare's own TF slot rather than the carrier's
+    // harness: SCK 14, CMD/MOSI 15, D0/MISO 16, with CS on 21. The carrier's
+    // SCLK/MOSI/MISO at 48/38/47 are not broken out on this board's headers at
+    // all, which is why nothing answered when it probed them.
     if let Err(e) = drivers::spi::init(
         peripherals.SPI2,
-        peripherals.GPIO48,
-        peripherals.GPIO38,
-        peripherals.GPIO47,
+        peripherals.GPIO14,
+        peripherals.GPIO15,
+        peripherals.GPIO16,
     ) {
         println!("[kernel] warning: spi::init failed: {:?}", e);
     }
 
-    // The panel shares SCLK and MOSI with the card (BRD-007, BRD-009), so its
-    // own select is the only thing that keeps it out of the card's traffic.
+    // No panel is brought up, and no panel pin is touched.
     //
-    // Nothing drove that select, so it floated: with no card driver yet this
-    // was harmless, and once the card started clocking sectors the controller
-    // latched them, which is the pixel snow on the display. Deselecting here
-    // and holding the panel in reset gives both pins a defined level, and the
-    // panel is left silent until it grows a driver of its own.
+    // On the carrier the SSD1351 shared SCLK and MOSI with the card, so its
+    // select and reset had to be driven to keep it off the bus. That wiring is
+    // gone with the carrier, and on this board the two pins it used are the TF
+    // slot's own data lines -- GPIO 18 is D1 and GPIO 17 is D2. Driving them
+    // would be driving the card, so neither is configured and the panel driver
+    // is not called. SPI mode leaves D1 and D2 unused, which is why the probe
+    // still passes, but that is no reason to hold a data line at a fixed level.
     //
-    // Order matters: the select is set before reset is raised, so the panel
-    // cannot see the state of the bus while it is coming out of reset.
-    const PANEL_CS_GPIO: u8 = 18;
-    const PANEL_RST_GPIO: u8 = 10;
-    if let Err(e) = drivers::gpio::configure(PANEL_CS_GPIO, drivers::gpio::PinMode::Output)
-        .and_then(|_| drivers::gpio::write(PANEL_CS_GPIO, true))
-        .and_then(|_| drivers::gpio::configure(PANEL_RST_GPIO, drivers::gpio::PinMode::Output))
-        .and_then(|_| drivers::gpio::write(PANEL_RST_GPIO, false))
-    {
-        println!("[kernel] warning: panel select/reset not configured: {:?}", e);
-    }
-
-    // The panel is brought up here, before the card, on a bus nothing else has
-    // used yet. That is the cleanest possible first light: no card traffic has
-    // ever run on the shared clock and data lines, so if the screen stays dark
-    // there is nothing to blame but this driver.
-    //
-    // This also releases the reset the block above holds the panel in, which is
-    // the only thing that makes it visible at all.
-    match drivers::panel::bring_up() {
-        Ok(()) => println!("[panel] SSD1351 up, fill and bands drawn"),
-        Err(e) => println!("[panel] not brought up ({:?})", e),
-    }
+    // The display this board actually has is an ST7789 on GPIO 45/40/42/41/39
+    // with its backlight on GPIO 46. It needs a driver of its own rather than a
+    // port of the SSD1351 one, and it stays dark until it gets one.
+    println!("[panel] no panel driver on this board; ST7789 not yet supported");
 
     // The card is brought up here rather than on first use so a boot log says
     // whether storage exists. A missing card is not a warning: the socket is

@@ -1728,3 +1728,35 @@ None.
 - User Test: N/A
 
 ---
+
+## 54 COMMIT Unreleased 2026-12-11T18:21:55-07:00
+
+#### Coming From:
+
+Unreleased 03c0ba0
+
+#### Purpose:
+
+Move EspressoNode onto the Waveshare ESP32-S3-LCD-1.47B by repointing the SPI bus and card select at that board's onboard TF slot, and record a verified 16 MiB backup of the result.
+
+#### Outcome:
+
+The card is visible on the new board and the earlier pin analysis is superseded by measurement. SPI2 moved from SCK/MOSI/MISO at GPIO 48/38/47 to GPIO 14/15/16, and the card select from GPIO 7 to GPIO 21, because the Waveshare's header breaks out only GPIO 0 and 2 through 11, so none of the carrier's three SPI pins exist on this board and the driver had been clocking pads with no copper attached. The SSD1351 is also gone: its select and reset were GPIO 18 and 17, which on this board are the TF slot's D1 and D2, so both the panel bring-up call and the earlier block that drove GPIO 18 high were removed rather than left holding a data line at a fixed level, and the boot log now says the driver is skipped for this board instead of claiming the part is up. `sdprobe` was repointed the same way, its three candidate pins collapsing to GPIO 21 repeated, since one internal socket is not a choice between jumpers. The build compiled clean and the image was flashed at 0x20000 with its hash verified, and `sdprobe` then reported CMD8 echo 000001aa for a v2 card, OCR c0ff8000 for SDHC/SDXC with sector addressing, block 0 signature aa55, partition 1 type 0c at LBA 2048, and volume label TINYNODE, ending in PASS; `df` showed the volume mounted at /mnt/sd as fat32 with 124968064 KiB total, and `ls /mnt/sd` listed the card's existing files. A full read of 0x0 to 0x1000000 returned 16777216 bytes in 387.7 seconds to `backups/esp32s3-flash-2026-12-11T1821-waveshare.bin`, sha256 `1dcd6c99a97c880c2e31b93fa2721c6c438e8e5a395cebe39a8c5c70c4b1ace6`, verified by the e9 bootloader magic at 0x0, the aa50 table magic at 0x8000 with all six partitions at their expected offsets, and an app region at 0x20000 hashing to f6ee3ceffa30889a5b7465fe2a23e3d2b72cca1fa8a577f307c36be749c9b97f, byte-identical to the flashed image, so the dump matches the firmware that is actually running; this supersedes the backup taken at 18:04, which was captured before the panel-pin correction and therefore described a build that was never intended to ship. That supersession was avoidable and the cost is recorded rather than hidden: the stale panel block was found while drafting this entry, after the first dump had already completed, so correcting it forced a rebuild, a reflash, a second boot test and a second 16 MiB dump, for a change that did not alter what the probe reported. The NVS in this dump carries `ERNS` at 0xb000 for the Reticulum identity but not `ESHK` or `ERAL`, which is expected on a fresh board whose EspFs was reformatted: no SSH host key has been generated yet and no peer has been authorised, so a restore yields a node that is reachable but refuses every connection until both exist. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 53 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, allowed Status values and `---` closing the entry, and confirmed the log holds fifty-four entries against the hundred allowed.
+
+#### Next Steps:
+
+Three things stand between this board and being the node the Nano was, and none of them is code. The carrier's I2C is still unconnected, so the four sensors and the GNSS are absent, and that absence removes the only offline clock source this project had: the Nano read UTC at boot from the GNSS receiver's battery-backed clock under RNS-013, whereas this board depends on SNTP over Wi-Fi and will read 1970 and refuse to announce until the network sets it. Wi-Fi credentials are the next requirement, since NVS is blank and the compiled default is the placeholder `your-2.4GHz-ssid`, after which the allowlist needs the operator's Sideband identity and an operator SSH key needs generating. Separately the display is dark by design rather than by fault: the Waveshare's panel is an ST7789 on GPIO 45/40/42/41/39 with a backlight on GPIO 46 that must be driven, which is a new driver rather than a port of the SSD1351 one. Two facts about this hardware are worth carrying forward because rediscovering them costs an afternoon: the board will not boot this kernel under its factory IDF 5.5.1 bootloader, whose chip-revision check rejects the image, so the espflash second-stage loader from the Nano backup is now at 0x0 and any future write of a different bootloader reintroduces that failure; and the header exposes only GPIO 0 and 2 through 11, so the carrier harness as a whole will not fit and any future peripheral must be chosen against that constraint. Beyond the hardware move the queue is unchanged: the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/main.rs
+- kernel/src/drivers/sd.rs
+- userland/apps/src/bin/sdprobe.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: N/A
+
+---

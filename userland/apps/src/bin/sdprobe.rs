@@ -43,8 +43,11 @@ const SPI_DATA_HZ: u32 = 4_000_000;
 /// of it -- and the display shares SCLK, so "the next user" is not hypothetical.
 const SPI_DEFAULT_HZ: u32 = 10_000_000;
 
-/// D4, D3, D2 in that order, as GPIO numbers on this board (BRD-006).
-const CS_CANDIDATES: [u8; 3] = [7, 6, 5];
+/// On the ASX00061 carrier the select was one of three solder jumpers, so this
+/// probed D4, D3 and D2 at GPIO 7, 6 and 5. On the Waveshare ESP32-S3-LCD-1.47B
+/// the socket is internal and select is D3 at GPIO 21, with no alternative, so
+/// the same pin is tried three times rather than pretending there are choices.
+const CS_CANDIDATES: [u8; 3] = [21, 21, 21];
 
 const CMD0: u8 = 0;
 const CMD8: u8 = 8;
