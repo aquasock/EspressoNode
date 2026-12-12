@@ -1821,3 +1821,33 @@ The board now keeps correct time with no network, which is the last of the three
 - User Test: N/A
 
 ---
+
+## 57 COMMIT Unreleased 2026-12-11T19:01:04-07:00
+
+#### Coming From:
+
+Unreleased 958a828
+
+#### Purpose:
+
+Put the Waveshare on the network and authorise the operator's client, which is what every earlier hardware cycle was a prerequisite for.
+
+#### Outcome:
+
+The board is on Wi-Fi, authorised, announcing and keeping correct time from the GNSS, so the three gaps left by the port are now closed together. Credentials went in over the serial console with `wifi connect`, never into the tree: the operator supplied the SSID and the password from a local file, the console command wrote them to NVS, and the git-ignored `kernel/src/wifi_credentials.rs` remains the untouched template, so no secret entered the repository or the image. `ifconfig` then reported `wlan0` up with `inet 10.10.0.32` on SSID `yogurt`, and the MAC is `7c:0c:5f:4a:2b:94`, which is the address recorded when the board was identified. The SSH host key generated itself on that first association, logged as `[ssh] generating persistent Ed25519 host key via TRNG` and `persisted to NVS (0x0000_A000)` with fingerprint `SHA256:xrBljhGRSvfEvVHraSHYfIzTyhnmhI1xZ++mIuYnpl0`, so the `ESHK` block that was absent from the 18:21 backup now exists; a host-side connection returned the banner `SSH-2.0-EspressoOS_0.1`, which proves the TCP path and the server are both live. `rns allow bf47faf8b2b9421f95781c49eda57600 1000` was accepted, moving `allow_mode` to `list` with one entry, and the node then reported `announced: true` with `announces_tx: 1` and `last_announce_size: 167` against destination `4f21e878c4528c17430c6d113e6fe78a` and LXMF delivery `dbc7b28a041f47e76c182d8c0b451cee`, which is the announce that was deferred in every log since the port because the clock read 1970. That the clock is what unblocked it is confirmed in the same capture, which reads `clock_source: gps_fix` while `clock_sntp: retrying` and `clock_sntp_last: refused by clock (better source)` across four attempts: SNTP reached a server and was turned away because `Source::GpsFix` outranks `Source::Ntp`, which is the rank rule in `kernel/src/drivers/clock.rs` observed on hardware for the first time rather than only predicted. One host-side consequence was acted on: Sideband's UDP interface had `forward_ip = 10.10.0.37`, the address the Nano held, and the board's MAC changed with the hardware, so it came up at `10.10.0.32` instead. That line was changed to the new address in `~/.reticulum/config` after backing the file up, with `diff` confirming the edit is exactly one line and nothing else, and the stale-address failure mode is recorded because it is silent: a forward to an address nothing answers reads as an absent node rather than a misconfiguration. ICMP does not answer from the host while TCP does, so `ping` reports 100 percent loss against a board whose port 22 is open, which is `smoltcp` not replying to echo rather than a connectivity fault and should not be read as one. No code changed and nothing was built or deployed, so the image on the board is unchanged from sha256 `f65102b0491f382047f104dc5823719f8ca8c2b59d261a3adfb0f3d7c848f741`. The operator has not yet confirmed a round trip from Sideband, which could not be attempted because no Reticulum daemon was running when the network came up, so User Test is recorded as NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 56 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, and confirmed the log holds fifty-seven entries against the hundred allowed.
+
+#### Next Steps:
+
+The operator should start Sideband, which will now forward to 10.10.0.32, and confirm the node appears and answers; entering the SSID and password at the serial console rather than in the image means a reflash from this point does not carry them, and re-flashing the app partition alone does not disturb NVS, so the proof that survives is that the board rejoins `yogurt` unaided after a reset. A fresh backup should be taken once that is confirmed, because the 18:21 dump predates all three NVS writes this cycle made -- the Wi-Fi record, `ESHK` and `ERAL` -- and a restore from it would return a node that is on no network, holds no host key and authorises nobody. Credentials and state having arrived, the Reticulum shell deferred at entry 49 is now the next real decision rather than blocked work, and the shape settled in conversation before this cycle is the one to build: per-message execution with output returned as reply, no session state, prefixed content rather than `FIELD_COMMANDS` so it works from the client's ordinary message box, gated by this same allowlist and therefore by the single identity just added. Two facts are worth settling before that code is written: whether Sideband offers arbitrary command ids to an ordinary peer, which decides whether the protocol-native field is usable at all, and that `parse_commands` matches keys with `as_u64` so a plugin-style string command name is currently skipped. Beyond that the queue is unchanged: the display stays dark until an ST7789 driver exists for GPIO 45/40/42/41/39 with its backlight on GPIO 46, the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---
