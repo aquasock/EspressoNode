@@ -10,6 +10,13 @@ pub type Pid = u32;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ProcessState {
     Running,
+    /// Alive, but not scheduled: the job is suspended.
+    ///
+    /// Distinct from `Zombie` because a stopped process has not finished, cannot be
+    /// reaped, and can be resumed. Keeping it out of `Zombie` is what makes `wait`
+    /// able to *report* a stop without consuming it, which is the whole mechanism a
+    /// shell needs to say "stopped" and later run `fg`.
+    Stopped,
     Zombie,
 }
 
@@ -52,6 +59,11 @@ pub struct Process {
     pub session_id: u32,
 
     pub pending_signals: u32,
+    /// The signal that suspended this process, once `state` is `Stopped`.
+    ///
+    /// A shell reports it (`Stopped (signal)`), and `SIGCONT` clears it. Zero when
+    /// the process is not stopped.
+    pub stop_signal: i32,
     pub signal_handlers: [usize; 32],
     pub signal_restorers: [usize; 32],
     pub saved_signal_context: Option<esp_hal::xtensa_lx_rt::exception::Context>,
@@ -254,6 +266,7 @@ pub fn register_process(
         nice,
         session_id,
         pending_signals: 0,
+        stop_signal: 0,
         signal_handlers: [0; 32],
         signal_restorers: [0; 32],
         saved_signal_context: None,
@@ -450,6 +463,50 @@ pub fn fault_caller_info() -> (Pid, u16, String) {
         }
     }
     (0, 0, String::from("user"))
+}
+
+/// Resumes a stopped process, reporting whether it was stopped at all.
+///
+/// The counterpart to the `SIGSTOP`/`SIGTSTP` default. Unblocking the task is what
+/// makes the process run again; clearing `stop_signal` is what makes a later `wait`
+/// stop reporting it as suspended. Both matter: leaving the state alone would make a
+/// resumed process look stopped to every observer.
+pub fn continue_process(pid: Pid) -> KResult<()> {
+    let mut pt = PROCESS_TABLE.lock();
+    let proc = pt.table.get_mut(&pid).ok_or(KError::NotFound)?;
+    if proc.state == ProcessState::Zombie {
+        // Signalling a dead process is not an error worth raising: any delivery
+        // races with exit, and a `SIGCONT` that arrives a moment late is ordinary.
+        return Ok(());
+    }
+    proc.state = ProcessState::Running;
+    proc.stop_signal = 0;
+    let main_task = proc.main_task;
+    drop(pt);
+    super::unblock_task(main_task);
+    Ok(())
+}
+
+/// Reports a stopped child without consuming it, and clears the record.
+///
+/// Returns `(pid, stop_signal)`. The stop is cleared as it is reported because a
+/// shell that has been told once should not be told again on the next `wait`; the
+/// process itself is untouched and still stopped, so a second `wait` blocks until
+/// something new happens rather than repeating the old news.
+pub fn take_stopped_child_matching(parent: Pid, target_pid: Pid) -> Option<(Pid, i32)> {
+    let mut pt = PROCESS_TABLE.lock();
+    let child = pt.table.get(&parent)?.children.iter().copied().find(|&c| {
+        (target_pid == 0 || c == target_pid)
+            && pt
+                .table
+                .get(&c)
+                .map(|p| p.state == ProcessState::Stopped && p.stop_signal != 0)
+                .unwrap_or(false)
+    })?;
+    let proc = pt.table.get_mut(&child)?;
+    let sig = proc.stop_signal;
+    proc.stop_signal = 0;
+    Some((child, sig))
 }
 
 pub fn terminate_current_on_fault(code: i32) {
@@ -756,6 +813,28 @@ pub fn check_signals(save_frame: &mut esp_hal::xtensa_lx_rt::exception::Context)
         // alongside SIGINT: POSIX makes its default "terminate and dump core", and
         // leaving it out meant a `^\` at a terminal did nothing at all, which reads
         // as a broken terminal rather than an unimplemented default.
+        // Suspension. Unlike the terminating defaults this does not end anything, so
+        // it cannot be handled the same way: the task stays in the table, blocked and
+        // resumable, and the parent is woken so a shell can report it.
+        //
+        // SIGSTOP and SIGTSTP differ only in whether they can be caught, and both are
+        // delivered here because a process that installed a handler for SIGTSTP has
+        // already taken the earlier branch.
+        if sig == 19 || sig == 20 {
+            proc.state = ProcessState::Stopped;
+            proc.stop_signal = sig as i32;
+            let main_task = proc.main_task;
+            let parent_task = proc
+                .parent_pid
+                .and_then(|p| pt.table.get(&p))
+                .map(|p| p.main_task);
+            drop(pt);
+            super::block_task(main_task);
+            if let Some(t) = parent_task {
+                super::unblock_task(t);
+            }
+            return true;
+        }
         if sig == 9 || sig == 2 || sig == 3 || sig == 15 {
             drop(pt);
             // Terminate in place and switch away, the way the fault path does,

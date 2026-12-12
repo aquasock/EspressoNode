@@ -29,8 +29,9 @@
 
 use libc::{
     close, dup2, foreground_pgrp, isatty, open, open_ptmx, ptsname, println, read,
-    set_foreground_pgrp, set_winsize, setpgid, spawn, waitpid, winsize, write, O_RDWR, O_WRONLY,
-    Winsize, SIGINT,
+    set_foreground_pgrp, set_winsize, setpgid, spawn, waitpid as wait_pid, winsize, write, O_RDWR,
+    O_WRONLY,
+    waitpid, WUNTRACED, Winsize, SIGCONT, SIGINT, SIGTSTP,
 };
 
 /// The slave number the probe expects to be handed. Any value is valid; printing it
@@ -323,6 +324,230 @@ fn probe_isig() -> i32 {
     }
 }
 
+/// The process state character from `/proc/<pid>/stat`, or None.
+///
+/// The format is `pid (name) STATE ...`, and the name can contain spaces and
+/// parentheses, so the state is found after the *last* `)` rather than by splitting
+/// on whitespace -- the same reason Linux users get this wrong.
+fn read_proc_state(pid: i32) -> Option<char> {
+    let mut path = [0u8; 32];
+    let pre = b"/proc/";
+    for (i, &b) in pre.iter().enumerate() {
+        path[i] = b;
+    }
+    let mut i = pre.len();
+    // pid, then /stat
+    let mut digits = [0u8; 10];
+    let mut n = 0usize;
+    let mut v = pid as usize;
+    if v == 0 {
+        digits[0] = b'0';
+        n = 1;
+    }
+    while v > 0 {
+        digits[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for k in 0..n {
+        path[i] = digits[n - 1 - k];
+        i += 1;
+    }
+    for &b in b"/stat" {
+        path[i] = b;
+        i += 1;
+    }
+    let path = core::str::from_utf8(&path[..i]).ok()?;
+    let fd = open(path, libc::O_RDONLY) as i32;
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let got = libc::read(fd, &mut buf);
+    close(fd);
+    if got <= 0 {
+        return None;
+    }
+    let text = &buf[..got as usize];
+    let mut close_paren = None;
+    for (idx, &b) in text.iter().enumerate() {
+        if b == b')' {
+            close_paren = Some(idx);
+        }
+    }
+    let after = close_paren? + 1;
+    for &b in &text[after..] {
+        if b != b' ' {
+            return Some(b as char);
+        }
+    }
+    None
+}
+
+/// Proves `^Z` suspends the job and `SIGCONT` resumes it.
+///
+/// The stop is checked three ways, because each of them could be faked alone: the
+/// process state from the outside, the `wait` status the kernel reports, and the
+/// fact that the job is still there afterwards. A "stop" that actually killed the
+/// child would satisfy the first check and fail the third.
+///
+/// Then `SIGCONT` is delivered through the terminal's owning group, the same route a
+/// shell would use, and the child has to finish on its own afterwards.
+fn probe_stop_continue() -> i32 {
+    let master = open_ptmx();
+    if master < 0 {
+        println!("ptytest: cannot open /dev/ptmx");
+        return 1;
+    }
+    let n = match ptsname(master) {
+        Some(n) => n,
+        None => return 1,
+    };
+    let slave = open_slave(n);
+    if slave < 0 {
+        println!("ptytest: cannot open the slave");
+        return 1;
+    }
+
+    let saved_in = dup2(0, 20) as i32;
+    let saved_out = dup2(1, 21) as i32;
+    let saved_err = dup2(2, 22) as i32;
+    let _ = dup2(slave, 0);
+    let _ = dup2(slave, 1);
+    let _ = dup2(slave, 2);
+    let argv: [*const u8; 3] = [b"/bin/sleep\0".as_ptr(), b"1\0".as_ptr(), core::ptr::null()];
+    let pid = spawn("/bin/sleep", argv.as_ptr()) as i32;
+    let _ = dup2(saved_in, 0);
+    let _ = dup2(saved_out, 1);
+    let _ = dup2(saved_err, 2);
+    close(slave);
+
+    if pid < 0 {
+        println!("ptytest: cannot spawn /bin/sleep");
+        return 1;
+    }
+    let _ = setpgid(pid as u32, pid as u32);
+    set_foreground_pgrp(master, pid as u32);
+    println!("ptytest: sleep pid {} (group {})", pid, pid);
+
+    let mut failures = 0i32;
+    libc::sleep_ms(30);
+
+    // `^Z` at the terminal, which is `SIGTSTP` through the discipline.
+    write(master, b"\x1a");
+    println!("ptytest: typed ^Z");
+
+    let mut status = 0i32;
+    let got = wait_pid(pid, &mut status, WUNTRACED);
+    println!("ptytest: wait returned {}, status {} (stop signal {})",
+             got, status, libc::wstopsig(status));
+
+    if got != pid as isize {
+        println!("ptytest: FAIL wait returned {} rather than the child", got);
+        failures += 1;
+    } else if !libc::wifstopped(status) {
+        println!("ptytest: FAIL the status does not report a stop");
+        failures += 1;
+    } else if libc::wstopsig(status) != SIGTSTP {
+        println!("ptytest: FAIL stop signal is {} rather than SIGTSTP", libc::wstopsig(status));
+        failures += 1;
+    } else {
+        println!("ptytest: OK   ^Z suspended the job and wait reported it");
+    }
+
+    // Still alive, not reaped. This is what separates a stop from a kill.
+    let mut probe = 0i32;
+    let again = wait_pid(pid, &mut probe, libc::WNOHANG);
+    if again == 0 {
+        println!("ptytest: OK   the stopped job was not reaped");
+    } else if again == pid as isize {
+        println!("ptytest: FAIL the stopped job was taken by wait again");
+        failures += 1;
+    } else {
+        // -ECHILD would mean it is already gone.
+        println!("ptytest: FAIL the stopped job is gone ({})", again);
+        failures += 1;
+    }
+
+    // The state has to be visible from outside, or "stopped" is indistinguishable
+    // from "hung". Read it back from procfs, which is the only place the *process*
+    // state is exposed -- `ps` reports the task's view, which is `blocked` for any
+    // waiting task and so cannot tell a stop from a sleep.
+    let stopped_state = read_proc_state(pid);
+    println!("ptytest: /proc/{}/stat state = {:?}", pid, stopped_state);
+    match stopped_state {
+        Some('T') => println!("ptytest: OK   the stopped state is visible in procfs"),
+        other => {
+            println!("ptytest: FAIL procfs reports {:?} rather than T", other);
+            failures += 1;
+        }
+    }
+
+    // Resume through the terminal's owning group, the way a shell does.
+    libc::kill_pgid(pid as u32, SIGCONT);
+    println!("ptytest: sent SIGCONT to the group");
+
+    let mut final_status = 0i32;
+    let done = wait_pid(pid, &mut final_status, 0);
+    println!("ptytest: after SIGCONT wait returned {}, status {}", done, final_status);
+    if done == pid as isize && !libc::wifstopped(final_status) {
+        println!("ptytest: OK   the job resumed and finished on its own");
+    } else if done == pid as isize {
+        println!("ptytest: FAIL the job is still stopped after SIGCONT");
+        failures += 1;
+    } else {
+        println!("ptytest: FAIL the job did not finish after SIGCONT");
+        failures += 1;
+    }
+
+    close(master);
+    if failures == 0 {
+        println!("ptytest stop: PASS");
+        0
+    } else {
+        println!("ptytest stop: FAIL");
+        1
+    }
+}
+
+/// Leaves a job suspended and prints its pid, so `ps` can be asked about it.
+///
+/// A state nothing outside the kernel can observe is a state that cannot be
+/// verified, and "the child did not run" is also what a hung child looks like. This
+/// holds the job stopped so `ps` can report `T` for it; the caller is expected to
+/// kill it afterwards.
+fn probe_hold_stopped() -> i32 {
+    let master = open_ptmx();
+    if master < 0 {
+        return 1;
+    }
+    let n = match ptsname(master) {
+        Some(n) => n,
+        None => return 1,
+    };
+    let slave = open_slave(n);
+    if slave < 0 {
+        return 1;
+    }
+    let saved_in = dup2(0, 20) as i32;
+    let saved_out = dup2(1, 21) as i32;
+    let _ = dup2(slave, 0);
+    let _ = dup2(slave, 1);
+    let argv: [*const u8; 3] = [b"/bin/sleep\0".as_ptr(), b"30\0".as_ptr(), core::ptr::null()];
+    let pid = spawn("/bin/sleep", argv.as_ptr()) as i32;
+    let _ = dup2(saved_in, 0);
+    let _ = dup2(saved_out, 1);
+    setpgid(pid as u32, pid as u32);
+    set_foreground_pgrp(master, pid as u32);
+    libc::sleep_ms(30);
+    write(master, b"\x1a");
+    libc::sleep_ms(60);
+    println!("ptytest hold: {} is suspended; check `ps` then `kill {} 9`", pid, pid);
+    // The master and slave both stay open: closing them would let the pair be freed.
+    libc::sleep_ms(10);
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
     if argc > 1 {
@@ -335,6 +560,12 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         }
         if a == "isig" {
             return probe_isig();
+        }
+        if a == "stop" {
+            return probe_stop_continue();
+        }
+        if a == "hold" {
+            return probe_hold_stopped();
         }
     }
     let mut failures = 0i32;

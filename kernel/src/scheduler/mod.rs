@@ -802,6 +802,28 @@ pub fn block_current_noswitch() {
     set_need_resched();
 }
 
+/// Blocks a task by id, which is not necessarily the caller.
+///
+/// `block_current_noswitch` is the common case and takes no argument because the
+/// caller almost always means itself. Job control is the exception: `SIGTSTP` is
+/// raised by whoever typed it and suspends somebody else, so the tid has to be
+/// named. Deliberately *not* a switch -- the caller keeps running, which is what
+/// lets it finish delivering the signal and report to the parent.
+pub fn block_task(tid: Tid) {
+    with_sched(|s| {
+        if let Some(t) = s.tasks.get_mut(&tid) {
+            // Zombie wins: a task that has already exited is not resumable, and
+            // marking it Blocked would park it in the table forever with nothing
+            // able to wake it.
+            if t.state != TaskState::Zombie {
+                t.state = TaskState::Blocked;
+            }
+        }
+        s.ready.retain(|x| *x != tid);
+    });
+    set_need_resched();
+}
+
 pub fn unblock_task(tid: Tid) {
     with_sched(|s| {
         if let Some(t) = s.tasks.get_mut(&tid) {

@@ -4083,6 +4083,144 @@ class TestPtyLineDiscipline(unittest.TestCase):
         self.assertEqual(d.editing, [])
 
 
+class ProcessStates(object):
+    """Espeja el ciclo Running/Stopped/Zombie de process.rs (entrada 92).
+
+    Lo que se prueba son las reglas que hacen que parar y matar no se confundan:
+    un parado no se cosecha, se reporta una sola vez, y SIGCONT lo reanuda.
+    """
+
+    RUNNING, STOPPED, ZOMBIE = "R", "T", "Z"
+
+    def __init__(self):
+        self.state = self.RUNNING
+        self.stop_signal = 0
+        self.reaped = False
+        self.wakes = 0
+
+    def stop(self, sig):
+        """Accion por defecto de SIGTSTP/SIGSTOP."""
+        if self.state == self.ZOMBIE:
+            return False
+        self.state = self.STOPPED
+        self.stop_signal = sig
+        return True
+
+    def cont(self):
+        """SIGCONT: lo ejecuta quien lo envia, no quien lo recibe."""
+        if self.state == self.ZOMBIE:
+            return False          # senalar a un muerto no es un error
+        self.state = self.RUNNING
+        self.stop_signal = 0
+        self.wakes += 1
+        return True
+
+    def exit(self, code):
+        self.state = self.ZOMBIE
+        self.stop_signal = 0
+        self.code = code
+
+    def wait_wuntraced(self):
+        """Devuelve el status del paro una vez, o None si no hay paro nuevo."""
+        if self.state == self.STOPPED and self.stop_signal != 0:
+            sig = self.stop_signal
+            self.stop_signal = 0   # reportado: no se repite
+            return (sig << 8) | 0x7F
+        return None
+
+    def reap(self):
+        if self.state == self.ZOMBIE:
+            self.reaped = True
+            return self.code
+        return None
+
+
+def wifstopped(status):
+    """Espeja libc::wifstopped()."""
+    return (status & 0xFF) == 0x7F
+
+
+def wstopsig(status):
+    """Espeja libc::wstopsig()."""
+    return (status >> 8) & 0xFF
+
+
+class TestStopAndContinue(unittest.TestCase):
+    """Parar y reanudar un trabajo (entrada 92)."""
+
+    def test_ctrl_z_para_y_reporta_tstp(self):
+        p = ProcessStates()
+        self.assertTrue(p.stop(20))
+        self.assertEqual(p.state, "T")
+        status = p.wait_wuntraced()
+        self.assertTrue(wifstopped(status))
+        self.assertEqual(wstopsig(status), 20, "SIGTSTP es la 20")
+
+    def test_un_parado_no_se_cosecha(self):
+        """Parar no es terminar: shell.c no puede perder el trabajo."""
+        p = ProcessStates()
+        p.stop(20)
+        self.assertIsNone(p.reap(), "un parado no se puede cosechar")
+        self.assertFalse(p.reaped)
+
+    def test_el_paro_se_reporta_una_sola_vez(self):
+        p = ProcessStates()
+        p.stop(20)
+        self.assertIsNotNone(p.wait_wuntraced())
+        self.assertIsNone(p.wait_wuntraced(),
+                          "un segundo wait no debe repetir la misma noticia")
+
+    def test_sigcont_reanuda_y_limpia_el_paro(self):
+        p = ProcessStates()
+        p.stop(20)
+        p.cont()
+        self.assertEqual(p.state, "R")
+        self.assertEqual(p.stop_signal, 0)
+        self.assertEqual(p.wakes, 1, "el task debe desbloquearse")
+
+    def test_tras_continuar_el_trabajo_termina_solo(self):
+        p = ProcessStates()
+        p.stop(20)
+        p.cont()
+        p.exit(0)
+        self.assertEqual(p.reap(), 0, "reanudado, el proceso acaba por su cuenta")
+
+    def test_sigstop_y_sigtstp_ambos_paran(self):
+        for sig in (19, 20):
+            p = ProcessStates()
+            self.assertTrue(p.stop(sig))
+            self.assertEqual(wstopsig(p.wait_wuntraced()), sig)
+
+    def test_continuar_un_muerto_no_es_un_error(self):
+        p = ProcessStates()
+        p.exit(3)
+        self.assertFalse(p.cont(), "SIGCONT a un muerto no hace nada")
+        self.assertEqual(p.state, "Z", "y no lo resucita")
+
+    def test_parar_un_muerto_no_hace_nada(self):
+        p = ProcessStates()
+        p.exit(0)
+        self.assertFalse(p.stop(20))
+        self.assertEqual(p.state, "Z")
+
+    def test_el_status_de_paro_no_se_confunde_con_una_salida(self):
+        """La codificacion POSIX deja el 0x7f en el byte bajo."""
+        for sig in (19, 20):
+            status = (sig << 8) | 0x7F
+            self.assertTrue(wifstopped(status))
+        for code in (0, 1, 2, 130, 255):
+            self.assertFalse(wifstopped(code), "una salida no puede pasar por un paro")
+
+    def test_el_paro_reportado_no_oculta_la_salida(self):
+        """Un proceso que sale despues de parar sigue siendo cosechable."""
+        p = ProcessStates()
+        p.stop(20)
+        p.wait_wuntraced()
+        p.cont()
+        p.exit(7)
+        self.assertEqual(p.reap(), 7)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

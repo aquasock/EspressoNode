@@ -66,6 +66,10 @@ pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
 /// `SIGWINCH`, delivered when a terminal's size changes.
 pub const SIGWINCH: i32 = 28;
+/// `SIGTSTP`, delivered by `^Z` at a terminal: suspend the foreground job.
+pub const SIGTSTP: i32 = 20;
+/// `SIGCONT`, which resumes a suspended job.
+pub const SIGCONT: i32 = 18;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChannelKind {
@@ -460,12 +464,24 @@ pub fn deliver_signal_to_pgid(pgid: u32, sig: i32) {
     }
     let mut pt = crate::scheduler::process::PROCESS_TABLE.lock();
     let mut matched = false;
+    let mut resume: Vec<u32> = Vec::new();
     for proc in pt.table.values_mut() {
         if proc.pgid == pgid {
             proc.pending_signals |= 1 << sig;
             crate::scheduler::unblock_task(proc.main_task);
+            // `SIGCONT` has to be acted on by the sender, not the receiver: a stopped
+            // process is not scheduled, so it can never reach the code that drains
+            // its pending signals. Collecting the pids and resuming them after the
+            // table lock is dropped keeps the two lock orders apart.
+            if sig == 18 {
+                resume.push(proc.pid);
+            }
             matched = true;
         }
+    }
+    drop(pt);
+    for pid in resume {
+        let _ = crate::scheduler::process::continue_process(pid);
     }
     if matched {
         crate::scheduler::set_need_resched();

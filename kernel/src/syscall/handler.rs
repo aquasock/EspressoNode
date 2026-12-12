@@ -477,6 +477,27 @@ fn sys_wait(args: &[usize]) -> isize {
         return child_pid as isize;
     }
 
+    // WUNTRACED (flag 2): report a child that has stopped, without reaping it.
+    //
+    // Separate from the zombie path and after it, because a finished child always
+    // wins over a stopped one: exiting is final and stopping is not, so a shell must
+    // never be told "stopped" about a process that has since died. The status is the
+    // POSIX encoding, `0x7f` in the low byte and the signal above it, which is what
+    // `WIFSTOPPED` decodes; exit statuses here are the plain code, so the two cannot
+    // be confused.
+    if options & 2 != 0 {
+        if let Some((child_pid, sig)) =
+            crate::scheduler::process::take_stopped_child_matching(current_pid, target_pid)
+        {
+            if !status_ptr.is_null() {
+                unsafe {
+                    *status_ptr = (sig << 8) | 0x7f;
+                }
+            }
+            return child_pid as isize;
+        }
+    }
+
     // WNOHANG (flag 1): si hay hijos vivos pero ninguno ha salido, retorna 0 de inmediato.
     if options & 1 != 0 {
         return 0;

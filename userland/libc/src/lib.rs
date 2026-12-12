@@ -364,6 +364,29 @@ pub const SIGQUIT: i32 = 3;
 /// `SIGWINCH`, delivered when a terminal's size changes.
 pub const SIGWINCH: i32 = 28;
 
+/// `SIGTSTP`, what `^Z` at a terminal delivers: suspend the job.
+pub const SIGTSTP: i32 = 20;
+/// `SIGCONT`, which resumes a suspended job.
+pub const SIGCONT: i32 = 18;
+/// `SIGSTOP`, which suspends a job and cannot be caught.
+pub const SIGSTOP: i32 = 19;
+
+/// `wait` flag: report a stopped child without reaping it.
+pub const WUNTRACED: u32 = 2;
+/// True when a `wait` status means the child was suspended rather than finished.
+///
+/// The kernel encodes a stop as `signal << 8 | 0x7f`, which is the POSIX shape, so
+/// this is the same test a C program would make. Exit statuses here are the plain
+/// code, so the low byte distinguishes them without ambiguity.
+pub fn wifstopped(status: i32) -> bool {
+    (status & 0xff) == 0x7f
+}
+
+/// The signal that suspended a child, from a `wait` status that `wifstopped` accepts.
+pub fn wstopsig(status: i32) -> i32 {
+    (status >> 8) & 0xff
+}
+
 /// The three answers `TC_WINSIZE` can give.
 ///
 /// An enum rather than `Result`, both because the three cases are equally

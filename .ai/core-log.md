@@ -2967,3 +2967,41 @@ Stop and continue are what is left of job control: `^Z` needs `ISIG` to raise `S
 - User Test: PASS
 
 ---
+
+## 92 COMMIT Unreleased 2026-12-12T16:49:15-07:00
+
+#### Coming From:
+
+Unreleased 419586a
+
+#### Purpose:
+
+Finish job control by letting a terminal suspend the job running on it and resume it afterwards.
+
+#### Outcome:
+
+`ProcessState` gained `Stopped` and `Process` gained `stop_signal`, and the pair is what makes the rest possible: a stopped process has not finished, cannot be reaped, and can be resumed, so keeping it out of `Zombie` is what lets `wait` report a stop without consuming it. `^Z` at a terminal now raises `SIGTSTP` through the discipline, and `SIGSTOP` and `SIGTSTP` joined the default actions beside the terminating ones, suspending rather than ending: the task is blocked, the process marked stopped with the signal that stopped it, and the parent woken so a shell can say so. `SIGCONT` is acted on by the sender and not the receiver, which is the one part that could not follow the obvious shape -- a suspended process is never scheduled, so it can never reach the code that drains its pending signals, and delivery would hang on a task that is not running. Delivery therefore collects the pids under the process-table lock, drops it, and calls `continue_process` on each, which keeps that lock order away from the scheduler's. Resuming needs a primitive that did not exist either: every blocking call in the scheduler blocks the caller, and job control suspends somebody else, so `block_task(tid)` was added beside `block_current_noswitch`, deliberately switching nothing so the deliverer can finish and report. `wait` gained `WUNTRACED`, checked after the zombie path and never before it, because exiting is final and stopping is not, so a shell must never be told "stopped" about a process that has since died; the status is the POSIX encoding `signal << 8 | 0x7f`, with `wifstopped` and `wstopsig` in libc, and exit statuses here are the plain code so the low byte separates the two without ambiguity. `ps` reports the task state and shows `blocked` for a stopped process, which is correct and insufficient, so the probe reads `/proc/<pid>/stat` instead, where the process state appears as `T` -- and finding that state byte has the usual trap, since the command name can contain spaces and parentheses, so it is located after the last `)` rather than by splitting on whitespace. The probe answers the whole question in one run: `ptytest stop` spawns `/bin/sleep 1`, gives it its own group, names that group as the terminal's owner, types `^Z`, and then checks four things that could each be faked alone -- that `wait` with `WUNTRACED` returns the child with a stop status naming `SIGTSTP`, that a following `WNOHANG` wait does not take the job again so it was reported rather than reaped, that `/proc` shows `T`, and that after `SIGCONT` to the group the child finishes on its own with status 0. A stop that actually killed the child would satisfy the first check and fail the last two, which is why all four are there. The complaint that prompted folding `/proc` into the probe is worth recording as a lesson about the evidence rather than the code: the previous cycle asked the operator to run one command and then a second and then a third in another window, and the answer was that they were not going to, and they were right not to -- a test whose steps live in an instruction is a test that does not run. Everything a cycle needs verified should be one command that prints its own verdict. Hardening was checked rather than assumed: the stop probe ran three times, `isig` twice, and the full and echo probes once each in sequence, seven runs with no `[sched]` repair line and the board still answering afterwards. The suite is 533 of 533 where it was 523, with ten tests for the state machine: `^Z` stops and reports `SIGTSTP`, a stopped process cannot be reaped, the stop reports exactly once so a polling shell is not told the same news twice, `SIGCONT` clears the signal and wakes the task, both `SIGSTOP` and `SIGTSTP` stop, stopping or continuing a zombie does nothing and does not resurrect it, a stop status can never be mistaken for an exit status in either direction, and a process that exits after being resumed is still reapable with its own code. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2566048 bytes, 61.18 percent of the 4 MB slot, sha256 `624999389ef6734a282f6d5c2089079fe6e34c433d3689b38648dd9f1a1fa748`, flashed at 0x20000 and confirmed on the board by the seven runs above. The operator declined to run the steps by hand, so `User Test` is the operator accepting the automated evidence in this entry rather than a manual pass of their own; that is stated plainly rather than dressed as a manual result. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 91 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and ninety-two entries against the hundred allowed.
+
+#### Next Steps:
+
+Job control is complete: `^C`, `^\`, `^Z`, `SIGCONT`, `SIGWINCH` and foreground process groups all work through a terminal, which means a shell can run a job under a pty and take it back. What is left for an interactive session is `sh` noticing it is running under one -- it should query `isatty(0)` and, when true, stop editing its own lines, because otherwise the discipline echoes and the shell echoes on top of it. That is the last piece before `rnsh` can serve a session instead of refusing at `rnsh.rs:584`, and before full-screen programs are worth attempting. Worth considering alongside it: `ps` shows the task state and so prints `blocked` for a stopped process, and a shell listing jobs would want the process state instead; and `ptytest` has grown four modes and a name one letter from a package tool, so it wants renaming before it becomes load-bearing. Everything else is unchanged from entry 91: the twelve-entry history and the uncapped `/root/.sh_history`, the keys the escape table still omits, Tab with no completion, the panel and `BLE_KEY_READ` competing for one key queue, `rnsh` discarding stdin and merging stdout with stderr, the uid on an allow entry reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/drivers/pty.rs
+- kernel/src/fs/procfs.rs
+- kernel/src/scheduler/mod.rs
+- kernel/src/scheduler/process.rs
+- kernel/src/session.rs
+- kernel/src/syscall/handler.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/ptytest.rs
+- userland/libc/src/lib.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

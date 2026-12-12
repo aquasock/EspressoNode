@@ -1117,6 +1117,7 @@ type         : rng\n"
                 if let Some(proc) = pt.table.get(pid) {
                     let st_ch = match proc.state {
                         crate::scheduler::process::ProcessState::Running => 'R',
+                        crate::scheduler::process::ProcessState::Stopped => 'T',
                         crate::scheduler::process::ProcessState::Zombie => 'Z',
                     };
                     let prio = 20i32 + (proc.nice as i32);

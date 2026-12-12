@@ -281,6 +281,14 @@ fn discipline(p: &PtyPair, bytes: &[u8]) {
                 back.extend_from_slice(b"^\\\r\n");
                 raise = crate::session::SIGQUIT;
             }
+            // `^Z` suspends rather than ends. The line in progress is discarded for
+            // the same reason `^C` discards it: the job stopped where it was and will
+            // be resumed, so a half-typed command has nowhere to go.
+            0x1a => {
+                st.editing.clear();
+                back.extend_from_slice(b"^Z\r\n");
+                raise = crate::session::SIGTSTP;
+            }
             b'\r' | b'\n' => {
                 // One newline regardless of which the typist's terminal sends, so a
                 // CRLF arriving from a remote client does not produce a blank line.
