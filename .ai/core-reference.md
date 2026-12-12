@@ -16,10 +16,10 @@ The schema is inherited from the Tang family's reference format. This project ha
 schema_version: 1
 
 record_kinds:
-  - BOARD      # the Arduino Nano ESP32 as wired: pins, harnesses, console, recovery
+  - BOARD      # the Waveshare ESP32-S3-LCD-1.47B as wired: pins, onboard parts, header, console
   - SOC        # ESP32-S3 memory, flash and the userland exec region as fitted
   - FLASH      # partition layout, where each filesystem lives, and its limits
-  - DEVICE     # a fitted part: the SSD1351 panel, the carrier microSD
+  - DEVICE     # a fitted part: the ST7789 panel, the microSD card, the I2C sensors
   - PROTOCOL   # a wire or on-disk contract: FAT32, SSH transport
   - EXTERNAL   # behaviour owned by a dependency: esp-hal, esp-wifi, esp-println
   - TOOLCHAIN  # cargo, the esp Rust toolchain, espflash, esptool
@@ -50,8 +50,8 @@ rules:
 
 ```yaml
 - topic_id: BRD
-  name: "Arduino Nano ESP32 as wired"
-  description: "The carrier's harness map, the display and microSD wiring, the native USB console, and the I2C devices fitted."
+  name: "Waveshare ESP32-S3-LCD-1.47B as wired"
+  description: "The board's GPIO allocation and strapping pins, the panel, TF slot and RGB bead wiring, the native USB console, and the I2C devices on the header."
 
 - topic_id: SOC
   name: "ESP32-S3"
@@ -63,7 +63,7 @@ rules:
 
 - topic_id: DEV
   name: "Fitted peripherals"
-  description: "The SSD1351 panel and the carrier microSD: their limits, their bus sharing, and the protocol details that bite."
+  description: "The ST7789 panel, the microSD card and the I2C sensors: their limits and the protocol details that bite."
 
 - topic_id: FS
   name: "FAT32"
@@ -92,10 +92,15 @@ rules:
 
 | Question | Read |
 |---|---|
-| Which GPIO is the panel's select, and why does it matter | `BRD-002`, `DEV-001` |
-| Which pin selects the SD card on this unit | `BRD-003` |
-| Why can the panel and card share SPI | `BRD-002`, `BRD-003` |
-| Why does `espflash` refuse to flash the board | `BRD-004`, `TOL-001` |
+| Which pins does the board allocate, and which are on the header | `BRD-001` |
+| Which strapping pins does the board use, and what holds them at reset | `BRD-001`, `BRD-002` |
+| Which pins drive the panel, and which level lights the backlight | `BRD-002` |
+| Can the backlight pad carry an LEDC output | `BRD-002` |
+| Why can nothing be read back from the panel | `DEV-001` |
+| Which pins does the TF slot use, and which selects the card | `BRD-003` |
+| How is the RGB bead wired, and what timing does it need | `BRD-006` |
+| Where is the onboard IMU wired | `BRD-005` |
+| How does the console reach the host, and how is the board flashed | `BRD-004`, `TOL-001` |
 | How much PSRAM and flash is there, and how is it carved up | `SOC-001`, `SOC-002`, `FLS-001` |
 | Why does exec fail after many processes | `SOC-002` |
 | How large a file can be written to `/tmp` | `FLS-002` |
@@ -138,7 +143,7 @@ rules:
 | Why does a UDP send fail when nothing was bound | `API-009` |
 | How is a frozen board inspected without a debug probe | `TOL-004` |
 | Why must a full flash dump never be committed | `TOL-005` |
-| Why do GPIO writes not need MCU_SEL set on this part | `API-011`, `BRD-002` |
+| What must IO_MUX and the GPIO matrix hold for a pad to drive | `API-011` |
 | How is a Reticulum identity and destination hash derived | `RNS-002` |
 | Why is the node's announce 167 bytes, and what is in it | `RNS-003` |
 | Can a Rust Reticulum crate be linked into this `no_std` kernel | `RNS-001` |
@@ -166,16 +171,17 @@ rules:
 One line per live record, in the order of section 5. Retired ids are in section 8.
 
 ```yaml
-BRD-001: "Nano ESP32 pins are numbered twice, Arduino-style D0..D13/A0..A7 and ESP32-style GPIO numbers; an esp-hal build must use GPIO numbers, and the I2C pair at GPIO 11/12 is A4/A5 only in the ESP32-style block"
-BRD-002: "The fitted panel is a 128x128 SSD1351 on SCL GPIO48, DIN GPIO38, CS GPIO18, DC GPIO17 and RST GPIO10, 4-wire SPI with no MISO, sharing clock and data with the microSD; its select and reset float unless driven, which let card traffic clock into it as pixel snow until 2026-12-09"
-BRD-003: "The carrier microSD is SPI-only and shares SCLK GPIO48 and MOSI GPIO38 with the panel, MISO is GPIO47 alone, and card select is not a fixed pin but one of three solder jumpers, with SJ1 at D4/GPIO7 bridged on this unit; DAT1, DAT2 and CD are unconnected"
-BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG, not UART0: espflash cannot connect over it while esptool can, console input arrives on the JTAG serial endpoint, and asserting DTR on the port resets the chip while a raw termios open that leaves DTR alone does not"
-BRD-005: "I2C on GPIO 11/12 carries four fitted devices and no RTC: a BMP581 pressure and temperature sensor at 0x47, an LIS3MDL magnetometer at 0x1c, an SHT4x temperature and humidity sensor at 0x44, and a MediaTek-class GNSS receiver emitting NMEA at 0x10"
+BRD-001: "The Waveshare ESP32-S3-LCD-1.47B fixes most GPIOs on board and breaks out only GPIO 0, 2 to 11, 43 and 44 on header U2; GPIO 0, 3, 45 and 46 are strapping pins, with BOOT on GPIO 0, the LCD's MOSI on 45 and the backlight on 46"
+BRD-002: "The 172x320 ST7789 is on SPI3 with SCLK GPIO40, MOSI GPIO45, CS GPIO42, DC GPIO41 and RST GPIO39 at column offset 34; the backlight is an N-MOSFET low-side switch gated by GPIO46 with a 10 kOhm pull-down, so high is lit and reset is dark, and Waveshare drives that pad from LEDC"
+BRD-003: "The TF slot is wired for 4-bit SD with 10 kOhm pull-ups and no card detect, and runs in SPI mode on SPI2 with CLK GPIO14, CMD/MOSI GPIO15, D0/MISO GPIO16 and D3/CS GPIO21; D1 and D2 occupy GPIO18 and GPIO17"
+BRD-004: "The console is the ESP32-S3's native USB Serial/JTAG at 303a:1001 with no bridge fitted, not UART0: console input arrives on the JTAG serial endpoint, esptool flashes over it, espflash connects for board-info but has not flashed over it, and asserting DTR on the port resets the chip while a raw termios open that leaves DTR alone does not"
+BRD-005: "I2C on header GPIO 4 (SDA) and 5 (SCL) carries four fitted devices and no RTC: a BMP581 at 0x47, an LIS3MDL at 0x1c, an SHT4x at 0x44 and a MediaTek-class GNSS receiver at 0x10; the onboard QMI8658 IMU is on GPIO 47/48 with interrupts on GPIO 13 and 12"
+BRD-006: "The RGB bead is one WS2812B-class pixel on GPIO 38, powered from 3V3 below both datasheets' minimum supply, with DIN pulled up to 3V3; frames are 24-bit GRB MSB first, V5 timing is 220-380 ns or 580 ns-1 us high and 580 ns-1 us low, and a frame latches after more than 280 us low"
 SOC-001: "The board has 16 MB of flash and 8 MB of octal PSRAM, and the kernel runs from a 128 KB SRAM heap because PSRAM is reserved for userland"
 SOC-002: "Userland executes from a 2 MB PSRAM region at the PSRAM base carved into 32 slots of 32 KB, with the text half mapped on the instruction bus at 0x42800000 and the data half directly above it, and a slot is consumed per process, so enough concurrent processes exhaust it and further exec fails"
 FLS-001: "The app image is written at 0x20000 into a 4 MB factory slot described by partitions.csv, which is what esptool write_flash must be pointed at"
 FLS-002: "Root is a read-only image in flash, littlefs is at /mnt/lfs, and /tmp is a ramfs that truncates a stream at 2097152 bytes rather than growing"
-DEV-001: "The SSD1351 has no MISO line, no readable ID and an unreadable GRAM, so it cannot be probed in software and a dark panel is indistinguishable from a miswired one without driving it"
+DEV-001: "The ST7789 module brings out no read line and the kernel drives its data line as MOSI only, so the panel cannot be probed in software and a dark panel is indistinguishable from a miswired one without driving it"
 DEV-002: "The card reports SDHC/SDXC with 249999360 sectors of 512 bytes, which is 122070 MiB, and on SDHC a read command takes a sector number rather than a byte address"
 DEV-003: "A register read's data token can arrive inside the eight clock bytes that follow a command frame, so a fixed reply window followed by a token search throws it away; one generous window scanned positionally is required"
 DEV-004: "SPI mode leaves CRC checking off, so a failed transfer is only detectable as a start token that never arrives, which is why a sector read is retried"
@@ -217,7 +223,7 @@ API-006: "A smoltcp SocketHandle is an index into the socket set, not an identit
 API-007: "smoltcp publishes its address list and route table through ip_addrs, routes and routes_mut with a public Route, but its neighbour cache is private with no accessor, so a real ARP table has to be learned from the ARP frames passing through QueuedDevice rather than mirrored from the stack"
 API-008: "A syscall handler cannot wait: sys_yield only sets need_resched and the actual switch happens at syscall exit in __exception, while calling yield_now from inside a handler would re-enter dispatch, so blocking belongs in libc where each retry is a separate syscall that returns normally"
 API-009: "smoltcp refuses to send on a UDP socket whose own endpoint port is still zero, returning SendError::Unaddressable from send() regardless of buffer space, so an unbound UDP socket cannot transmit and can_send() being true means nothing for it"
-API-011: "On this board a GPIO pad drives with IO_MUX MCU_SEL=0 as long as the GPIO-matrix OUT_SEL is 128 and the pad is enabled, so forcing MCU_SEL=1 is unnecessary; esp-hal declaring GPIO_FUNCTION as AlternateFunction::_1 for ESP32-S3 does not make that write mandatory"
+API-011: "A GPIO pad drives only with IO_MUX MCU_SEL=1, the GPIO function, and GPIO_FUNCn_OUT_SEL=256, the simple GPIO output in a nine-bit field; OUT_SEL 128 and MCU_SEL 0 are legal values that select something else, so writes appear to succeed while the pad does not move"
 RNS-001: "reticulum-rs-core 0.17.0 is the only Rust Reticulum crate that links into this kernel: its lib is named rns_core and it is no_std with default-features = false and alloc, where the std feature pulls getrandom and rand_core/std; it carries packet, identity, destination and the cryptographic primitives only, and Transport, Link, Resource and interfaces live in reticulum-rs-transport, which is std + tokio + rusqlite"
 RNS-002: "A Reticulum identity hash is SHA-256 of the 64-byte public key truncated to 16 bytes; a name hash is SHA-256 of the dotted app name and aspects truncated to 10; and the destination hash is SHA-256 of name hash followed by identity hash truncated to 16, so the destination is not the identity and the two must never be reported under one label"
 RNS-003: "A Reticulum single-destination announce is 167 bytes: a 2-byte header of flags and hops, the 16-byte destination hash, a 1-byte context, and a 148-byte payload of the 64-byte public key, 10-byte name hash, 10-byte random blob and 64-byte signature; the signature covers destination followed by public key, name hash and random blob, and the random blob's last five bytes are a big-endian unix timestamp that orders announce freshness"
@@ -254,75 +260,100 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - record_id: BRD-001
   kind: BOARD
   topic_id: BRD
-  title: "Nano ESP32 pins are numbered twice, and this build must use GPIO numbers"
+  title: "The Waveshare ESP32-S3-LCD-1.47B fixes most GPIOs on board and breaks out only GPIO 0, 2 to 11, 43 and 44"
   status: VERIFIED
-  verified_date: 2026-12-09
-  statement: "The Arduino Nano ESP32's variant header defines the board's pins twice under BOARD_HAS_PIN_REMAP: an Arduino-style block where D0..D13 are 0..13 and A0..A7 are 17..24, and an ESP32-style block where D0 is 44, D1 is 43, D2..D7 are 5..10, D8..D13 are 17/18/21/38/47/48 and A0..A7 are 1..14. Both blocks describe the same physical pads and differ only in the number an API call must pass."
-  consequence: "EspressoOS is a Rust esp-hal build and names GPIO numbers directly, so kernel/src/main.rs passes GPIO11 and GPIO12 for I2C0 and GPIO48, GPIO38 and GPIO47 for SPI2. The cross-check that identifies the applicable block is the I2C pair: GPIO 11 and 12 are A4 and A5 only in the ESP32-style block, and the sensors answering on that pair confirms it. Getting the block wrong selects a different physical pin silently."
+  verified_date: 2026-12-12
+  statement: "The board is a Waveshare ESP32-S3-LCD-1.47B built on an ESP32-S3R8 with a 16 MB W25Q128JVSI flash. Its schematic's GPIO table allocates GPIO 0 to the BOOT button with a 10 kOhm pull-up, GPIO 1 to BAT_ADC, GPIO 12 and 13 to the QMI8658 IMU's INT2 and INT1, GPIO 14, 15, 16, 17, 18 and 21 to the TF slot, GPIO 19 and 20 to USB D- and D+, GPIO 38 to the RGB bead, GPIO 39, 40, 41, 42, 45 and 46 to the LCD, GPIO 43 and 44 to UART0 TXD and RXD, and GPIO 47 and 48 to the IMU's SCL and SDA. The 18-pin header U2 carries VBUS, GND, 3V3, BAT, TXD, RXD and GPIO 0 and 2 to 11, so GPIO 1, 12 to 21 and 38 to 48 exist on board only. GPIO 0, 3, 45 and 46 are ESP32-S3 strapping pins latched at reset and ordinary IO afterwards: GPIO 0 and 46 select the boot mode, GPIO 45 selects the VDD_SPI voltage, GPIO 46 also gates ROM message printing and GPIO 3 selects the JTAG source. GPIO 0 high is SPI boot whatever GPIO 46 holds, GPIO 0 low with GPIO 46 low is download boot, and GPIO 0 low with GPIO 46 high is an invalid combination; the internal defaults are GPIO 0 pulled up and GPIO 45 and 46 pulled down."
+  consequence: "esp-hal names GPIO numbers directly and this board numbers its pins only one way, so the double numbering that governed the Arduino Nano ESP32 no longer applies. Everything the Nano's carrier provided had to move onto the header or onto the board's own parts at core-log entry 54: the TF slot replaced the carrier's microSD (BRD-003), I2C moved to GPIO 4 and 5 (BRD-005), and the SSD1351 OLED was replaced by the onboard ST7789 (BRD-002). Two onboard peripherals sit on strapping pins and both are safe by circuit rather than by software: the backlight's gate pull-down holds GPIO 46 low at reset, matching its strap default (BRD-002), and the LCD's MOSI on GPIO 45 is not driven until SPI3 is configured. Holding BOOT while reset is released enters download mode, so nothing destructive may be bound to the button (core-log entry 59)."
   sources:
-    - "Arduino Nano ESP32 variant header: the BOARD_HAS_PIN_REMAP Arduino-style and ESP32-style blocks"
-    - "kernel/src/main.rs: drivers::i2c::init(peripherals.I2C0, peripherals.GPIO11, peripherals.GPIO12) and drivers::spi::init(peripherals.SPI2, peripherals.GPIO48, peripherals.GPIO38, peripherals.GPIO47)"
-    - "TinyNode .ai/core-reference.md BRD-006, retained in .ai/archived_logs/tinynode-inherited-ai-2026-12-09-210226.tar.gz"
-  verification: "Confirmed on this board on 2026-12-09: an I2C scan on GPIO 11/12 enumerated four devices and the SPI bus on GPIO 48/38/47 read the microSD's MBR, which only those pads can do. The panel's documented pins 48, 38, 18, 17 and 10 are D13, D11, D9, D8 and D7 only in the ESP32-style block, which is a second independent confirmation (BRD-002)."
+    - "Waveshare ESP32-S3-LCD-1.47B schematic diagram, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B_schematic_diagram.pdf, sha256 43738d1480ef9c983bca3e7f1f7ad852c288a1bd00f1621f9ac3e6974e7539fd: the GPIO table, header U2, Key2 BOOT with R10, the USB block and U4 ESP32-S3R8"
+    - "Waveshare ESP32-S3-LCD-1.47B wiki, www.waveshare.com/wiki/ESP32-S3-LCD-1.47B, retrieved 2026-12-12: Features and the Interfaces tables"
+    - "Espressif ESP32-S3 Series Datasheet v1.6 section 2.6: Table 2-9 default configuration of strapping pins and Table 2-11 chip boot mode control"
+    - "kernel/src/main.rs: drivers::i2c::init with GPIO4 and GPIO5, drivers::spi::init with GPIO14, GPIO15 and GPIO16, and drivers::st7789::init with SPI3, GPIO40, GPIO45 and GPIO46"
+    - "kernel/src/drivers/button.rs: BTN_GPIO 0"
+  verification: "Every onboard allocation the kernel uses has been exercised on this board: the TF slot on SPI2 (core-log entry 54), I2C on the header (entry 55), BOOT on GPIO 0 (entry 59) and the panel on SPI3 (entries 60 to 62). The schematic's table and the wiki agree on every pin both list. The IMU and RGB bead allocations come from the schematic alone and have not been driven. Revised 2026-12-12 (core-log entry 75): this record described the Arduino Nano ESP32's double pin numbering, which stopped applying when the project moved to this board at entry 54; it was not revised then."
 
 - record_id: BRD-002
   kind: BOARD
   topic_id: BRD
-  title: "The fitted panel is a 128x128 SSD1351 on GPIO 48/38/18/17/10 and its select floats unless driven"
+  title: "The ST7789 panel is on GPIO 40/45/42/41/39, and the backlight on GPIO 46 is an active-high low-side switch"
   status: VERIFIED
-  verified_date: 2026-12-09
-  statement: "The display is a Waveshare 1.5 inch RGB OLED built on the SSD1351 controller: 128 by 128 pixels, 65K colour, 4-wire SPI, self-illuminating with no backlight pin, and with no MISO line. Five signals are wired: SCL on GPIO 48, DIN on GPIO 38, CS on GPIO 18, DC on GPIO 17 and RST on GPIO 10. Clock and data are shared with the carrier's microSD by design, and the sharing is safe only because the panel has no MISO and the card's select is held high unless asserted."
-  consequence: "The panel's chip select is the only thing keeping card traffic out of the display, so leaving it floating means every sector the card reads is clocked into the panel as data. EspressoOS had no panel driver and never configured GPIO 18 or GPIO 10, so both floated; on 2026-12-09 the kernel was changed to drive CS high and RST low at boot, in that order, before the panel could see bus state coming out of reset. The panel stays dark until it grows a driver, which is intended, and because it cannot be probed in software (DEV-001) the operator's eye is the only test."
+  verified_date: 2026-12-12
+  statement: "The onboard 1.47 inch TFT is driven by an ST7789 at 172 by 320 pixels through a 12-pin module connector carrying SCL, SDA, CS, D/C and RES and no read line. The ESP32-S3 drives SCLK on GPIO 40, MOSI on GPIO 45, CS on GPIO 42, DC on GPIO 41 and RST on GPIO 39. The backlight is not a logic input of the module: GPIO 46 drives the gate of Q4, an SI2302 N-channel MOSFET, through R14 1 kOhm, with R16 10 kOhm from gate to ground, and Q4 switches the backlight cathode LEDK to ground through R11 10 Ohm while LEDA sits on 3V3; R13, a gate pull-up position, is not fitted. Waveshare's own examples address the panel at a column offset of 34 and drive the backlight from LEDC PWM: the ESP-IDF example uses a low-speed channel at 4 kHz with 13-bit duty, and the Arduino example uses 1 kHz."
+  consequence: "The backlight lights when GPIO 46 is driven high and is dark when the pin is low or undriven, so it is off from reset until software claims the pin, and the pull-down agrees with GPIO 46's strapping default of 0 (BRD-001). kernel/src/drivers/st7789.rs owns SPI3 rather than sharing SPI2 with the TF slot, uses X_OFFSET 34 to place the 172-pixel window in the controller's 240-wide RAM, and turns the backlight on last in bring-up through set_backlight, so a dark screen after bring_up means the sequence failed rather than that the glass is unlit. Because Waveshare's ESP-IDF example drives this exact pad from LEDC, the pad and its circuit can carry an LEDC output, so an LEDC signal that fails to reach GPIO 46 is a fault of the code that configured it, not of the board (core-log entry 74). Nothing reads back from the glass (DEV-001)."
   sources:
-    - "ASX00061 carrier schematic sheets 1 and 2: panel and microSD nets, the U2/U3 push-pull buffers on SCLK and MOSI, and the J2/J3 headers"
-    - "Waveshare 1.5inch RGB OLED Module wiki: SSD1351, 128x128, 65K colour, 4-wire SPI as shipped, and no backlight"
-    - "kernel/src/main.rs: PANEL_CS_GPIO 18 and PANEL_RST_GPIO 10, configured as outputs with CS high and RST low before the SD card is brought up"
-    - "TinyNode .ai/core-reference.md BRD-007, retained in .ai/archived_logs/tinynode-inherited-ai-2026-12-09-210226.tar.gz"
-  verification: "The wiring is independently confirmed by TinyDesk having driven this same panel at 8 MHz through these pins. The defect and its fix were observed on this bench on 2026-12-09: with the pins unconfigured, sustained SD reads produced what the operator described as pixel snow, and the operator reported the snow gone after the CS/RST fix was flashed. That is a direct cause-and-effect confirmation on the hardware rather than an inference from the schematic."
+    - "Waveshare ESP32-S3-LCD-1.47B schematic diagram, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B_schematic_diagram.pdf, sha256 43738d1480ef9c983bca3e7f1f7ad852c288a1bd00f1621f9ac3e6974e7539fd: the Back Light block with Q4 SI2302CDS-T1-E3, R14, R16, R13 NC and R11, and the LCD1 connector pinout"
+    - "Waveshare ESP32-S3-LCD-1.47B wiki, www.waveshare.com/wiki/ESP32-S3-LCD-1.47B, retrieved 2026-12-12: the LCD interface table and the ST7789 172x320 specification"
+    - "Waveshare ESP32-S3-LCD-1.47B-Demo.zip, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B-Demo.zip, sha256 9e375aeb82e4ad56212cbbfbf6a8dc7ddb1183469d9904b2d09c7ba070699e08: ESP-IDF main/LCD_Driver/ST7789.h EXAMPLE_PIN_NUM_*, Offset_X 34, LEDC_LOW_SPEED_MODE, LEDC_TIMER_13_BIT and LEDC_FREQUENCY 4000; main/LCD_Driver/ST7789.c example_ledc_init; Arduino examples/LCD_Image/Display_ST7789.h Frequency 1000 and Display_ST7789.cpp Backlight_Init"
+    - "kernel/src/drivers/st7789.rs: LCD_W, LCD_H, X_OFFSET, bring_up and set_backlight"
+    - "kernel/src/main.rs: drivers::st7789::init(peripherals.SPI3, peripherals.GPIO40, peripherals.GPIO45, peripherals.GPIO46)"
+  verification: "Driven on this board: colour bands and fills confirmed by the operator with every control pin on esp-hal and then on the kernel GPIO driver (core-log entries 60 and 61), the full 24 by 28 text grid confirmed against a ruler (entry 67), and `gpio write 46` switching the backlight on and off (entry 74). Waveshare's LEDC backlight is taken from its source code and was not run here. Revised 2026-12-12 (core-log entry 75): this record described the Nano carrier's SSD1351 OLED, which was removed at entry 54."
 
 - record_id: BRD-003
   kind: BOARD
   topic_id: BRD
-  title: "The carrier microSD shares clock and data with the panel and its select is a solder jumper on GPIO 7"
+  title: "The TF slot is wired for SD bus mode and run in SPI mode on GPIO 14/15/16 with select on GPIO 21"
   status: VERIFIED
-  verified_date: 2026-12-09
-  statement: "The carrier's microSD socket is SPI-only and shares SCLK at GPIO 48 and MOSI at GPIO 38 with the panel, both passing through the carrier's push-pull translator. MISO returns on GPIO 47 and is card-only. Card select is not a fixed pin: it is one of three solder jumpers, SJ1 routing D4 at GPIO 7, SJ2 routing D3 at GPIO 6 and SJ3 routing D2 at GPIO 5, onto a single node that also enables the translator and is pulled up, so an unbridged jumper leaves the card deselected. DAT1, DAT2 and card-detect are unconnected, so 1-bit SPI is the only mode available."
-  consequence: "kernel/src/drivers/sd.rs is built for exactly one configuration: SD_CS_PIN 7, the jumper bridged on this unit. A different unit with SJ2 or SJ3 bridged would enumerate on GPIO 6 or 5 and fail here, so the constant has to be checked against the board rather than assumed. Because select is the only separator, the SD driver asserts only its own CS and every transaction goes through spi::with_bus, which releases the bus between operations so the panel can interleave safely once it has a driver."
+  verified_date: 2026-12-12
+  statement: "The board's TF socket is wired for 4-bit SD bus mode: CLK on GPIO 14, CMD on GPIO 15, D0 on GPIO 16, D1 on GPIO 18, D2 on GPIO 17 and D3 on GPIO 21, with each signal pulled up to 3V3 through 10 kOhm (R23 to R28), and no card-detect contact connected. In SPI mode CMD carries the host's MOSI, D0 the card's MISO and D3 the chip select, which is how the schematic's GPIO table labels GPIO 15, 16 and 21."
+  consequence: "kernel/src/drivers/sd.rs runs the slot in 1-bit SPI mode on SPI2 with SD_CS_PIN 21. The pull-up on D3 keeps the card deselected until the driver drives the select, and no other device shares this bus. 4-bit SD bus mode is physically available on this socket; that the kernel does not use it is this project's choice, not a board limit. GPIO 17 and 18 are the card's D2 and D1 even while SPI mode ignores them, so they must not be repurposed with a card fitted (core-log entry 54)."
   sources:
-    - "ASX00061 carrier schematic sheet 2: microSD J9 with CS, MOSI, SCLK and MISO, the SJ1/SJ2/SJ3 jumper block, R1 pull-up and U1 buffer enable"
-    - "kernel/src/drivers/sd.rs: const SD_CS_PIN: u8 = 7"
-    - "kernel/src/drivers/spi.rs: xfer() and with_bus()"
-  verification: "Confirmed on this board: with CS on GPIO 7 the card answers with OCR c0ff8000, an MBR signature aa55 at LBA 0 and the volume label TINYNODE (DEV-002, DEV-005). Chasing candidate pins without deselecting the others produced a false hit on GPIO 6 during bring-up, which is recorded here because it shows the jumper is the only thing that distinguishes the three."
+    - "Waveshare ESP32-S3-LCD-1.47B schematic diagram, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B_schematic_diagram.pdf, sha256 43738d1480ef9c983bca3e7f1f7ad852c288a1bd00f1621f9ac3e6974e7539fd: TF1, the R23 to R28 pull-ups, R22 and R29, and the GPIO table's SD Card column"
+    - "Waveshare ESP32-S3-LCD-1.47B wiki, www.waveshare.com/wiki/ESP32-S3-LCD-1.47B, retrieved 2026-12-12: the TF Card interface table"
+    - "kernel/src/drivers/sd.rs: const SD_CS_PIN: u8 = 21"
+    - "kernel/src/main.rs: drivers::spi::init with GPIO14, GPIO15 and GPIO16"
+  verification: "Confirmed on this board at core-log entry 54: with select on GPIO 21 the card answered CMD8 with 000001aa and OCR c0ff8000, block 0 carried aa55 with partition 1 of type 0c at LBA 2048 and the label TINYNODE, and the volume mounted at /mnt/sd. Revised 2026-12-12 (core-log entry 75): this record described the Nano carrier's SPI-only socket with a solder-jumper select, which was replaced by this slot at entry 54."
 
 - record_id: BRD-004
   kind: BOARD
   topic_id: BRD
-  title: "The console is native USB Serial/JTAG, which esptool can drive, espflash cannot, and Linux resets on open"
+  title: "The console is native USB Serial/JTAG with no bridge fitted, and Linux resets the chip on open"
   status: VERIFIED
-  verified_date: 2026-12-09
-  statement: "The board exposes the ESP32-S3's native USB Serial/JTAG peripheral rather than a USB-UART bridge. Console input therefore arrives on that peripheral's endpoint, not on UART0's FIFO, and the host sees a CDC device that disappears and reappears when the chip resets."
-  consequence: "The kernel was patched to read the JTAG serial endpoint: kernel/src/drivers/uart.rs reads EP1 at 0x6003_8000 and enables it with bit 2 of EP1_CONF, because the stock upstream driver read only UART0 and the board appeared to ignore the keyboard. Flashing follows from the same fact: espflash cannot connect over this port at all, so the recipe is espflash save-image followed by esptool write_flash (TOL-001). Opening the serial port with DTR or RTS asserted resets or holds the chip. On this Linux bench opening the port resets the chip even when pyserial lowers both before open, so any tool that opens the console must expect a fresh boot and wait for it, and should open the port once and keep it open."
+  verified_date: 2026-12-12
+  statement: "The board's Type-C connector wires USB D- and D+ straight to the ESP32-S3's GPIO 19 and 20 through 22 Ohm series resistors, with no USB-UART bridge fitted, so the host sees the chip's native USB Serial/JTAG peripheral, which enumerates as 303a:1001. Console input therefore arrives on that peripheral's endpoint, not on UART0's FIFO, and the host sees a CDC device that disappears and reappears when the chip resets. UART0 is brought out only as TXD and RXD on header U2."
+  consequence: "The kernel was patched to read the JTAG serial endpoint: kernel/src/drivers/uart.rs reads EP1 at 0x6003_8000 and enables it with bit 2 of EP1_CONF, because the stock upstream driver read only UART0 and the board appeared to ignore the keyboard. The flashing recipe remains espflash save-image followed by esptool write_flash at 0x20000 (TOL-001), although espflash 3.3.0 does connect over this port for board-info once espflash.toml names its identity (core-log entry 70). A CH343 bridge, such as the 1a86:55d3 identity espflash.toml also names, is not part of this board, so if the host enumerates one it is an external adapter. Opening the serial port with DTR or RTS asserted resets or holds the chip. On this Linux bench opening the port resets the chip even when pyserial lowers both before open, so any tool that opens the console must expect a fresh boot and wait for it, and should open the port once and keep it open."
   sources:
     - "kernel/src/drivers/uart.rs: the EP1 read at 0x6003_8000 and the EP1_CONF bit 2 write"
     - "Espressif ESP32-S3 TRM: USB Serial/JTAG controller registers EP1 and EP1_CONF"
     - "espflash, measured on this bench 2026-12-09"
-  verification: "Confirmed on this bench: esptool at 460800 reads the MAC and writes the app image, espflash fails to connect over the same port, and the shell responds to typed commands only after the EP1 read was added. Opening the port with pyserial and asserting rts/dtr was observed to reset the board; lowering both before reading leaves it running, which is what uptime probes rely on. Revised 2026-12-09 (core-log entry 2): that does not hold on this Linux bench with pyserial 3.5, where every open, with dtr and rts set False before open(), produced a fresh boot log and an uptime of a few seconds, so tools/ssh_stall_test.py treats an open as a reset. Revised 2026-12-09 (core-log entry 4): the reset follows from asserting DTR, which pyserial does on open, and not from the open call, because opening the same port with os.open and raw termios attributes, never touching DTR or RTS, left the board running and /proc/uptime read 72935 ms afterwards; that is how the boot log of the watchdog's own reset was captured."
+    - "Waveshare ESP32-S3-LCD-1.47B schematic diagram, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B_schematic_diagram.pdf, sha256 43738d1480ef9c983bca3e7f1f7ad852c288a1bd00f1621f9ac3e6974e7539fd: the USB block with J1, R19 and R20 to U4 pins 25 and 26, and header U2"
+    - "espflash.toml: the two usb_device entries, and espflash 3.3.0 board-info measured on this bench 2026-12-11 (core-log entry 70)"
+  verification: "Confirmed on this bench: esptool at 460800 reads the MAC and writes the app image, espflash fails to connect over the same port, and the shell responds to typed commands only after the EP1 read was added. Opening the port with pyserial and asserting rts/dtr was observed to reset the board; lowering both before reading leaves it running, which is what uptime probes rely on. Revised 2026-12-09 (core-log entry 2): that does not hold on this Linux bench with pyserial 3.5, where every open, with dtr and rts set False before open(), produced a fresh boot log and an uptime of a few seconds, so tools/ssh_stall_test.py treats an open as a reset. Revised 2026-12-09 (core-log entry 4): the reset follows from asserting DTR, which pyserial does on open, and not from the open call, because opening the same port with os.open and raw termios attributes, never touching DTR or RTS, left the board running and /proc/uptime read 72935 ms afterwards; that is how the boot log of the watchdog's own reset was captured. Revised 2026-12-12 (core-log entry 75): the board-level wiring is re-sourced from the Waveshare schematic after the move at entry 54, and the claim that espflash cannot connect over this port is narrowed, because entry 70 measured `espflash board-info` connecting over 303a:1001 and reporting the chip, flash size and MAC; flashing through espflash over this port has not been confirmed."
 
 - record_id: BRD-005
   kind: BOARD
   topic_id: BRD
-  title: "The I2C bus carries four devices at 0x10, 0x1c, 0x44 and 0x47"
+  title: "The header I2C bus on GPIO 4/5 carries four devices at 0x10, 0x1c, 0x44 and 0x47, and the onboard IMU is on GPIO 47/48"
   status: VERIFIED
-  verified_date: 2026-12-09
-  statement: "On I2C at GPIO 11 and 12 the fitted stack answers at 0x10, 0x1c, 0x44 and 0x47. The magnetometer at 0x1c identifies as an LIS3MDL with WHO_AM_I 0x3d; the pressure and temperature sensor at 0x47 reports chip id 0x50, which is a BMP581; 0x44 is an SHT4x temperature and humidity sensor; and 0x10 is a GNSS receiver that streams NMEA sentences. No real-time clock is fitted on this bus."
-  consequence: "kernel/src/drivers/sensors.rs drives the BMP581 and the LIS3MDL and reports both through `/proc/net/rns` and LXMF telemetry. The SHT4x and the GNSS receiver have no driver: the SHT4x would add humidity, which the BMP581 cannot measure and which Sideband has a sensor id for, and the receiver would add position and a hardware time source, though not one usable without a fix. The addresses are recorded so a future driver does not have to re-discover them, and so a wiring fault stays distinguishable from a software fault: an empty scan means the harness or the pins, not the driver."
+  verified_date: 2026-12-12
+  statement: "On I2C with SDA on GPIO 4 and SCL on GPIO 5, both on header U2, the fitted sensor stack answers at 0x10, 0x1c, 0x44 and 0x47. The magnetometer at 0x1c identifies as an LIS3MDL with WHO_AM_I 0x3d; the pressure and temperature sensor at 0x47 reports chip id 0x50, which is a BMP581; 0x44 is an SHT4x temperature and humidity sensor; and 0x10 is a MediaTek-class GNSS receiver that streams NMEA. No real-time clock is fitted on this bus. The board's own QMI8658 IMU is on a separate pair that is not on the header, SCL GPIO 47 and SDA GPIO 48, with INT1 on GPIO 13 and INT2 on GPIO 12."
+  consequence: "kernel/src/drivers/sensors.rs drives the BMP581, the LIS3MDL and the SHT4x, and kernel/src/drivers/gps.rs reads the receiver, which is also the board's time source (RNS-013, TOL-007). The addresses are recorded so a wiring fault stays distinguishable from a software fault: an empty scan means the harness or the pins, not the driver. The IMU has no driver and shares no pins with this bus. Core-log entry 55 avoided GPIO 10 and 11 on the belief that the IMU might be wired there; the schematic shows it is not, so those header pins are free."
   sources:
     - "Measurement on this bench 2026-12-09: i2c scan, and WHO_AM_I and chip-id reads through the kernel's i2c driver"
     - "ST LIS3MDL datasheet: WHO_AM_I register 0x0F fixed value 0x3d"
     - "Bosch BMP581 datasheet: chip id register 0x01 fixed value 0x50"
     - "Sensirion SHT4x datasheet: soft reset 0x94, measure 0xFD, the six-octet reply and its CRC-8 polynomial 0x31"
     - "Measurement on this bench 2026-12-11: the SHT4x reply 66 c6 6f 54 77 8a with both CRCs verifying, and NMEA at 0x10"
-  verification: "Enumerated and identified on this board on 2026-12-09 with the kernel's own scanner after the I2C remap to GPIO 11/12. Revised 2026-12-11 (core-log entry 46): all four devices are now identified, and there is no RTC on this bus. The scan reports 0x10, 0x1c, 0x44 and 0x47. The BMP581 at 0x47 and the LIS3MDL at 0x1c are driven by kernel/src/drivers/sensors.rs, which reports 25.74 C and a magnetic field of about 0.52 gauss. 0x44 is an SHT4x: a bare read is refused with EIO, which is a command-driven part rather than a register file, and a soft reset (0x94) followed by a high-precision measurement (0xFD) returns six octets whose two CRC-8 checks both verify, decoding to 25.26 C and 35.24 %RH -- within half a degree of the BMP581 reading, which is an independent cross-check rather than the same part agreeing with itself. 0x10 is a GNSS receiver: a plain read returns NMEA, observed as `$GLGSA,A,1,,,,,,,,,,,,,*1E` and `$GPGSV,1,1,00*7...`, where GSA fix type 1 means no fix and GSV reports zero satellites in view, which is what an antenna indoors should report. The absence of an RTC is a fact this record now states rather than leaves to inference, because RNS-013 depends on it: the clock must come from somewhere else, which is the SNTP path in kernel/src/drivers/ntp.rs."
+    - "kernel/src/main.rs: drivers::i2c::init(peripherals.I2C0, peripherals.GPIO4, peripherals.GPIO5), and kernel/src/drivers/i2c.rs: init(i2c0, sda, scl)"
+    - "Waveshare ESP32-S3-LCD-1.47B schematic diagram, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B_schematic_diagram.pdf, sha256 43738d1480ef9c983bca3e7f1f7ad852c288a1bd00f1621f9ac3e6974e7539fd: U3 QMI8658 with IMU_SCL, IMU_SDA, IMU_INT1 and IMU_INT2, and the GPIO table's IMU column"
+    - "Waveshare ESP32-S3-LCD-1.47B-Demo.zip, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B-Demo.zip, sha256 9e375aeb82e4ad56212cbbfbf6a8dc7ddb1183469d9904b2d09c7ba070699e08: ESP-IDF main/I2C_Driver/I2C_Driver.h I2C_Touch_SCL_IO 47 and I2C_Touch_SDA_IO 48"
+  verification: "Enumerated and identified on this board on 2026-12-09 with the kernel's own scanner after the I2C remap to GPIO 11/12. Revised 2026-12-11 (core-log entry 46): all four devices are now identified, and there is no RTC on this bus. The scan reports 0x10, 0x1c, 0x44 and 0x47. The BMP581 at 0x47 and the LIS3MDL at 0x1c are driven by kernel/src/drivers/sensors.rs, which reports 25.74 C and a magnetic field of about 0.52 gauss. 0x44 is an SHT4x: a bare read is refused with EIO, which is a command-driven part rather than a register file, and a soft reset (0x94) followed by a high-precision measurement (0xFD) returns six octets whose two CRC-8 checks both verify, decoding to 25.26 C and 35.24 %RH -- within half a degree of the BMP581 reading, which is an independent cross-check rather than the same part agreeing with itself. 0x10 is a GNSS receiver: a plain read returns NMEA, observed as `$GLGSA,A,1,,,,,,,,,,,,,*1E` and `$GPGSV,1,1,00*7...`, where GSA fix type 1 means no fix and GSV reports zero satellites in view, which is what an antenna indoors should report. The absence of an RTC is a fact this record now states rather than leaves to inference, because RNS-013 depends on it: the clock must come from somewhere else. Revised 2026-12-12 (core-log entry 75): the bus moved from GPIO 11/12 to GPIO 4/5 with the move to the Waveshare board, where all four devices answered and the BMP581 and LIS3MDL identified by register (core-log entry 55); the SHT4x and the receiver have since gained drivers (entries 47, 48 and 50); and the onboard IMU's pins are recorded from the schematic."
+
+- record_id: BRD-006
+  kind: BOARD
+  topic_id: BRD
+  title: "The RGB bead is one WS2812B-class pixel on GPIO 38, powered from 3V3 with a pulled-up data input"
+  status: SOURCED
+  verified_date: 2026-12-12
+  statement: "LED2 is a single addressable RGB bead marked WS2812B-0807 in the schematic: VDD on 3V3, DIN on GPIO 38 through the net RGB_IO with R21 10 kOhm pulling it up to 3V3, and DOUT unconnected, so the chain is one pixel long. Worldsemi's WS2812B datasheet Ver. V5 specifies a 24-bit frame sent G7 first through B0, green then red then blue with the most significant bit first; a 0 code of 220 to 380 ns high followed by 580 ns to 1 us low; a 1 code of 580 ns to 1 us high followed by 580 ns to 1 us low; a frame latched by holding the line low for more than 280 us; a supply of 3.7 to 5.3 V; and VIH of at least 2.7 V. Xinglight's datasheet for the XL-0807RGBC-WS2812B, a part matching the schematic's name and its 2.0 by 1.8 by 0.8 mm package, gives a supply of 3.5 to 5.5 V and VIH of 0.7 VDD, and publishes no code timing. Waveshare's ESP-IDF example drives the bead with Espressif's led_strip 2.5.5 over RMT at 10 MHz resolution in the WS2812 model, whose encoder sends 300 ns high and 900 ns low for a 0, 900 ns high and 300 ns low for a 1, and a 280 us low reset, and which loads its pixel buffer green, red, blue."
+  consequence: "The bead needs a per-bit pulse train that PWM cannot express at any duty cycle, so RMT is the peripheral for it, and GPIO 38 is claimed by nothing else in this kernel (core-log entry 74). Four external facts constrain the driver. The bead runs at 3.3 V, below the minimum supply of both datasheets; that is Waveshare's design and not a limit this project chose, and it is a reason to place every pulse well inside the datasheet windows rather than near their edges. At 3.3 V both input thresholds, 2.7 V absolute and 0.7 VDD or 2.31 V, sit below a 3.3 V GPIO high, so no level shifter is needed. R21 holds DIN high from reset until the RMT claims the pin, so the transmitter's idle level must be low and the line must be held low for more than 280 us before the first frame, or the bead can read the idle high as the start of a bit. And the example's 1-code low time of 300 ns lies outside the V5 window of 580 ns to 1 us, so the example works as a wiring reference but not as a timing reference: the driver's timing is to be chosen inside the V5 windows."
+  sources:
+    - "Waveshare ESP32-S3-LCD-1.47B schematic diagram, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B_schematic_diagram.pdf, sha256 43738d1480ef9c983bca3e7f1f7ad852c288a1bd00f1621f9ac3e6974e7539fd: LED2 WS2812B-0807, R21, and the GPIO table's RGB_IO on GPIO 38"
+    - "Waveshare ESP32-S3-LCD-1.47B wiki, www.waveshare.com/wiki/ESP32-S3-LCD-1.47B, retrieved 2026-12-12: the RGB Light Beads interface table, RGB_Control on GPIO 38"
+    - "Worldsemi WS2812B datasheet Ver. No. V5, copy at mm.digikey.com/Volume0/opasdata/d220001/medias/docus/8880/WS2812B.pdf, sha256 0d91e6c904115d76e05c99cc59a7bee6396b2f5d7915965983cedf5c68c147b3: Data Transfer Time, Composition of 24bit data, supply voltage and VIH"
+    - "Xinglight XL-0807RGBC-WS2812B datasheet, files.waveshare.com/wiki/ESP32-S3-Nano/XL-0807RGBC-WS2812B.pdf, sha256 b1395b213cfe043ca0eca94e8b7ee14d5f6f4d657718594a2d15a8c21bb6cb14: dimensions, limit parameters, electrical characteristics and pinout"
+    - "Waveshare ESP32-S3-LCD-1.47B-Demo.zip, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B-Demo.zip, sha256 9e375aeb82e4ad56212cbbfbf6a8dc7ddb1183469d9904b2d09c7ba070699e08: ESP-IDF main/RGB/RGB.h BLINK_GPIO 38 and main/RGB/RGB.c RGB_Init; components/espressif__led_strip 2.5.5 src/led_strip_rmt_encoder.c LED_MODEL_WS2812 durations and reset_ticks, and src/led_strip_rmt_dev.c the GRB pixel order"
+  verification: "Not yet confirmed on this board: no code in this kernel has driven GPIO 38. The schematic names the part WS2812B-0807 without a vendor, so which datasheet governs the fitted bead is inferred from its name and package; the Worldsemi V5 timing is taken as governing because it is the current revision and its 280 us reset is the longer requirement. The first RMT frame whose colour the operator confirms by eye will move this record to VERIFIED."
 
 - record_id: SOC-001
   kind: SOC
@@ -384,15 +415,16 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - record_id: DEV-001
   kind: DEVICE
   topic_id: DEV
-  title: "The SSD1351 cannot be probed: no MISO, no readable id, unreadable GRAM"
+  title: "The ST7789 panel cannot be probed: the module brings out no read line"
   status: VERIFIED
-  verified_date: 2026-12-09
-  statement: "The SSD1351 has no MISO line on this module and exposes no register that reports an identity that can be read back over 4-wire SPI; its GRAM cannot be read either."
-  consequence: "A panel fault and a wiring fault are indistinguishable to software, so the only test is to drive it and look. This is why the panel's select floating for lack of a driver was invisible until the card started clocking into it: nothing could detect the panel was listening. Any future driver must keep the framebuffer in PSRAM because the glass cannot be read back, and any self test must be judged by a human."
+  verified_date: 2026-12-12
+  statement: "The 1.47 inch module's 12-pin connector carries SCL, SDA, CS, D/C and RES and no SDO or MISO, and Waveshare's ESP-IDF example configures the panel's bus with MISO unassigned. This kernel drives SDA on GPIO 45 as SPI3 MOSI only."
+  consequence: "As wired and driven, nothing on the glass can be read back: not an identity, not GRAM and not a status register. A panel fault and a wiring or initialisation fault are indistinguishable to software, so the only test is to drive the panel and look, and every display acceptance in this project has been the operator's eye. The kernel's own model of the screen is the only readable record of what was drawn, which is why `ble panel` dumps the panel terminal's text ring (core-log entry 73)."
   sources:
-    - "Waveshare 1.5inch RGB OLED Module wiki: module pinout has no MISO and the display is write-only"
-    - "Solomon Systech SSD1351 datasheet: GRAM read is not available over this module's 4-wire SPI configuration"
-  verification: "Confirmed by absence on this bench: the panel produced a correct picture when TinyDesk drove these pins, and produced pixel snow when another driver clocked the shared bus with CS floating, with no software-visible difference between the two states other than the operator's eye."
+    - "Waveshare ESP32-S3-LCD-1.47B schematic diagram, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B_schematic_diagram.pdf, sha256 43738d1480ef9c983bca3e7f1f7ad852c288a1bd00f1621f9ac3e6974e7539fd: the LCD1 connector pinout"
+    - "Waveshare ESP32-S3-LCD-1.47B-Demo.zip, files.waveshare.com/wiki/ESP32-S3-LCD-1.47B/ESP32-S3-LCD-1.47B-Demo.zip, sha256 9e375aeb82e4ad56212cbbfbf6a8dc7ddb1183469d9904b2d09c7ba070699e08: ESP-IDF main/LCD_Driver/ST7789.h EXAMPLE_PIN_NUM_MISO -1"
+    - "kernel/src/drivers/st7789.rs: the SPI3 bus built with SCLK and MOSI only"
+  verification: "Confirmed by construction on this board: the panel has been brought up and accepted only by sight (core-log entries 60, 61, 62 and 67). Revised 2026-12-12 (core-log entry 75): this record described the Nano carrier's SSD1351 OLED, which left with the carrier at entry 54; its driver, kernel/src/drivers/panel.rs, is still declared in kernel/src/drivers/mod.rs and has no caller."
 
 - record_id: DEV-002
   kind: DEVICE
@@ -1001,17 +1033,17 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - record_id: API-011
   kind: EXTERNAL
   topic_id: API
-  title: "A GPIO pad on this board drives with MCU_SEL=0, so the GPIO-matrix output selector alone is sufficient"
+  title: "A GPIO pad drives only with IO_MUX MCU_SEL=1 and the GPIO-matrix output selector at 256"
   status: VERIFIED
-  verified_date: 2026-12-11
-  statement: "esp-hal 0.23.1 declares GPIO_FUNCTION = AlternateFunction::_1 for the ESP32-S3, which reads as IO_MUX MCU_SEL = 1, but on this board a pad whose MCU_SEL is 0 still drives. The microSD select on GPIO 7 runs with MCU_SEL=0 while a card is mounted and read, and the panel's CS, DC and RST on GPIO 18, 17 and 10 each reach the pad with MCU_SEL=0, OUT_SEL=128 and EN=1."
-  consequence: "Writing the GPIO-matrix output selector to SIG_GPIO_OUT_IDX (128) and enabling the pad is sufficient for an output; forcing MCU_SEL to 1 changes nothing observable here. This matters because the opposite was believed to explain why the SSD1351 stayed dark and a cycle was spent on it, so a future agent should not reopen that theory. The registers involved are IO_MUX GPIO n at 0x6000_9000 + 4n with MCU_SEL at bit 12 and FUN_IE at bit 9, GPIO_FUNC n_OUT_SEL at 0x6000_4554 + 4n, and the output latches GPIO_OUT_W1TS and W1TC at 0x6000_4008 and 0x6000_400C for pins below 32 and 0x6000_4014 and 0x6000_4018 above it."
+  verified_date: 2026-12-12
+  statement: "For a pad to carry the GPIO output latch on the ESP32-S3, its IO_MUX MCU_SEL field must select function 1, the GPIO function, which esp-hal 0.23.1 declares as GPIO_FUNCTION = AlternateFunction::_1, and its GPIO_FUNCn_OUT_SEL_CFG must select signal 256, the simple GPIO output, in a field nine bits wide. The registers are IO_MUX GPIO n at 0x6000_9000 + 4n with MCU_SEL at bits 14:12 and FUN_IE at bit 9, GPIO_FUNCn_OUT_SEL_CFG at 0x6000_4554 + 4n, and the output latches GPIO_OUT_W1TS and W1TC at 0x6000_4008 and 0x6000_400C for pins below 32 and 0x6000_4014 and 0x6000_4018 above."
+  consequence: "kernel/src/drivers/gpio.rs writes IO_MUX_MCU_SEL_GPIO 1 and SIG_GPIO_OUT_IDX 256, and writes FUN_DRV and SLP_SEL to match esp-hal's init_output. The wrong values that preceded them were legal field values selecting something else -- OUT_SEL 128 is another peripheral's signal -- which is why every output write appeared to succeed while no pad moved, and why the SSD1351 on the Nano's carrier may never have been at fault. A peripheral output routed through the matrix differs from the GPIO case only in the OUT_SEL index, which is defined per signal and per SoC: the first LEDC low-speed channel is 73 on this part (core-log entry 74). FUN_IE must also be set for a read of an output pad to reflect the pad rather than return 0."
   sources:
     - "esp-hal 0.23.1 src/soc/esp32s3/gpio.rs line 57: pub(crate) const GPIO_FUNCTION: AlternateFunction = AlternateFunction::_1"
-    - "esp-hal 0.23.1 src/gpio/mod.rs: init_output and init_input writing mcu_sel, fun_ie and slp_sel together"
-    - "kernel/src/drivers/panel.rs: the diag helper and the pads it reports"
-    - "Measurement on this bench 2026-12-11 (core-log entry 36)"
-  verification: "Confirmed by reading the pads back through the IO_MUX registers and the GPIO enable and output latches on hardware. GPIO 7 reported MCU_SEL=0 throughout while the card mounted and read all eight entries. GPIO 18, 17 and 10 reported MCU_SEL=0 with OUT_SEL=128 and EN=1 once configured, and their latches moved with the driver. Setting MCU_SEL=1 changed none of that and did not alter the panel, so the change was reverted and gpio::configure is unchanged."
+    - "esp-hal 0.23.1 src/gpio/mod.rs: init_output and init_input writing mcu_sel, fun_ie, fun_drv and slp_sel together"
+    - "kernel/src/drivers/gpio.rs: IO_MUX_MCU_SEL_MASK, IO_MUX_MCU_SEL_GPIO, SIG_GPIO_OUT_IDX and the dump verb"
+    - "Measurement on this bench 2026-12-11 (core-log entry 61)"
+  verification: "Confirmed on this board by register comparison at core-log entry 61: the gpio dump verb printed mcu_sel=1 fun_ie=1 fun_wpu=0 fun_wpd=0 fun_drv=2 slp_sel=0 out_sel=256 oe=1 for a pin driven by esp-hal's Output and the identical fields for the same pin driven by the kernel, and the panel's CS, DC and RST then worked on the kernel driver. Revised 2026-12-12 (core-log entry 75): this record previously stated the opposite, that a pad drives with MCU_SEL=0 and OUT_SEL=128, from readings taken at entry 36; entry 61 showed that to be the broken configuration and corrected gpio.rs, but this record was not revised then."
 
 - record_id: RNS-001
   kind: EXTERNAL
@@ -1419,11 +1451,11 @@ Records are grouped in the order of the topic catalog, and numbered within each 
 - Keep build results, failures, rationale, and chronology in `core-log.md`; cite a log entry number in `verification` instead of repeating it. An image's size and hash are log material, not reference material.
 - Do not add speculative records for topics that have not been looked up. An unanswered question stays out of this file until a source answers it.
 - Keep this file current rather than historical: when a record's source is replaced by a newer document or tool version, or its fact changes, revise the record in place and let git and `core-log.md` carry the history (section 1).
-- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. No record is SOURCED at present: FS-001, FS-003 and FS-004 were confirmed on 2026-12-10 by a power-cut test and a fragmentation test (core-log entry 22), SSH-001 by the channel-window measurement in entry 13, and FS-009 by the interrupted deletion in entry 27.
+- A record whose status is SOURCED is a to-do with a citation: the first hardware or tool observation that confirms it should move it to VERIFIED and date it. BRD-006 is SOURCED: the RGB bead has not been driven by this kernel. FS-001, FS-003 and FS-004 were confirmed on 2026-12-10 by a power-cut test and a fragmentation test (core-log entry 22), SSH-001 by the channel-window measurement in entry 13, and FS-009 by the interrupted deletion in entry 27.
 - A `core-syntax.md` audit is required whenever this file changes, per `.ai/core.md`.
 
 ```yaml
-last_reviewed: 2026-12-11
+last_reviewed: 2026-12-12
 ```
 
 ---

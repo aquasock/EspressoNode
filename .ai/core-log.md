@@ -2411,3 +2411,33 @@ The RGB bead is the actual goal and it has not been started; the backlight was o
 - User Test: FAIL
 
 ---
+
+## 75 COMMIT Unreleased 2026-12-12T01:34:19-07:00
+
+#### Coming From:
+
+Unreleased 85b1db1
+
+#### Purpose:
+
+Bring the reference's board records into line with the Waveshare ESP32-S3-LCD-1.47B the project has run on since entry 54, and record the RGB bead's wiring and timing from primary sources before any driver is written for it.
+
+#### Outcome:
+
+`.ai/core-reference.md` described the Arduino Nano ESP32 and its carrier in every board record twenty-one entries after the board was replaced, and it named GPIO 38 as the shared SPI MOSI on the same day entry 74 planned to drive the RGB bead from it, so the record behind the next cycle's only hardware fact said the wrong thing. The sources are Waveshare's schematic for the board, its wiki page, its demo package, Worldsemi's WS2812B datasheet V5 and Xinglight's datasheet for the XL-0807RGBC-WS2812B, each recorded in the records with its URL and sha256, plus the ESP32-S3 datasheet v1.6 for the strapping pins. BRD-001 now holds the board's GPIO allocation and header, and records that GPIO 0, 45 and 46 are strapping pins carrying the BOOT button, the LCD's MOSI and the backlight. BRD-002 now holds the ST7789 pins and the backlight circuit, an SI2302 low-side switch gated by GPIO 46 with a 10 kOhm pull-down, so the backlight is active-high and dark from reset. It also records that Waveshare's own ESP-IDF example drives that pad from LEDC at 4 kHz, which places entry 74's failure in this project's LEDC register code rather than in the board. BRD-003 now describes the TF slot as wired for 4-bit SD with pull-ups and run here in SPI mode. BRD-004 now records the direct USB wiring with no bridge fitted, and narrows its claim that espflash cannot connect, because entry 70 measured `espflash board-info` connecting. BRD-005 moves the bus to GPIO 4 and 5 and records the onboard QMI8658 on GPIO 47 and 48, which shows that entry 55's caution about GPIO 10 and 11 was unnecessary. DEV-001 now covers the ST7789 module, which has no read line. The new BRD-006, left SOURCED because nothing has driven GPIO 38, records the bead as one pixel on 3V3 with a 10 kOhm pull-up on DIN, GRB order with the most significant bit first, the V5 code windows and a latch after more than 280 us low. Three facts in it shape the RMT driver. The bead runs at 3.3 V, below the minimum supply both datasheets give, which is Waveshare's design rather than a project limit. The pull-up means the RMT must idle low and hold low past the reset time before the first frame. And the demo's 300 ns low time for a 1 code lies outside the V5 window, so the demo is a wiring reference and not a timing reference. API-011 was also revised although it was outside the approved list, because it stated that MCU_SEL 0 with OUT_SEL 128 drives a pad, which entry 61 disproved and `kernel/src/drivers/gpio.rs` already contradicts, and the RMT output will be routed through that same matrix. The topic catalog, routing table, fast index and maintenance note were updated to match, and the index and the 77 records agree in order. Each new or revised record parses as YAML on its own. Seven older records, SSH-005, RNS-015 to RNS-019 and TOL-007, do not parse because of stray quote lines and unescaped quotes left by earlier cycles; they were left untouched and are not a defect of this cycle. Three findings were left alone because they lie outside this cycle: TOL-001 still says espflash cannot drive the native port, against entry 70's measurement; `kernel/src/drivers/panel.rs`, the SSD1351 driver, is still declared and has no caller; and `.ai/core.md` still names the Arduino Nano ESP32 and the T Watch Ultra, which is reported to the operator and not edited, because that file is restricted. No source was changed, built or flashed. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 74 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, Files Modified of None, allowed Status values, and seventy-five entries against the hundred allowed.
+
+#### Next Steps:
+
+The RMT driver for the bead on GPIO 38 is the approved next cycle and BRD-006 is its reference. Start by reading the RMT transmit API in the esp-hal 0.23 source in the local cargo registry, then place every pulse inside the V5 windows, idle the line low and lead with more than 280 us of low. Add a status readout of the channel's configuration before the first flash, as entry 74 learned. Expose the bead through the devfs and ioctl convention with an `led` userland tool listed in `kernel/build.rs`, and move BRD-006 to VERIFIED when the operator confirms a colour by eye. The LEDC backlight stays parked until there is a hypothesis to test, and BRD-002 now supplies a reference to compare against: Waveshare's ESP-IDF configuration of a low-speed channel at 4 kHz with 13-bit duty on the same pad. TOL-001's espflash claim, the dead `panel.rs`, and the seven unparseable reference records are candidates for a cleanup cycle. Behind them the queue is unchanged from entry 74: `pwm disable` panics, the backlight has two owners, the shell's startup line duplicates the banner, the heavy and double box sets have never been seen on the panel, the banner asserts `ready` unconditionally, there is no line editor, the 32-byte key ring in `att.rs` drops keys silently, the counters are absent from `/proc/net/rns`, the Reticulum shell has two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---
