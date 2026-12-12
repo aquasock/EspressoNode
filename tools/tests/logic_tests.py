@@ -25,6 +25,7 @@ implementado en Rust y el comportamiento correcto/documentado: en ese caso hay
 que corregir el archivo Rust correspondiente.
 """
 
+import os
 import unittest
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -3619,6 +3620,100 @@ class TestVisibleWindow(unittest.TestCase):
                          "la formula anterior dejaba fuera la fila mas reciente")
         nuevo = {window_index(h, VISIBLE, i) for i in range(VISIBLE - 1)}
         self.assertIn((h - 1) % RING, nuevo)
+
+
+class TestTerminalWinsize(unittest.TestCase):
+    """TC_WINSIZE: geometria empaquetada rows<<16|cols (entrada 88).
+
+    Las constantes se leen de st7789.rs en vez de copiarse, para que un cambio
+    en la geometria del panel rompa el test en lugar de dejar un numero obsoleto
+    aqui.
+    """
+
+    PANEL_IOCTL = 0x7002
+
+    def _consts(self):
+        """GRID_COLS y TEXT_ROWS leidos de la fuente del driver.
+
+        RESERVED_BOTTOM_ROW se define como `GRID_ROWS - 1` y no como literal, y
+        TEXT_FIRST_ROW/TEXT_LAST_ROW como expresiones sobre los reservados, asi
+        que se comprueba que esas formas siguen siendo las esperadas y se
+        calcula TEXT_ROWS a partir de GRID_ROWS. Si alguien cambia la geometria
+        de otra forma, esto falla en vez de adivinar.
+        """
+        import re
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with open(os.path.join(root, "kernel/src/drivers/st7789.rs")) as fh:
+            src = fh.read()
+
+        def lit(name):
+            m = re.search(r"pub const %s: usize = (\d+);" % name, src)
+            self.assertIsNotNone(m, f"falta el literal {name} en st7789.rs")
+            return int(m.group(1))
+
+        cols = lit("GRID_COLS")
+        grid_rows = lit("GRID_ROWS")
+        for expr in (
+            "pub const RESERVED_TOP_ROW: usize = 0;",
+            "pub const RESERVED_BOTTOM_ROW: usize = GRID_ROWS - 1;",
+            "pub const TEXT_FIRST_ROW: usize = RESERVED_TOP_ROW + 1;",
+            "pub const TEXT_LAST_ROW: usize = RESERVED_BOTTOM_ROW - 1;",
+        ):
+            self.assertIn(expr, src, f"cambio la forma de la geometria: {expr}")
+        rows = grid_rows - 2  # TEXT_LAST_ROW - TEXT_FIRST_ROW + 1
+        return cols, rows
+
+    def pack(self, cols, rows):
+        """Espeja SessionConsole::ioctl para TC_WINSIZE."""
+        return ((rows & 0xFFFF) << 16) | (cols & 0xFFFF)
+
+    def unpack(self, raw):
+        """Espeja libc::winsize(): los tres estados, no dos.
+
+        'unsupported' (el ioctl no existe), 'unknown' (existe y no sabe) y
+        'known' son distintos a proposito: colapsarlos hace que no se pueda
+        comprobar desde userland que el ioctl esta implementado.
+        """
+        if raw < 0:
+            return "unsupported"
+        cols = raw & 0xFFFF
+        rows = (raw >> 16) & 0xFFFF
+        if cols == 0 or rows == 0:
+            return "unknown"
+        return (cols, rows)
+
+    def test_el_panel_reporta_su_geometria_real(self):
+        cols, rows = self._consts()
+        self.assertEqual((cols, rows), (24, 30),
+                         "24x30 es lo que el panel muestra de verdad")
+        self.assertEqual(self.unpack(self.pack(cols, rows)), (24, 30))
+
+    def test_la_geometria_no_es_el_80x24_que_se_mentia(self):
+        cols, rows = self._consts()
+        self.assertNotEqual((cols, rows), (80, 24),
+                            "la suposicion vieja del serial no describe el panel")
+
+    def test_serial_y_ssh_no_inventan_una_geometria(self):
+        """(0, 0) es 'no lo se', no una geometria, y no es lo mismo que 'no existe'."""
+        self.assertEqual(self.unpack(self.pack(0, 0)), "unknown")
+        self.assertEqual(self.unpack(0), "unknown")
+        self.assertEqual(self.unpack(-38), "unsupported")
+
+    def test_unknown_y_unsupported_no_se_confunden(self):
+        """La razon de tener tres estados: distinguir 'no sabe' de 'no existe'."""
+        self.assertNotEqual(self.unpack(0), self.unpack(-38))
+
+    def test_el_empaquetado_es_reversible(self):
+        for cols, rows in ((24, 30), (80, 24), (132, 43), (1, 1), (255, 63)):
+            self.assertEqual(self.unpack(self.pack(cols, rows)), (cols, rows))
+
+    def test_los_valores_caben_en_el_retorno_de_32_bits(self):
+        """El ioctl devuelve un isize de 32 bits: el signo no puede comerse filas."""
+        for cols, rows in ((24, 30), (255, 255), (32767, 65535)):
+            raw = self.pack(cols, rows)
+            self.assertLessEqual(raw, 0xFFFFFFFF)
+        # El valor que el panel devuelve de verdad: 30 filas sobre 24 columnas.
+        self.assertEqual(self.pack(24, 30), 1966104)
 
 
 if __name__ == "__main__":

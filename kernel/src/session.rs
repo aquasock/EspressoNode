@@ -272,6 +272,31 @@ impl SessionChannel {
         self.fg_pgid.load(Ordering::Acquire)
     }
 
+    /// Text columns and rows this session's terminal shows, or `(0, 0)` when it
+    /// has no answer.
+    ///
+    /// Only the panel has a geometry the kernel actually knows, because the panel
+    /// *is* a display of fixed size: 24 columns of 7 pixels across a 172-pixel
+    /// strip, and 30 rows clear of the bezel. It is read from the display driver
+    /// rather than repeated here, so the two cannot disagree.
+    ///
+    /// Everything else answers zero, and that is the honest answer rather than a
+    /// default: a serial console's geometry belongs to whatever emulator is on the
+    /// other end of the cable, and an SSH client's to that client -- neither is
+    /// knowable from this side. `80x24` is what a program assumes when told
+    /// nothing, and returning it here would convert "unknown" into a wrong fact
+    /// that a caller could then wrap against. Zero means unknown so a caller can
+    /// tell the difference.
+    pub fn winsize(&self) -> (u16, u16) {
+        match self.kind {
+            ChannelKind::Panel => (
+                crate::drivers::st7789::GRID_COLS as u16,
+                crate::drivers::st7789::TEXT_ROWS as u16,
+            ),
+            _ => (0, 0),
+        }
+    }
+
     /// SSH receive path: wire bytes headed for this session's stdin.
     pub fn push_input(&self, data: &[u8]) -> usize {
         if !self.is_open() {
@@ -484,6 +509,20 @@ impl SessionConsole {
     /// `TC_RAW`: 1 turns output post-processing off, 0 turns it back on.
     pub const TC_RAW: u32 = 0x7001;
 
+    /// `TC_WINSIZE`: the terminal's geometry, packed `rows << 16 | cols`.
+    ///
+    /// This is the kernel's answer to `TIOCGWINSZ`, reduced to what a 32-bit
+    /// ioctl return can carry: the caller gets a value, not a pointer, so no
+    /// user memory is written and there is no copy-out to get wrong. A program
+    /// that needs the two numbers separately takes them apart with shifts.
+    ///
+    /// A packed return rather than a struct because the alternative -- an
+    /// `arg` pointing at a winsize in the caller's address space -- would put a
+    /// user pointer on the fd path for four numbers that fit in the value the
+    /// ioctl already returns. The same reasoning as `getuid`, which packs uid
+    /// and gid into one usize for the same reason.
+    pub const TC_WINSIZE: u32 = 0x7002;
+
     pub fn new(chan: Arc<SessionChannel>) -> Arc<dyn Inode> {
         Arc::new(SessionConsole { chan })
     }
@@ -513,13 +552,19 @@ impl Inode for SessionConsole {
         self.chan.write(buf)
     }
 
-    /// Only `TC_RAW` is supported. Anything else stays NotSupported so a probe
-    /// for termios cannot mistake this for a full terminal interface.
+    /// `TC_RAW` and `TC_WINSIZE` are supported. Anything else stays NotSupported
+    /// so a probe for termios cannot mistake this for a full terminal interface:
+    /// there is no line discipline behind these fds, and a program that believed
+    /// otherwise would set canonical mode and wait for a line that never comes.
     fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
         match cmd {
             Self::TC_RAW => {
                 self.chan.raw.store(arg != 0, Ordering::Relaxed);
                 Ok(0)
+            }
+            Self::TC_WINSIZE => {
+                let (cols, rows) = self.chan.winsize();
+                Ok(((rows as usize) << 16) | cols as usize)
             }
             _ => Err(KError::NotSupported),
         }

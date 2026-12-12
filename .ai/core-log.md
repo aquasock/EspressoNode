@@ -2828,3 +2828,36 @@ The line editor still has no cursor-up and the shell still cannot know its own w
 - User Test: PASS
 
 ---
+
+## 88 COMMIT Unreleased 2026-12-12T13:23:52-07:00
+
+#### Coming From:
+
+Unreleased 8d23a15
+
+#### Purpose:
+
+Give a console a way to report its own geometry, so a program can stop assuming one and the panel can stop being described as 80x24.
+
+#### Outcome:
+
+The first half of the terminal question, scoped to geometry alone and taken deliberately before the PTY itself. The session console now answers `TC_WINSIZE` with its text size packed `rows << 16 | cols`, reusing the ioctl number space that `TC_RAW` already occupies because the syscall table is full at 0..=49 and ioctl is where POSIX puts `TIOCGWINSZ` anyway. The geometry is a packed return rather than an `arg` naming a winsize struct, so no user pointer appears on the fd path and there is no copy-out to get wrong -- the same reasoning `getuid` uses to pack uid and gid into one `usize`. Where the number comes from matters: the panel is the only console whose geometry the kernel genuinely owns, because it *is* a display of fixed size, so `SessionChannel::winsize()` reads `GRID_COLS` and `TEXT_ROWS` from the display driver rather than repeating them, and the two cannot drift. Everything else answers zero, and the distinction between zero and a failure is the part that made this verifiable: `libc::winsize()` returns an enum of `Known(cols, rows)`, `Unknown` and `Unsupported` where the obvious spelling returned `Option`, because collapsing no-geometry into failure would leave a caller unable to tell a console that honestly has no size from a kernel that has never heard of the request -- and would make the ioctl's presence unobservable from userland, which turns "the feature shipped" into "the feature cannot be checked". `stty size` was the consumer, and it was telling a lie worth naming: it printed the string `24 80`, which nothing computed and nothing could, an assumption about a development board's serial console baked into a program that runs on three different ones. On the panel that was wrong in both dimensions -- 24 columns of 7 pixels across a 172-pixel strip and 30 rows clear of the bezel -- so it now queries, printing `0 0` when the console answered that it does not know and `unsupported` when the console refused the question, the first being the conventional spelling Linux uses for a pty with no size set. The verbose report says `rows unknown` rather than `rows 0` for the same reason, since a terminal of no size and a terminal that cannot report one are different facts and the difference matters to anyone deciding whether to wrap. `stty` also gained `raw` and `sane`, which drive the existing `TC_RAW` bit and had been reachable only from C. Hardware evidence came from three arms: the serial console and `rnsh` both printed `0 0` rather than `unsupported`, which is what shows the ioctl is implemented and answering rather than absent, and `stty raw; stty sane; echo RESTORED-OK` round-tripped without corrupting the console. The panel then printed `30 24` when the operator typed it at the K06, which is the one arm that cannot be driven remotely because the panel's shell is interactive. The scope limit is stated rather than implied: `sh`'s line editor was not rewired, because width alone does not fix the wrap redraw -- to move the cursor back up a wrapped line the shell needs a cursor-up the panel does not implement, so `esc[A` handling and the shell's row tracking are one indivisible change and belong in the next cycle. The suite is 498 of 498 where it was 492, including a test that parses the display driver's own constants instead of copying them, one that asserts the geometry is not the `80x24` the command used to claim, and one that keeps `Unknown` and `Unsupported` from collapsing into each other. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, after one compile error worth recording: `Result` is shadowed in libc's prelude by `core::fmt::Result`, which made the obvious fallible signature a mistake and is a small argument for the enum that replaced it. The image is 2538464 bytes, 60.52 percent of the 4 MB slot, sha256 `ba89cb4875ceeab64c50f7eb101f307646b25e72b74ee08a3817d3b188239ea1`, flashed at 0x20000 and confirmed on the board. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 87 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-eight entries against the hundred allowed.
+
+#### Next Steps:
+
+The PTY itself is next and is the larger piece: `/dev/ptmx` and `/dev/pts/*`, a master and slave driver over the session rings, a line discipline where the shell currently edits its own lines, `isatty`, and job control wired to the `fg_pgid` that `tcsetpgrp` already stores but nothing acts on -- after which `rnsh` can serve an interactive session instead of refusing at `rnsh.rs:584`, and full-screen programs become possible. One piece of it is small enough to do first and pays for itself immediately: `ESC [ A` in the panel plus `sh` querying `TC_WINSIZE` to count its own rows, which removes the `\r`-rewind inference that entry 87 left in `panelterm.rs` as an argument rather than a mechanism. Alongside that, SSH clients report a size in the pty request of the session channel, so the `Ssh` arm of `winsize()` could answer truthfully once connecting a channel reads it, and the serial arm will stay zero for as long as its geometry belongs to an emulator on the far end of a cable. Everything else is unchanged from entry 87: the twelve-entry history and the uncapped `/root/.sh_history`, the keys the escape table still omits, Tab with no completion, the panel and `BLE_KEY_READ` competing for one key queue, `rnsh` discarding stdin and merging stdout with stderr, the uid on an allow entry reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/session.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/stty.rs
+- userland/libc/src/lib.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

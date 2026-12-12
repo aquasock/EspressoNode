@@ -266,6 +266,55 @@ pub fn set_raw(fd: i32, on: bool) -> isize {
     ioctl(fd, TC_RAW, if on { 1 } else { 0 })
 }
 
+/// `TC_WINSIZE`: terminal geometry, packed `rows << 16 | cols`.
+///
+/// The kernel's `TIOCGWINSZ`. A packed return rather than a struct pointer, so
+/// there is no user memory for the kernel to write into and nothing to validate.
+pub const TC_WINSIZE: u32 = 0x7002;
+
+/// Terminal geometry of `fd`, with the three states kept apart.
+///
+/// * `Winsize::Known(cols, rows)` -- the kernel knows the display.
+/// * `Winsize::Unknown` -- the kernel answered, and its answer is that it does not
+///   know.
+/// * `Winsize::Unsupported` -- the console refused the question, which means this
+///   kernel does not implement `TC_WINSIZE` at all.
+///
+/// The distinction is worth a third state rather than a bare `Option`. Collapsing
+/// "no geometry" into "failure" makes a caller unable to tell a console that
+/// honestly has no size from a kernel that has never heard of the request, and it
+/// leaves the ioctl's presence unverifiable from userland -- which is exactly the
+/// kind of thing that turns "the feature shipped" into "the feature cannot be
+/// observed".
+/// The three answers `TC_WINSIZE` can give.
+///
+/// An enum rather than `Result`, both because the three cases are equally
+/// ordinary -- not knowing the geometry is not an error -- and because `Result`
+/// is shadowed in this crate's prelude by `core::fmt::Result`, which makes the
+/// obvious spelling of a fallible return a compile error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Winsize {
+    /// The kernel knows the display: `(columns, rows)`.
+    Known(u16, u16),
+    /// The kernel answered that it does not know this console's geometry.
+    Unknown,
+    /// This kernel does not implement `TC_WINSIZE`.
+    Unsupported,
+}
+
+pub fn winsize(fd: i32) -> Winsize {
+    let raw = ioctl(fd, TC_WINSIZE, 0);
+    if raw < 0 {
+        return Winsize::Unsupported;
+    }
+    let cols = (raw as usize & 0xFFFF) as u16;
+    let rows = ((raw as usize >> 16) & 0xFFFF) as u16;
+    if cols == 0 || rows == 0 {
+        return Winsize::Unknown;
+    }
+    Winsize::Known(cols, rows)
+}
+
 
 /// Cambia el directorio de trabajo del proceso llamante. 0 en éxito, -errno si el
 /// destino no existe o no es un directorio.
