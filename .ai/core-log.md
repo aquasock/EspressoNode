@@ -2155,3 +2155,33 @@ The keyboard reaches the kernel but nothing reads it in a form a person can use,
 - User Test: PASS
 
 ---
+
+## 67 COMMIT Unreleased 2026-12-11T22:49:28-07:00
+
+#### Coming From:
+
+Unreleased 7b9e437
+
+#### Purpose:
+
+Replace the character-path test with a labelled ruler so every cell on the panel can be identified by row and column, and confirm the usable grid is where it is believed to be.
+
+#### Outcome:
+
+The ruler displays and the operator reported it looks perfect, which settles the grid geometry that every later screen depends on. The previous test filled the grid with cycling glyphs, which proved the font rendered but said nothing about position: every failure this display has is positional -- a row behind the bezel, a column clipped at the edge, a glyph one cell out of place -- and there was no way to name one. The screen now carries its own coordinates. Columns are ruled across the top in two lines, tens over units, because across 24 columns a single line would only change its leading digit twice and be ambiguous to read back. Rows carry a two-digit label and a space in the first three cells, and the body then advances through printable ASCII from 0x20 to 0x7E continuously, so the whole 95-glyph set appears without repeating within a line. The ruler is drawn in yellow and the body in white, which separates the furniture from the content at a glance. The two reserved rows are left blank and explicitly cleared, so nothing from a previous frame can be mistaken for content in a place text will never legitimately go -- that was already the behaviour from entry 62 and is unchanged. What the operator confirmed is the whole usable area rather than a sample: rows 1 and 2 as the ruler, 28 content rows from 3 to 30, and all 24 columns, with no clipping at the top, bottom or right edge. That is the check that had been outstanding since entry 62, where the bezel rows were found and reserved but the remaining grid had only been judged by filling it and looking, with nothing to locate a fault against. Two facts follow that are worth stating because later work depends on them: the vertical budget for content is exactly 28 rows on this glass, and the horizontal budget is 24 columns, with `TEXT_FIRST_ROW` at 1 and `TEXT_LAST_ROW` at 30 being correct as written. No code changed beyond the test itself, so nothing about the driver's behaviour is different; this is a measuring instrument, not a feature. Build PASS, image written at 0x20000 with a verified hash, and the operator's confirmation is the acceptance. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 66 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds sixty-seven entries against the hundred allowed.
+
+#### Next Steps:
+
+The grid is now measured rather than assumed, which unblocks the line editor: 24 columns by 28 rows is the budget every screen design has to fit, and the two reserved rows are still held for status. The line editor is the next piece of work and it is where the two halves of this project meet -- characters out on the glass through the path entry 62 built, and characters in from the air through the ATT layer entry 66 built. It needs to pull from `att::read_char()`, echo to the panel, handle backspace by erasing a cell, treat newline as the end of a line, and hand a completed line to the shell. Two design questions belong to it. The serial console and the on-screen editor need a decision about whether they share one input stream or remain separate, since sharing means one editor serving two transports and separating means two. And the input ring in `att.rs` is 32 bytes and drops silently on overflow, so a burst that outruns the reader loses keystrokes invisibly; that deserves a counter before it is debugged the hard way. Two smaller items are still outstanding from earlier entries and are cheap: the watch counters from entry 65 and the ATT counters from entry 66 are exposed through the `ble` tool but not through `/proc/net/rns`, so they are missing from the place all the other diagnostics live. Beyond that the queue is unchanged: the Reticulum shell is unblocked with two open questions, the SSH reconnect floor is unexplained, the espfs corruption from entry 59 is unexplained, and the compiled credential at `a5d0161` awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/drivers/st7789.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

@@ -482,22 +482,64 @@ pub fn draw_text_row(row: usize, chars: &[u8], fg: u16, bg: u16) -> KResult<()> 
 /// whether a 7x10 cell on a 247 ppi panel is readable. Nothing is asserted about
 /// whether it is -- that is a judgement only an eye can make.
 pub fn char_test() -> KResult<()> {
-    // Only the rows clear of the bezel, so the test shows what text will actually
-    // look like where text will actually go; the reserved rows are left blank
-    // rather than filled with glyphs the operator cannot judge.
+    // A ruler rather than a flood of glyphs: every cell is labelled, so a fault
+    // can be named by row and column instead of described. That matters because
+    // the failure modes here are positional -- a row behind the bezel, a column
+    // clipped at the edge, a glyph shifted one cell -- and "the fifth line down"
+    // is not a usable report.
+    //
+    // Layout, in the 30 rows clear of the bezel and 24 columns:
+    //   row  1   column tens digit,  0000000000111111111111
+    //   row  2   column units digit, 0123456789012345678901
+    //   row  3+  "NN " then the character set, 21 cells per line
+    //
+    // The reserved rows are left blank and explicitly cleared, so nothing from a
+    // previous frame can be mistaken for content in a place text will never go.
+    let blank = [b' '; GRID_COLS];
     let mut row = TEXT_FIRST_ROW;
+
+    // Column ruler. Two header lines rather than one because the tens digit only
+    // changes twice across 24 columns, which would make a single line ambiguous
+    // to read back.
+    let mut tens = blank;
+    let mut units = blank;
+    let mut c = 0;
+    while c < GRID_COLS {
+        tens[c] = b'0' + (c / 10) as u8;
+        units[c] = b'0' + (c % 10) as u8;
+        c += 1;
+    }
+    draw_text_row(row, &tens, COLOUR_YELLOW, COLOUR_BLACK)?;
+    row += 1;
+    draw_text_row(row, &units, COLOUR_YELLOW, COLOUR_BLACK)?;
+    row += 1;
+
+    // Body: row number, then printable ASCII from 0x20, advancing per cell so the
+    // whole set appears across the screen without repeating within a line.
+    let mut next_char = 0x20u8;
     while row <= TEXT_LAST_ROW {
-        let mut line = [b' '; GRID_COLS];
-        let mut col = 0;
+        let mut line = blank;
+        // Two-digit row number and a space, in colour so it reads as a label.
+        line[0] = b'0' + (row / 10) as u8;
+        line[1] = b'0' + (row % 10) as u8;
+        line[2] = b' ';
+        let mut col = 3;
         while col < GRID_COLS {
-            let idx = (row * GRID_COLS + col) % 95;
-            line[col] = 32 + idx as u8;
+            if next_char > 0x7E {
+                next_char = 0x20;
+            }
+            line[col] = next_char;
+            next_char += 1;
             col += 1;
         }
         draw_text_row(row, &line, COLOUR_WHITE, COLOUR_BLACK)?;
         row += 1;
     }
-    // Blank the two reserved rows so a previous frame cannot linger there.
+
+    // Header rows use their own colour, which `draw_text_row` takes per call; the
+    // row-number label is white like the body because it is drawn in the same
+    // pass. Splitting it would cost another scanline per row for a cosmetic gain.
+
     draw_text_row(RESERVED_TOP_ROW, b"", COLOUR_WHITE, COLOUR_BLACK)?;
     draw_text_row(RESERVED_BOTTOM_ROW, b"", COLOUR_WHITE, COLOUR_BLACK)?;
     Ok(())
