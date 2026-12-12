@@ -1698,3 +1698,33 @@ None.
 - User Test: PASS
 
 ---
+
+## 53 COMMIT Unreleased 2026-12-11T17:28:37-07:00
+
+#### Coming From:
+
+Unreleased 8acf0eb
+
+#### Purpose:
+
+Take a full flash backup of the board in its verified working state, before an intended hardware change makes the current configuration harder to restore.
+
+#### Outcome:
+
+The dump is complete and verified three ways, and it stays local. A full read of 0x0 to 0x1000000 returned 16777216 bytes in 385.9 seconds at 347.8 kbit/s, written to `backups/esp32s3-flash-2026-12-11T1719.bin`, sha256 `aaa13b4a0e41689dcc4a9f7d5a14340385aa1276b06632930a20ac8c0497ebd6`. First, the partition table at 0x8000 parses with the expected `aa50` entry magic into the six partitions this project defines: nvs 24 KiB at 0x9000, otadata 8 KiB at 0xf000, factory 4096 KiB at 0x20000, ota_0 4096 KiB at 0x420000, fs 8000 KiB at 0x820000 and coredump 64 KiB at 0xff0000. Second, the app region at 0x20000 hashes to `01766c738354a5047fac1eb627acc44aa4648070d57e38c82fab7d5e1c73bc8d`, which is byte-identical to the image entry 52 recorded as running and confirmed working from Sideband, so the file contains the firmware that is actually on the board rather than a neighbouring state. Third, the NVS partition carries all three secrets the kernel stores there, found by their magics: `ESHK` at 0xa000 for the SSH host key seed, `ERNS` at 0xb000 for the Reticulum identity, and `ERAL` at 0xc000 for the authorisation allowlist, so a restore returns a board that is reachable by SSH, recognised by Sideband under `cf9410107ffdb40cfd2531f168025440`, and still answering its one permitted peer. `git check-ignore` confirms `.gitignore` excludes `backups/`, so nothing was committed but this record, which is `TOL-005` applied rather than restated. No code changed, so nothing was built or deployed. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 52 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, `None.` for Files Modified and allowed Status values, confirmed the log holds fifty-three entries against the hundred allowed, and checked that the reference is unchanged with 76 records, all indexed in the same order, every one carrying all six required keys, and none SOURCED.
+
+#### Next Steps:
+
+The operator intends to move EspressoNode from the Arduino Nano ESP32 in its ASX00061 carrier to a Waveshare ESP32-S3-LCD-1.47B, which is the same SoC class -- ESP32-S3R8 with 16 MB flash and 8 MB PSRAM -- so the flash layout and PSRAM reservation should carry over, and this dump is the state to return to if the port does not work out. Three questions have to be settled from hardware rather than from documentation before any code is written, and the Waveshare documentation answers none of them: whether the carrier's nine required Nano header positions physically align with the Waveshare's headers, since the document gives peripheral GPIO assignments but no header pinout and no extractable mechanical drawing; whether the S3R8's PSRAM is octal like the Nano's, because a quad part would not boot a kernel built for octal PSRAM; and what to do about three pins the Waveshare already uses, GPIO 38 for its RGB LED where the carrier needs SPI MOSI, GPIO 18 for TF D1 where the carrier needs panel CS, and GPIO 17 for TF D2 where the carrier needs panel DC. The gain is real if it works: an onboard ST7789 LCD in place of the SSD1351 that has been dark since entry 36, an onboard TF slot, a QMI8658 IMU and battery charging, though the ST7789 is a TFT whose backlight on GPIO 46 must be driven where the SSD1351 was self-illuminating. Beyond that the queue is unchanged: the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---
