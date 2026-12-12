@@ -482,6 +482,19 @@ fn heartbeat_task(_arg: usize) {
         // still release its clusters. This task always runs.
         crate::fs::fat32::service_pending_frees(20);
 
+        // GNSS time is offered here for the same reason, and this is the only
+        // place it works. The offer used to live in `transport::pump`, which the
+        // net task calls behind `if associated && have_ip`, and the net task does
+        // not even reach its main loop without a successful association: it spins
+        // waiting for one first. So on a board with no credentials the receiver's
+        // clock was never read and wall time sat at 1970, which defeats RNS-013 --
+        // time available at boot with no network. Offering it from the heartbeat
+        // costs a few I2C reads twice a second and happens whether or not the
+        // radio is up. The clock ladder ranks GpsFix above Ntp, so a later SNTP
+        // reply cannot displace a fix, and `submit_time` itself ignores a repeat
+        // of the same second, so this cannot fight the correction in progress.
+        crate::drivers::gps::submit_time();
+
         sleep_ms(HEARTBEAT_MS);
     }
 }

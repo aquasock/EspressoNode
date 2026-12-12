@@ -603,9 +603,12 @@ pub fn pump() {
         queue_tx(pkt);
     }
 
-    // The receiver's clock is offered on the same cadence as everything else.
-    // It costs a few I2C reads and gives the node a sane time with no network.
-    crate::drivers::gps::submit_time();
+    // The receiver's clock is NOT offered here any more. This pump only runs
+    // when the radio is associated with an address, so offering time from here
+    // meant a node with no credentials never read its own GNSS clock and sat at
+    // 1970. Worse, the net task spins waiting for association before it reaches
+    // this loop at all, so there is no unassociated case in which this could
+    // have run. The offer now lives in heartbeat_task, which always runs.
 
     // Periodic announce, but only once the identity exists.
     let ours = own_destination();

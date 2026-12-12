@@ -1790,3 +1790,34 @@ The clock coupling is the next cycle and should not be bundled with this one, be
 - User Test: N/A
 
 ---
+
+## 56 COMMIT Unreleased 2026-12-11T18:44:45-07:00
+
+#### Coming From:
+
+Unreleased 4c7ef41
+
+#### Purpose:
+
+Make the GNSS receiver set the kernel clock whether or not the radio is associated, so RNS-013 holds on a board with no network credentials.
+
+#### Outcome:
+
+The clock now sets from the receiver with no network at all, and the first attempt at this change was in the wrong place. `gps::submit_time()` had exactly one caller, `transport::pump()`, reached only from the net task behind `if associated && have_ip`. Reading that path was not enough to place the fix, because the net task does not merely guard the call: it spins in a loop that breaks only on successful association, so on a board with no credentials it never reaches its main loop and no code inside that loop can run at all. A first attempt put the offer inside the main loop anyway, was built and flashed, and measurement showed `clock_source: unset`, `gnss_fix: unknown`, `clock_corrections: 0` at 105 seconds of uptime, which is what exposed the mistake. The offer was then moved to `heartbeat_task`, which already exists for this exact reason and already carries the comment that it always runs, being where deferred FAT chain freeing goes for the same argument; it runs every 500 ms regardless of radio state. Verified on hardware with NVS still blank and the compiled placeholder SSID failing: `date` reported `Sat Dec 12 01:42:41 UTC 2026` against a host at 01:42:54 UTC, and `/proc/net/rns` reported `clock_source: gps_fix`, `gnss_fix: yes`, `clock_steps: 1`, `clock_corrections: 1`, `clock_slew: none`. Accuracy was then measured properly rather than by comparing timestamps taken at different moments: reading `clock_now` and bracketing it with the host clock either side of the read put the board's epoch inside the host's window on three consecutive samples, agreeing to under a second. An earlier reading of "5 seconds behind" was an artefact of sampling the host clock after the console read window had completed, not a clock error, and is recorded here so the number is not carried forward as a defect. Step count stayed at one across roughly ninety seconds of observation, so the correction is not re-stepping and the same-second guard in `submit_time` holds. Because the offer is now unconditional, the call was removed from `transport::pump` rather than left in both places: two callers would have restored per-iteration I2C reads on the associated path, undoing the pacing. The clock ladder needed no change and was not touched, since `Source::GpsFix` already outranks `Source::Ntp` and a lower rank never overwrites a higher one. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 55 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, allowed Status values and `---` closing the entry, and confirmed the log holds fifty-six entries against the hundred allowed.
+
+#### Next Steps:
+
+The board now keeps correct time with no network, which is the last of the three facts this hardware move needed. What it does not do is announce, because an announce is a UDP packet and the radio must be up regardless of the clock, so the credential gap is the next requirement rather than a clock problem: NVS is blank, the compiled default is the placeholder `your-2.4GHz-ssid`, and after Wi-Fi comes the allowlist, which needs the operator's Sideband identity, plus an operator SSH key, neither of which exists in the current backup whose NVS carries `ERNS` alone. Two verified behaviours are worth exercising once a network is present: that an SNTP reply does not displace `gps_fix` in `/proc/net/rns`, which the rank rule predicts but nothing has observed on this board, and that the node then announces, which it has never done since the move because it could not get past the clock. The display stays dark until an ST7789 driver exists for GPIO 45/40/42/41/39 with its backlight on GPIO 46. Beyond the hardware move the queue is unchanged: the SSH reconnect floor after a session closes is still characterised but unexplained, and the compiled credential in history at `a5d0161` still awaits the operator's decision.
+
+#### Files Modified:
+
+- kernel/src/main.rs
+- kernel/src/drivers/rns/transport.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: N/A
+
+---
