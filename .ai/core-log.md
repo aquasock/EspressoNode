@@ -2478,3 +2478,33 @@ The RMT path is now a confirmed reference for this kernel: a peripheral claimed 
 - User Test: PASS
 
 ---
+
+## 77 COMMIT Unreleased 2026-12-12T03:11:53-07:00
+
+#### Coming From:
+
+Unreleased e3b5c75
+
+#### Purpose:
+
+Choose by eye the set of colours the RGB bead can show as status indications that a user names reliably when the bead is seen alone, and fix their values in the repository.
+
+#### Outcome:
+
+The operator accepted seven status colours, red at 255 0 0, green at 0 255 0, blue at 0 0 255, yellow at 255 210 0, cyan at 0 255 255, magenta at 255 0 255 and white at 255 255 255, as the project's palette from here on. Seven is the number of hues that are named reliably on a single isolated indicator: orange, amber, purple and pink are told apart only beside a reference, which a status light never has, and brightness cannot carry meaning because it depends on ambient light, so neither was offered. The colours were shown with no firmware change by a host script typing `led <r> <g> <b>` at the console for 1 s each, ten loops at a time, against the image from entry 76. Yellow was the only colour adjusted: the first run sent 255 160 0, which the operator reported as too orange, and the run at 255 210 0 was accepted, which matches BRD-006's warning that mixed colours on this 3.3 V bead must be tuned on the unit rather than taken from a table. The script is committed as `tools/led_palette.py`, which holds the palette as the one source of its values and can cycle it, hold one colour with `--show` and print it with `--list`; it opens the port with raw termios and never touches DTR, as `tools/sd_console_soak.py` does, and picks the first `/dev/ttyACM*` because the board moved from `ttyACM1` back to `ttyACM0` during this cycle. One run of the committed tool cycled all seven colours and left the bead off, read back as `#000000`. BRD-006 in `.ai/core-reference.md` now records the yellow tuning, the palette and where it is held; it still parses as YAML and the index and the 77 records still agree in order. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 76 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and seventy-seven entries against the hundred allowed.
+
+#### Next Steps:
+
+The palette is for a kernel-side status layer, which is the next cycle to propose: a table of named system states, each mapped to one palette colour and one pattern from solid, a slow blink near 1 Hz, a fast blink near 4 Hz and a slow breathe, driven by a kernel timer over `drivers::rgb::set` with a priority rule so a fault overrides a background state, and a `led state <name>` command to force one for testing. The kernel's values should be copied from `tools/led_palette.py` and the two kept in step. Red and green must not be the only difference between any two states, because red-green colour deficiency is common, so the important states also differ by pattern. The operator has to supply, or approve a draft of, which states the light reports before the plan is written. The rest of the queue is unchanged from entry 76.
+
+#### Files Modified:
+
+- tools/led_palette.py
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
