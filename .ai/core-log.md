@@ -2607,3 +2607,35 @@ The node is accepted and the radio is no longer the constraint, so the two certa
 - User Test: PASS
 
 ---
+
+## 81 COMMIT Unreleased 2026-12-12T10:20:58-07:00
+
+#### Coming From:
+
+Unreleased a366a75
+
+#### Purpose:
+
+Fix the three defects entry 80 named as cheap and certain: the manual announce that built a packet and discarded it, the peer key table that forgot every client on reboot, and the link table entries that never expired.
+
+#### Outcome:
+
+All three are fixed and the operator reports Sideband working perfectly. `trigger_announce` in `kernel/src/drivers/rns/mod.rs` built an announce with `announce_packet` and returned without queueing it, so `rns announce` printed success and put nothing on the wire; it now calls `transport::announce_now`, which is the only function that builds and queues, and that function returns the queued length so a refused build is reported as an error instead of a success with a printed excuse. On the board `announces_built` and `announces_tx` now agree, where they read 18 against 2, and a 167-byte announce was captured leaving `10.10.0.32:4242` addressed to the node's own destination. The peer key table was RAM-only and filled only by announces, so after a reboot an allowlisted client that had not re-announced was refused silently with `lxmf_refused` climbing while `allow_refusals` stayed at zero, which was the earlier phase of the same symptom entry 80 chased; it is now persisted as an `ERPK` record in NVS sector 5 at `0x0000_E000`, the first sector the project has not already assigned, written from the transport pump rather than where the key is learned, because that runs inside the announce handler and a flash erase there would stall the radio, and dirtied only when a key is new or changed so a client announcing every few seconds does not wear the sector. Load merges into the live table rather than overwriting it, because an announce can be heard before the first message asks for a key. Verified across two real reboots: a client that did not announce received `pong`, and the console logged `[rns] loaded 1 peer key from flash`. The link table held four entries and its expiry required `rx_packets > 0`, which meant a link that completed its handshake and then carried nothing was exactly the kind that never expired; a link that carried no application payload is now dropped after 120 s while one that carried payload keeps the 24-minute keepalive window, silence is measured from the later of the last receive and the last transmit so a link this node is answering on is not reaped mid-conversation, and eviction with four Active links takes the least recently heard instead of slot 0 blindly. The first criterion written for this was still wrong and the hardware said so: `rx_packets` counts the peer's keepalive, so an abandoned link looked used within a second, and a separate `data_in` counter was added for decrypted application payloads only, which `/proc/net/rns` now prints as a `data` field. Verified by opening four links and abandoning them without a LINKCLOSE, which reaped to `links_live: 0` after 140 s with the board continuously up, while a link that carried a ping was closed by the client itself at 52 s and the node logged `closed by peer` rather than reaping it. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, with no new warnings and 468 of 468 host tests; the image is 2522720 bytes, 60.15 percent of the 4 MB slot, sha256 `3d195058981644c2acfec2a0b3ef53527b6748723492a29bdd8bc9764e209229`, flashed by espflash 3.3.0 at 0x20000 to `/dev/ttyACM0`, and the operator confirmed the result in Sideband on that image. Two limits belong with this cycle rather than after it. One reset was not explained: four separate client processes opening links at once left the board at `reset_reason: RTC Watchdog Reset` with no panic text, and the same test run twice on the final build did not reproduce it, so it is recorded as unreproduced rather than fixed. And the console still goes silent after a flash until `espflash reset` is issued, which is entry 70's finding and was used three times here. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 80 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-one entries against the hundred allowed.
+
+#### Next Steps:
+
+No defect from this cycle remains open, and the node now survives a reboot without forgetting who may talk to it, so the Reticulum path is closed end to end and the next work is the queue rather than repair. `pwm disable` should be reproduced before it gets a cycle, because the current `disable_channel` in `kernel/src/drivers/pwm.rs` has no panic, unwrap or expect and bounds-checks its channel first, so the log line may be stale. Then the smaller certain items: the 32-byte key ring in `kernel/src/drivers/att.rs` that drops keystrokes silently, the BLE and ATT counters that exist in `ble_hci::render` but are reachable only through an ioctl rather than `/proc/net/rns`, and the panel banner in `kernel/src/drivers/panelterm.rs` that asserts `ready` and names `ble wifi ssh` as literal text nothing computes. The rest is unchanged from entry 80: the parked LEDC backlight with the working RMT path as its comparison, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the backlight's two owners, the shell startup line duplicating the banner, the heavy and double box sets never seen on glass, no line editor, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential in history at `a5d0161` awaiting the operator's decision. The port alternates between `/dev/ttyACM0` and `/dev/ttyACM1` across resets and re-enumeration, so tools must glob for it.
+
+#### Files Modified:
+
+- kernel/src/drivers/rns/link.rs
+- kernel/src/drivers/rns/mod.rs
+- kernel/src/drivers/rns/transport.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

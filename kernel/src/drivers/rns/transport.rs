@@ -478,6 +478,149 @@ fn verify_ed25519(pubkey: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     key.verify(msg, &Signature::from_bytes(&s)).is_ok()
 }
 
+/// Number of octets in one stored peer key: the destination it was announced
+/// for, then the 64-octet identity key itself.
+const PEER_REC_LEN: usize = HASH_LEN + 64;
+const PEER_REC_HDR: usize = 8;
+
+/// Sector 4 of the NVS partition, the first one nothing else claims: sector 0
+/// (0x9000) holds Wi-Fi credentials, sector 1 (0xA000) the SSH host key seed,
+/// sector 2 (0xB000) the Reticulum identity and sector 3 (0xC000) the allow
+/// list, which leaves sector 5 (0xE000) spare. The project divides this
+/// partition by hand, so a new record takes a free sector rather than growing
+/// an existing one -- and this list is the map.
+const PEERS_OFFSET: u32 = layout::NVS_OFFSET + 0x4000; // 0x0000_D000
+const PEERS_MAGIC: &[u8; 4] = b"ERPK";
+const PEERS_VERSION: u8 = 1;
+
+/// Set when a key is new or has changed, cleared when it has been written.
+/// Persisting is deliberately not done where the key is learned: that runs
+/// inside the announce handler in the net task, and a flash erase there would
+/// stall the radio for tens of milliseconds under no lock at all. The flush
+/// happens in `pump`, which already runs loose in the net loop.
+static PEERS_DIRTY: AtomicBool = AtomicBool::new(false);
+static PEERS_LOADED: Mutex<bool> = Mutex::new(false);
+
+fn peers_checksum(bytes: &[u8]) -> u32 {
+    let mut s: u32 = 0x811C_9DC5;
+    for &b in bytes {
+        s = s.rotate_left(7) ^ (b as u32);
+    }
+    s
+}
+
+/// Reads the stored peer keys into the live table, once.
+///
+/// A record that will not verify is ignored rather than fatal: the cost of not
+/// knowing a peer's key is a refusal for that peer until it announces again,
+/// which is exactly the state a fresh node is in anyway.
+fn load_peer_keys() {
+    {
+        let mut already = PEERS_LOADED.lock();
+        if *already {
+            return;
+        }
+        *already = true;
+    }
+
+    let total = PEER_REC_HDR + PEER_KEY_LEN * PEER_REC_LEN + 4;
+    let mut rec = alloc::vec![0u8; total];
+    if crate::drivers::flash::read(PEERS_OFFSET, &mut rec).is_err() {
+        return;
+    }
+    if &rec[0..4] != PEERS_MAGIC || rec[4] != PEERS_VERSION {
+        return;
+    }
+    let count = rec[5] as usize;
+    if count > PEER_KEY_LEN {
+        println!("[rns] stored peer count {} exceeds {}, ignoring record", count, PEER_KEY_LEN);
+        return;
+    }
+    let body_end = PEER_REC_HDR + count * PEER_REC_LEN;
+    let stored = u32::from_le_bytes([rec[body_end], rec[body_end + 1], rec[body_end + 2], rec[body_end + 3]]);
+    if stored != peers_checksum(&rec[..body_end]) {
+        println!("[rns] peer key record checksum mismatch; ignored");
+        return;
+    }
+
+    // Merged rather than overwritten: an announce can be heard before the first
+    // message asks for a key, so the live table may already hold entries this
+    // record does not. Stored entries fill what is free, and a destination
+    // already known keeps what it has, because the announce was the newer
+    // evidence and it validated.
+    let mut merged = 0usize;
+    {
+        let mut st = STATE.lock();
+        for i in 0..count {
+            let off = PEER_REC_HDR + i * PEER_REC_LEN;
+            let mut destination = [0u8; HASH_LEN];
+            destination.copy_from_slice(&rec[off..off + HASH_LEN]);
+            if st
+                .peer_keys
+                .iter()
+                .any(|e| e.valid && e.destination == destination)
+            {
+                continue;
+            }
+            let mut pubkey = [0u8; 64];
+            pubkey.copy_from_slice(&rec[off + HASH_LEN..off + PEER_REC_LEN]);
+            if let Some(slot) = st.peer_keys.iter_mut().find(|e| !e.valid) {
+                *slot = PeerKey { destination, pubkey, seen_ms: 0, valid: true };
+                merged += 1;
+            }
+        }
+    }
+    if merged > 0 {
+        println!(
+            "[rns] loaded {} peer key{} from flash",
+            merged,
+            if merged == 1 { "" } else { "s" }
+        );
+    }
+}
+
+/// Writes the live table to flash. Takes a snapshot under the lock and does the
+/// erase and write with no lock held, for the reason in `API-001`.
+fn save_peer_keys() {
+    let mut rec = alloc::vec![0u8; PEER_REC_HDR + PEER_KEY_LEN * PEER_REC_LEN + 4];
+    let count = {
+        let st = STATE.lock();
+        let mut n = 0usize;
+        for e in st.peer_keys.iter().filter(|e| e.valid) {
+            let off = PEER_REC_HDR + n * PEER_REC_LEN;
+            rec[off..off + HASH_LEN].copy_from_slice(&e.destination);
+            rec[off + HASH_LEN..off + PEER_REC_LEN].copy_from_slice(&e.pubkey);
+            n += 1;
+        }
+        n
+    };
+
+    rec[0..4].copy_from_slice(PEERS_MAGIC);
+    rec[4] = PEERS_VERSION;
+    rec[5] = count as u8;
+    let body_end = PEER_REC_HDR + count * PEER_REC_LEN;
+    let sum = peers_checksum(&rec[..body_end]);
+    rec[body_end..body_end + 4].copy_from_slice(&sum.to_le_bytes());
+
+    if crate::drivers::flash::erase_sector(PEERS_OFFSET).is_err() {
+        return;
+    }
+    if crate::drivers::flash::write(PEERS_OFFSET, &rec[..body_end + 4]).is_err() {
+        // Out of flash space or a bad sector: leave the flag set so the next
+        // pump tries once more, and say so rather than failing silently.
+        PEERS_DIRTY.store(true, Ordering::Release);
+        println!("[rns] could not persist peer keys");
+    }
+}
+
+/// Writes the peer keys out if learning has marked them dirty. Called from the
+/// transport pump, which holds no lock.
+fn flush_peer_keys() {
+    if PEERS_DIRTY.swap(false, Ordering::AcqRel) {
+        save_peer_keys();
+    }
+}
+
 /// Records the announcing identity's public key, derived from the announce
 /// payload that was just validated. The identity hash is the first half of the
 /// hash of the 64-octet public key, the same derivation used everywhere else.
@@ -492,26 +635,46 @@ fn remember_peer_key(raw: &[u8], payload_off: usize, destination: &[u8; HASH_LEN
     };
     let dest = *destination;
 
-    let mut st = STATE.lock();
-    if let Some(e) = st.peer_keys.iter_mut().find(|e| e.valid && e.destination == dest) {
-        e.pubkey = pubkey;
-        e.seen_ms = now;
-        return;
-    }
-    for e in st.peer_keys.iter_mut() {
-        if !e.valid {
+    // One lock, one scope, and the dirty flag set after it is released. The
+    // flag is a store of `changed` rather than a `drop` in each arm because a
+    // guard cannot be dropped while the iterator that borrows it is alive.
+    let mut changed = false;
+    {
+        let mut st = STATE.lock();
+        if let Some(e) = st.peer_keys.iter_mut().find(|e| e.valid && e.destination == dest) {
+            if e.pubkey != pubkey {
+                // A re-announce of the same key is not news and must not cost a
+                // flash erase: a client on a busy LAN announces every few
+                // seconds, and a write per announce would wear the sector out
+                // for nothing.
+                e.pubkey = pubkey;
+                changed = true;
+            }
+            e.seen_ms = now;
+        } else if let Some(e) = st.peer_keys.iter_mut().find(|e| !e.valid) {
             *e = PeerKey { destination: dest, pubkey, seen_ms: now, valid: true };
-            return;
+            changed = true;
+        } else if let Some(oldest) = st.peer_keys.iter_mut().min_by_key(|e| e.seen_ms) {
+            // Full: replace the oldest.
+            *oldest = PeerKey { destination: dest, pubkey, seen_ms: now, valid: true };
+            changed = true;
         }
     }
-    // Full: replace the oldest.
-    if let Some(oldest) = st.peer_keys.iter_mut().min_by_key(|e| e.seen_ms) {
-        *oldest = PeerKey { destination: dest, pubkey, seen_ms: now, valid: true };
+    if changed {
+        PEERS_DIRTY.store(true, Ordering::Release);
     }
 }
 
 /// Public key previously announced for a destination, if one was heard.
+///
+/// Reads through the persisted table first, so a key learned before the last
+/// reboot still authorises its peer. Without that, an allowlisted client was
+/// refused after every restart until it happened to announce again, and the
+/// refusal is silent: it is counted in `lxmf_refused` rather than
+/// `allow_refusals`, because the allow list is never reached when the key is
+/// missing (core-log entry 81).
 pub fn peer_pubkey(destination: &[u8; HASH_LEN]) -> Option<[u8; 64]> {
+    load_peer_keys();
     let st = STATE.lock();
     st.peer_keys
         .iter()
@@ -603,6 +766,11 @@ pub fn pump() {
         queue_tx(pkt);
     }
 
+    // Persist any peer key learned since the last pass. Here rather than in the
+    // announce handler because this is outside every lock and a flash erase is
+    // tens of milliseconds; `API-001` is the rule and this is the reason.
+    flush_peer_keys();
+
     // The receiver's clock is NOT offered here any more. This pump only runs
     // when the radio is associated with an address, so offering time from here
     // meant a node with no credentials never read its own GNSS clock and sat at
@@ -619,7 +787,7 @@ pub fn pump() {
                 || now.wrapping_sub(st.last_announce_ms) >= ANNOUNCE_INTERVAL_MS
         };
         if due {
-            announce_now();
+            let _ = announce_now();
         }
     }
 }
@@ -741,16 +909,25 @@ fn handle_path_request(b: &[u8], hdr: &Header, _now: u32) {
     // Somebody is looking for us: answer with an announce rather than staying
     // quiet because the periodic timer has not elapsed.
     if wanted == own_destination() {
-        announce_now();
+        let _ = announce_now();
     }
 }
 
 /// Builds and queues an announce for this node. Safe to call from any task; the
-/// packet is queued and the net task puts it on the wire.
-pub fn announce_now() {
+/// packet is queued and the net task puts it on the wire. Returns the number of
+/// octets queued, or `None` if the build was refused.
+///
+/// The caller gets the length back so that the one path a person can invoke by
+/// hand -- `rns announce`, through `trigger_announce` -- can report what it put
+/// on the wire instead of claiming success unconditionally. That path used to
+/// build the packet and drop it on the floor: it never called anything that
+/// queued, so the command printed "announce rebuilt, 167 bytes" and nothing
+/// left the board (core-log entry 81).
+pub fn announce_now() -> Option<usize> {
     // Build outside every lock: `announce_packet` signs.
     match super::announce_packet() {
         Ok(bytes) => {
+            let len = bytes.len();
             let now = now_ms();
             {
                 let mut st = STATE.lock();
@@ -759,10 +936,12 @@ pub fn announce_now() {
             }
             queue_tx(bytes);
             ANNOUNCED.store(true, Ordering::Relaxed);
+            Some(len)
         }
         Err(e) => {
             let mut st = STATE.lock();
             st.last_error = Some(alloc::format!("announce build: {:?}", e));
+            None
         }
     }
 }

@@ -87,6 +87,12 @@ const SIG_LEN: usize = 64;
 /// the peer's timer stays fed.
 const KEEPALIVE_MS: u32 = 360_000;
 
+/// How long a link that completed its handshake but never carried a packet is
+/// kept. Two minutes is Reticulum's own exchange timeout with room to spare: a
+/// client that means to use a link sends on it within seconds, and one that does
+/// not is holding a slot out of four.
+const LINK_ORPHAN_MS: u32 = 120_000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkStatus {
     Pending,
@@ -107,6 +113,12 @@ struct LinkEntry {
     last_tx_ms: u32,
     rx_packets: u32,
     tx_packets: u32,
+    /// Application payloads received on this link, which is every decrypted
+    /// `0x00` packet and nothing else. Keepalives and identify packets are
+    /// deliberately excluded: they are housekeeping a client sends whether or
+    /// not it has anything to say, so counting them as use would keep an
+    /// abandoned link alive for as long as the client's stack keeps pinging.
+    data_in: u32,
     valid: bool,
 }
 
@@ -121,6 +133,7 @@ const EMPTY_LINK: LinkEntry = LinkEntry {
     last_tx_ms: 0,
     rx_packets: 0,
     tx_packets: 0,
+    data_in: 0,
     valid: false,
 };
 
@@ -364,11 +377,22 @@ pub fn handle_request(raw: &[u8], payload: &[u8], dest: &[u8; HASH_LEN]) -> Opti
         let mut peer_sig = [0u8; 32];
         peer_sig.copy_from_slice(&payload[32..64]);
 
+        // Free slot, else the oldest active one, else slot 0. The last resort
+        // used to be slot 0 blindly, which is the wrong victim: with four live
+        // links it overwrote whichever peer happened to be there first rather
+        // than the one most likely to be abandoned.
         let slot = t
             .links
             .iter()
             .position(|l| !l.valid || l.status == LinkStatus::Closed)
             .or_else(|| t.links.iter().position(|l| l.status != LinkStatus::Active))
+            .or_else(|| {
+                t.links
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, l)| l.last_rx_ms)
+                    .map(|(i, _)| i)
+            })
             .unwrap_or(0);
 
         let now = now_ms();
@@ -383,6 +407,7 @@ pub fn handle_request(raw: &[u8], payload: &[u8], dest: &[u8; HASH_LEN]) -> Opti
             last_tx_ms: now,
             rx_packets: 0,
             tx_packets: 1,
+            data_in: 0,
             valid: true,
         };
     }
@@ -505,6 +530,9 @@ pub fn handle_link_packet(
             {
                 let mut t = LINKS.lock();
                 t.bytes_in = t.bytes_in.saturating_add(plaintext.len() as u32);
+                if let Some(l) = t.links.iter_mut().find(|l| l.valid && l.link_id == *dest) {
+                    l.data_in = l.data_in.saturating_add(1);
+                }
             }
             let _ = peer_sig;
             // Proof first, then the reply. A client shows the message as
@@ -645,16 +673,39 @@ pub fn pump() -> Vec<Vec<u8>> {
         }
     }
 
-    // Expire links the peer has abandoned. Reticulum drops after four keepalive
-    // intervals without traffic.
+    // Expire links the peer has abandoned.
+    //
+    // Two limits, because there are two ways a link stops being wanted. One that
+    // carried traffic is dropped after four keepalive intervals of silence, as
+    // Reticulum does. One that completed its handshake and then carried nothing
+    // -- a client that opened a link, changed its mind, and closed its socket
+    // without a LINKCLOSE -- is dropped far sooner, because nothing about it will
+    // ever change on its own: the old test also required `rx_packets > 0`, so
+    // exactly those links were the ones that never expired. Four slots with
+    // zombies in them is a table that overwrites a live peer's link (core-log
+    // entry 81).
+    //
+    // Silence is measured from the later of the two directions, so a link this
+    // node is actively answering on is not reaped mid-conversation.
     {
         let mut t = LINKS.lock();
         for l in t.links.iter_mut() {
-            if l.valid
-                && l.status == LinkStatus::Active
-                && now.wrapping_sub(l.last_rx_ms) > KEEPALIVE_MS.saturating_mul(4)
-                && l.rx_packets > 0
-            {
+            if !l.valid || l.status != LinkStatus::Active {
+                continue;
+            }
+            let last = core::cmp::max(l.last_rx_ms, l.last_tx_ms);
+            let idle = now.wrapping_sub(last);
+            // "Carried" means an application payload moved, not that housekeeping
+            // did. An earlier version of this test asked `rx_packets > 0`, which
+            // counted the peer's keepalive as use, so a link abandoned a second
+            // after it opened was indistinguishable from one in service and sat
+            // in the table for the full keepalive window (core-log entry 81).
+            let limit = if l.data_in > 0 {
+                KEEPALIVE_MS.saturating_mul(4)
+            } else {
+                LINK_ORPHAN_MS
+            };
+            if idle > limit {
                 l.status = LinkStatus::Closed;
                 l.valid = false;
             }
@@ -693,12 +744,13 @@ pub fn render() -> alloc::string::String {
         .filter(|l| l.valid && l.status == LinkStatus::Active)
     {
         out.push_str(&alloc::format!(
-            "link {} mtu {} age {}s rx {} tx {}\n",
+            "link {} mtu {} age {}s rx {} tx {} data {}\n",
             hex(&l.link_id),
             l.mtu,
             now.wrapping_sub(l.created_ms) / 1000,
             l.rx_packets,
             l.tx_packets,
+            l.data_in,
         ));
     }
     out

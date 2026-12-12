@@ -445,15 +445,26 @@ pub fn is_up() -> bool {
     !STATUS.lock().dest_hex.is_empty()
 }
 
-/// Reconstruye el announce a petición de userland (`echo announce >
+/// Reconstruye el announce a petición de userland (`rns announce`, o `echo announce >
 /// /proc/net/rns`), para que un operador que acaba de fijar la hora no tenga
 /// que reiniciar. Se niega con `WouldBlock` mientras el reloj siga sin fijar,
 /// que es la misma condición que difiere el announce de arranque.
+///
+/// The packet is queued through `transport::announce_now`, which is the only
+/// function that both builds and queues it. This used to build it here and
+/// return, so the command reported success and nothing was ever transmitted:
+/// `announces_built` reached 18 against `announces_tx` 2 (core-log entry 81).
+/// A build the identity or the clock refuses is an error to the caller rather
+/// than a success with a printed excuse.
 pub fn trigger_announce() -> KResult<()> {
     if wall_secs() < MIN_PLAUSIBLE_EPOCH_SECS {
         return Err(KError::WouldBlock);
     }
-    let bytes = announce_packet().map_err(|_| KError::IoError)?;
-    println!("[rns] announce rebuilt, {} bytes", bytes.len());
-    Ok(())
+    match transport::announce_now() {
+        Some(len) => {
+            println!("[rns] announce queued, {} bytes", len);
+            Ok(())
+        }
+        None => Err(KError::IoError),
+    }
 }
