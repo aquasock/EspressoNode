@@ -2674,3 +2674,33 @@ The interactive case is now the only structural gap on the remote-shell path, an
 - User Test: PASS
 
 ---
+
+## 83 COMMIT Unreleased 2026-12-12T10:44:12-07:00
+
+#### Coming From:
+
+Unreleased 8ff04e8
+
+#### Purpose:
+
+Write the hand-drawn NVS sector map into `.ai/core-reference.md` before a sixth record needs a sector and has to infer the layout from per-file comments.
+
+#### Outcome:
+
+The map is now a record and it was taken from the board rather than from the source. `FLS-003` states that partitions.csv gives `nvs` 0x6000 bytes at 0x9000 -- six 4096-byte sectors running to 0xf000, where `otadata` begins -- and that no NVS library is involved: each record owns one whole sector behind a four-byte magic, with the Wi-Fi credentials `EWC1` at 0x9000, the SSH host key seed `ESHK` at 0xa000, the Reticulum identity `ERNS` at 0xb000, the allow list `ERAL` at 0xc000 and the announced peer keys `ERPK` at 0xd000, leaving sector 5 at 0xe000 unclaimed. The verification is a reading of flash, not of code: `espflash read-flash 0x9000 0x6000` returned 24576 bytes and the first four bytes of each sector read `EWC1`, `ESHK`, `ERNS`, `ERAL`, `ERPK` in order with sector 5 entirely 0xff, and only the magics were inspected because four of the five records hold secrets. The consequence paragraph records what the layout costs, which is the part a future cycle would otherwise rediscover: every writer erases its whole sector before writing, so a record must fit in 4096 bytes including header and checksum; `ERPK` is the largest at 1292 bytes for its full 16 peers, which puts its array's ceiling at 51 entries with nothing checking it; `ERAL` reaches 332 bytes at its maximum; and with one sector free the next persistent record exhausts the partition. The catalog description for `FLS`, the fast lookup index and the active routing table were updated with it, so the record is reachable by question rather than only by reading. The file still parses: all six YAML blocks load in PyYAML, the records block holds 78 entries, and the 78 index lines name the same ids in the same order with no duplicate. Numbers quoted in the record were recomputed from the constants rather than estimated -- 1292 bytes for `ERPK` at 16 peers, 4092 at its 51-entry ceiling, 332 for `ERAL` -- and each of the five offsets was checked against the constant it is declared with. No source file changed, so there was nothing to build, deploy or test on hardware; all three stages are N/A. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 82 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and eighty-three entries against the hundred allowed. The reference's own section 7 records that a `core-syntax.md` audit is required whenever that file changes, and this is it.
+
+#### Next Steps:
+
+The next persistent record has no sector and that is now a known limit rather than a surprise, so the decision to make before one is needed is where it goes: widen the `nvs` entry in partitions.csv, which moves the `otadata` partition and therefore every offset after it, or keep the partition as it is and treat the remaining sector as reserved for something that must survive a reflash. `ERPK`'s missing bounds check is a smaller and cheaper defect worth its own pass, because the array is a constant that a future change could raise past the sector without a comment or a compile-time assertion objecting, which is exactly the failure `SLOTS`-style assertions elsewhere in this kernel already guard against. Everything else is unchanged from entry 82: the PTY question for interactive `rnsh`, stdin being discarded, stdout and stderr sharing one ring, the uid on an allow entry being reported but not enforced, `pwm disable` needing a reproduction before it gets a cycle, the 32-byte key ring in `kernel/src/drivers/att.rs`, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, the parked LEDC backlight, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, no line editor, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential in history at `a5d0161`.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---

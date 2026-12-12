@@ -59,7 +59,7 @@ rules:
 
 - topic_id: FLS
   name: "Partitions and where each filesystem lives"
-  description: "The partition table, the read-only espfs image at root, littlefs, and the size limit of the tmpfs."
+  description: "The partition table, the read-only espfs image at root, littlefs, the size limit of the tmpfs, and the hand-divided sectors of the NVS partition."
 
 - topic_id: DEV
   name: "Fitted peripherals"
@@ -104,6 +104,7 @@ rules:
 | How much PSRAM and flash is there, and how is it carved up | `SOC-001`, `SOC-002`, `FLS-001` |
 | Why does exec fail after many processes | `SOC-002` |
 | How large a file can be written to `/tmp` | `FLS-002` |
+| Which NVS sectors are in use, and which is free | `FLS-003` |
 | What capacity does the card report, and how is it derived | `DEV-002` |
 | Why does a single-sector read work while a sequence fails | `DEV-003`, `DEV-004` |
 | What cluster size and partition type does this card have | `DEV-005` |
@@ -181,6 +182,7 @@ SOC-001: "The board has 16 MB of flash and 8 MB of octal PSRAM, and the kernel r
 SOC-002: "Userland executes from a 2 MB PSRAM region at the PSRAM base carved into 32 slots of 32 KB, with the text half mapped on the instruction bus at 0x42800000 and the data half directly above it, and a slot is consumed per process, so enough concurrent processes exhaust it and further exec fails"
 FLS-001: "The app image is written at 0x20000 into a 4 MB factory slot described by partitions.csv, which is what esptool write_flash must be pointed at"
 FLS-002: "Root is a read-only image in flash, littlefs is at /mnt/lfs, and /tmp is a ramfs that truncates a stream at 2097152 bytes rather than growing"
+FLS-003: "The 24 KB nvs partition is six 4096-byte sectors divided by hand, one record per whole sector behind a four-byte magic: EWC1 Wi-Fi credentials, ESHK SSH host key seed, ERNS Reticulum identity, ERAL allow list and ERPK peer keys, with sector 5 at 0xe000 the only one still erased"
 DEV-001: "The ST7789 module brings out no read line and the kernel drives its data line as MOSI only, so the panel cannot be probed in software and a dark panel is indistinguishable from a miswired one without driving it"
 DEV-002: "The card reports SDHC/SDXC with 249999360 sectors of 512 bytes, which is 122070 MiB, and on SDHC a read command takes a sector number rather than a byte address"
 DEV-003: "A register read's data token can arrive inside the eight clock bytes that follow a command frame, so a fixed reply window followed by a token search throws it away; one generous window scanned positionally is required"
@@ -413,6 +415,24 @@ Records are grouped in the order of the topic catalog, and numbered within each 
     - "Measurement on this bench 2026-12-09: `sdbench /mnt/sd/blk64k.bin 4096 100 stream > /tmp/hundred.bin` produced exactly 2097152 bytes"
     - "boot log: 'VFS: mounted devfs, espfs (/), littlefs (/mnt/lfs), ramfs (/tmp, /run, /mnt), procfs, sysfs'"
   verification: "Confirmed by measurement, not by reading the mount table: a 100-copy stream that should have produced 6553600 bytes produced exactly 2097152 and hashed correctly for the 32 copies it contained, which matched an independently computed hash of 32 copies."
+
+- record_id: FLS-003
+  kind: FLASH
+  topic_id: FLS
+  title: "The 24 KB NVS partition is six 4 KB sectors, divided by hand, with one record per sector"
+  status: VERIFIED
+  verified_date: 2026-12-12
+  statement: "partitions.csv gives the `nvs` partition 0x6000 bytes at 0x9000, which is six 4096-byte sectors running to 0xf000 where the `otadata` partition begins. No NVS library is used: each record owns one whole sector and is identified by a four-byte magic at its first byte. Sector 0 at 0x9000 holds the Wi-Fi SSID and password behind `EWC1`; sector 1 at 0xa000 the SSH host key seed behind `ESHK`; sector 2 at 0xb000 the Reticulum private identity behind `ERNS`; sector 3 at 0xc000 the Reticulum allow list behind `ERAL`; and sector 4 at 0xd000 the announced Reticulum peer keys behind `ERPK`. Sector 5 at 0xe000 is erased and unclaimed."
+  consequence: "The division is hand-drawn and nothing enforces it, so this record is the map: a new persistent record takes a free sector at the next 0x1000 boundary rather than growing an existing one. Every writer erases its whole 4096-byte sector before writing, so a record must fit in one sector including its header and checksum; the largest today is `ERPK` at 1292 bytes for its full 16 peers, which means the array can hold at most 51 entries before the write runs past the sector, and nothing checks that. `ERAL` reaches only 332 bytes at its 16-entry maximum. Exactly one sector is free, so the next record exhausts the partition: a seventh needs a larger `nvs` entry in partitions.csv or a different home. Losing these sectors loses more than settings -- the identity in sector 2 is what makes this node's destination and delivery addresses stable, so erasing or overwriting it changes every address a client has stored, and TOL-005 is the other reason a full flash dump stays out of version control."
+  sources:
+    - "partitions.csv: `nvs, data, nvs, 0x9000, 0x6000`"
+    - "kernel/src/prelude.rs: layout::NVS_OFFSET 0x0000_9000, layout::NVS_SIZE 0x0000_6000, layout::OTADATA_OFFSET 0x0000_F000"
+    - "kernel/src/drivers/wifi_store.rs: OFFSET, MAGIC b\"EWC1\""
+    - "kernel/src/drivers/ssh/host_key_store.rs: OFFSET, MAGIC b\"ESHK\""
+    - "kernel/src/drivers/rns/mod.rs: ID_OFFSET, ID_MAGIC b\"ERNS\""
+    - "kernel/src/drivers/rns/allow.rs: ALLOW_OFFSET, MAGIC b\"ERAL\""
+    - "kernel/src/drivers/rns/transport.rs: PEERS_OFFSET, PEERS_MAGIC b\"ERPK\""
+  verification: "Read off the board on 2026-12-12 (core-log entry 83): `espflash read-flash 0x9000 0x6000` returned 24576 bytes, and the first four bytes of each 4096-byte sector read `EWC1`, `ESHK`, `ERNS`, `ERAL`, `ERPK`, with sector 5 entirely 0xff. Only the magics were inspected, never the record bodies, because four of the five hold secrets. The five consumers above were then checked against the dump, each offset matching the constant it is declared with."
 
 - record_id: DEV-001
   kind: DEVICE
