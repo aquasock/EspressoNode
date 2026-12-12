@@ -48,7 +48,16 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 const SCROLL_ROWS: usize = 64;
 
 /// One screen line, padded to the grid width.
-type Line = [u8; GRID_COLS];
+///
+/// A cell holds a codepoint rather than a byte. That widening is the cost of
+/// using real U+2500 characters: box drawing is three bytes in UTF-8, so the
+/// line buffer has to remember characters rather than bytes once the stream is
+/// decoded. `u16` covers the Basic Multilingual Plane, which is everything the
+/// panel's two glyph tables can address.
+type Line = [u16; GRID_COLS];
+
+/// A blank cell, as a codepoint.
+const SPACE: u16 = b' ' as u16;
 /// The colour of each cell on a line, as an index into `palette()`.
 ///
 /// A parallel plane rather than a colour per line, because a prompt is green and
@@ -77,14 +86,14 @@ fn palette(i: u8) -> u16 {
 }
 
 static SCROLL: crate::arch::xtensa::sync::Mutex<[Line; SCROLL_ROWS]> =
-    crate::arch::xtensa::sync::Mutex::new([[b' '; GRID_COLS]; SCROLL_ROWS]);
+    crate::arch::xtensa::sync::Mutex::new([[SPACE; GRID_COLS]; SCROLL_ROWS]);
 static SCROLL_FG: crate::arch::xtensa::sync::Mutex<[LineFg; SCROLL_ROWS]> =
     crate::arch::xtensa::sync::Mutex::new([[FG_WHITE; GRID_COLS]; SCROLL_ROWS]);
 
 /// Index of the next row to write, modulo `SCROLL_ROWS`.
 static HEAD: AtomicU32 = AtomicU32::new(0);
 /// The line being accumulated; commits on newline.
-static CUR: crate::arch::xtensa::sync::Mutex<Line> = crate::arch::xtensa::sync::Mutex::new([b' '; GRID_COLS]);
+static CUR: crate::arch::xtensa::sync::Mutex<Line> = crate::arch::xtensa::sync::Mutex::new([SPACE; GRID_COLS]);
 static CUR_FG: crate::arch::xtensa::sync::Mutex<LineFg> = crate::arch::xtensa::sync::Mutex::new([FG_WHITE; GRID_COLS]);
 static CUR_COL: AtomicU32 = AtomicU32::new(0);
 /// The colour new glyphs are drawn in, set by SGR and surviving across feeds.
@@ -99,6 +108,77 @@ const ESC_NONE: u8 = 0;
 const ESC_SEEN: u8 = 1;
 const ESC_CSI: u8 = 2;
 static ESC_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(ESC_NONE);
+/// UTF-8 decode state, kept across `feed()` calls for the same reason as the
+/// escape state: a three-byte sequence can arrive split across chunks.
+///
+/// Box drawing is U+2500..U+2593, which is three bytes each, so this is on the
+/// hot path for exactly the characters this change exists to draw.
+static UTF8_BUF: crate::arch::xtensa::sync::Mutex<[u8; 4]> =
+    crate::arch::xtensa::sync::Mutex::new([0; 4]);
+static UTF8_LEN: AtomicU32 = AtomicU32::new(0);
+static UTF8_NEED: AtomicU32 = AtomicU32::new(0);
+
+/// Decodes one byte, returning a codepoint when a sequence completes.
+///
+/// Rejects rather than guesses: an invalid or truncated sequence yields `?` and
+/// resets, because a wrong character on screen is worse than an obvious one --
+/// the same argument the escape parser makes for dropping what it cannot parse.
+fn utf8_push(b: u8) -> Option<u16> {
+    let mut buf = UTF8_BUF.lock();
+    let len = UTF8_LEN.load(Ordering::Relaxed) as usize;
+
+    if len == 0 {
+        if b < 0x80 {
+            return Some(b as u16);
+        }
+        let need = if b & 0xE0 == 0xC0 {
+            2
+        } else if b & 0xF0 == 0xE0 {
+            3
+        } else if b & 0xF8 == 0xF0 {
+            4
+        } else {
+            return Some(b'?' as u16); // continuation byte with no lead
+        };
+        buf[0] = b;
+        UTF8_LEN.store(1, Ordering::Relaxed);
+        UTF8_NEED.store(need, Ordering::Relaxed);
+        return None;
+    }
+
+    if b & 0xC0 != 0x80 {
+        // A lead byte where a continuation belonged: the previous sequence is
+        // broken, so report it and let this byte start fresh on the next call.
+        UTF8_LEN.store(0, Ordering::Relaxed);
+        return Some(b'?' as u16);
+    }
+
+    buf[len] = b;
+    let n = len + 1;
+    UTF8_LEN.store(n as u32, Ordering::Relaxed);
+
+    let need = UTF8_NEED.load(Ordering::Relaxed) as usize;
+    if n < need {
+        return None;
+    }
+    UTF8_LEN.store(0, Ordering::Relaxed);
+
+    let cp = match need {
+        2 => ((buf[0] as u32 & 0x1F) << 6) | (buf[1] as u32 & 0x3F),
+        3 => ((buf[0] as u32 & 0x0F) << 12)
+            | ((buf[1] as u32 & 0x3F) << 6)
+            | (buf[2] as u32 & 0x3F),
+        _ => ((buf[0] as u32 & 0x07) << 18)
+            | ((buf[1] as u32 & 0x3F) << 12)
+            | ((buf[2] as u32 & 0x3F) << 6)
+            | (buf[3] as u32 & 0x3F),
+    };
+    if cp > 0xFFFF {
+        return Some(b'?' as u16); // outside the BMP, nothing can draw it
+    }
+    Some(cp as u16)
+}
+
 /// First numeric parameter of the sequence being consumed.
 static CSI_ARG: AtomicU32 = AtomicU32::new(0);
 static CSI_HAS_ARG: AtomicBool = AtomicBool::new(false);
@@ -114,6 +194,30 @@ static KEYS_TAKEN: AtomicU32 = AtomicU32::new(0);
 /// of the display entirely, which is the distinction that matters.
 static BYTES_FED: AtomicU32 = AtomicU32::new(0);
 static REDRAWS: AtomicU32 = AtomicU32::new(0);
+
+/// The welcome banner, drawn into the scroll ring before the shell starts.
+///
+/// It goes through `feed()` rather than onto the glass directly, so it becomes
+/// ordinary scrollback: the shell's prompt lands beneath it and output scrolls
+/// it away naturally. A banner painted straight onto the grid would be
+/// overwritten by the first line the shell printed.
+///
+/// Every line is exactly 24 cells, which is the grid width. That is not a
+/// coincidence and not a constraint worth working around -- a frame that is
+/// narrower leaves a ragged right edge, and one that is wider wraps and breaks.
+/// The box glyphs are full bleed, so the rules join across cell boundaries;
+/// building the same frame from `-` and `|` would leave a two-dot gap at every
+/// join, which is the whole reason the second table exists.
+const WELCOME: &str = "\
+\u{250C}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2510}\n\
+\u{2502}                      \u{2502}\n\
+\u{2502}   ESPRESSO NODE      \u{2502}\n\
+\u{2502}   ready              \u{2502}\n\
+\u{2502}                      \u{2502}\n\
+\u{251C}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2524}\n\
+\u{2502}  ble  wifi  ssh      \u{2502}\n\
+\u{2502}  seat0  8M pram      \u{2502}\n\
+\u{2514}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2518}\n";
 
 /// Starts the panel session and returns its id, or an error if the scheduler
 /// refuses.
@@ -166,6 +270,7 @@ fn panel_task(arg: usize) {
     // The shell is started on this session in a child task so this one can keep
     // drawing. `sh` blocks on read, and if it ran here the display would freeze
     // for as long as the shell waited for input.
+    feed(WELCOME.as_bytes());
     spawn_shell(id);
     redraw();
 
@@ -261,6 +366,26 @@ fn shell_entry(arg: usize) {
     }
 }
 
+/// Places one codepoint at the cursor, wrapping to a new line when full.
+///
+/// Shared by the ASCII path and the UTF-8 decoder so the two cannot disagree
+/// about where a character goes or what happens at the right edge.
+fn put_cp(cp: u16, cur: &mut Line, curfg: &mut LineFg) {
+    let col = CUR_COL.load(Ordering::Relaxed) as usize;
+    if col < GRID_COLS {
+        cur[col] = cp;
+        curfg[col] = CUR_COLOUR.load(Ordering::Relaxed);
+        CUR_COL.store(col as u32 + 1, Ordering::Relaxed);
+    } else {
+        // A line too long for the grid wraps rather than being cut, so long
+        // output stays readable.
+        commit(cur, curfg);
+        cur[0] = cp;
+        curfg[0] = CUR_COLOUR.load(Ordering::Relaxed);
+        CUR_COL.store(1, Ordering::Relaxed);
+    }
+}
+
 /// Appends bytes to the accumulating line, committing on newline.
 ///
 /// Control characters are handled minimally: `\r` is ignored because the session
@@ -315,7 +440,7 @@ fn feed(bytes: &[u8]) {
                         let col = CUR_COL.load(Ordering::Relaxed) as usize;
                         let mut c = col;
                         while c < GRID_COLS {
-                            cur[c] = b' ';
+                            cur[c] = SPACE;
                             curfg[c] = CUR_COLOUR.load(Ordering::Relaxed);
                             c += 1;
                         }
@@ -371,26 +496,23 @@ fn feed(bytes: &[u8]) {
                 let col = CUR_COL.load(Ordering::Relaxed) as usize;
                 if col > 0 {
                     let nc = col - 1;
-                    cur[nc] = b' ';
+                    cur[nc] = SPACE;
                     curfg[nc] = CUR_COLOUR.load(Ordering::Relaxed);
                     CUR_COL.store(nc as u32, Ordering::Relaxed);
                 }
             }
             b if b < 0x20 => {}
             b if b == 0x7f => {}
-            _ => {
-                let col = CUR_COL.load(Ordering::Relaxed) as usize;
-                if col < GRID_COLS {
-                    cur[col] = b;
-                    curfg[col] = CUR_COLOUR.load(Ordering::Relaxed);
-                    CUR_COL.store(col as u32 + 1, Ordering::Relaxed);
+            b => {
+                // ASCII reaches here directly; anything above goes through the
+                // decoder, which may hold the byte until its sequence completes.
+                let cp = if b < 0x80 {
+                    Some(b as u16)
                 } else {
-                    // A line too long for the grid wraps rather than being cut,
-                    // so long output stays readable.
-                    commit(&mut cur, &mut curfg);
-                    cur[0] = b;
-                    curfg[0] = CUR_COLOUR.load(Ordering::Relaxed);
-                    CUR_COL.store(1, Ordering::Relaxed);
+                    utf8_push(b)
+                };
+                if let Some(cp) = cp {
+                    put_cp(cp, &mut cur, &mut curfg);
                 }
             }
         }
@@ -443,7 +565,7 @@ fn commit(line: &mut Line, fg: &mut LineFg) {
         s[h % SCROLL_ROWS] = *fg;
     }
     HEAD.store((h + 1) as u32, Ordering::Relaxed);
-    *line = [b' '; GRID_COLS];
+    *line = [SPACE; GRID_COLS];
     *fg = [FG_WHITE; GRID_COLS];
     CUR_COL.store(0, Ordering::Relaxed);
     DIRTY.store(true, Ordering::Release);
@@ -475,7 +597,7 @@ fn redraw() {
         for c in 0..GRID_COLS {
             colours[c] = palette(fg[c]);
         }
-        let _ = st7789::draw_text_row_coloured(
+        let _ = st7789::draw_text_row_cp(
             row,
             &line,
             Some(&colours),
@@ -504,8 +626,68 @@ pub fn draw_status() {
     );
 }
 
+/// Appends one codepoint to a string as UTF-8.
+///
+/// Only the three ranges the two glyph tables can produce are handled. Anything
+/// else becomes `?`, which is also what the display would draw, so the text
+/// reported here and the pixels on the glass never disagree about whether a
+/// character was understood.
+fn push_utf8(out: &mut alloc::string::String, cp: u16) {
+    if cp < 0x80 {
+        out.push(cp as u8 as char);
+    } else if (0x80..0x800).contains(&cp) {
+        let b = [0xC0 | (cp >> 6) as u8, 0x80 | (cp & 0x3F) as u8];
+        if let Ok(s) = core::str::from_utf8(&b) {
+            out.push_str(s);
+        }
+    } else {
+        let b = [
+            0xE0 | (cp >> 12) as u8,
+            0x80 | ((cp >> 6) & 0x3F) as u8,
+            0x80 | (cp & 0x3F) as u8,
+        ];
+        if let Ok(s) = core::str::from_utf8(&b) {
+            out.push_str(s);
+        }
+    }
+}
+
+/// The visible screen as text, for the serial diagnostic.
+///
+/// Without this the panel is write-only from outside: its state was reported as
+/// counters, and every question about what was actually drawn had to be answered
+/// by a person looking at the glass. That is a poor feedback loop for debugging a
+/// display and it is the reason this exists.
+fn ring_lines(n: usize) -> alloc::string::String {
+    let h = HEAD.load(Ordering::Relaxed) as usize;
+    let visible = core::cmp::min(n, SCROLL_ROWS);
+    let s = SCROLL.lock();
+    let cur = CUR.lock();
+    let cur_col = CUR_COL.load(Ordering::Relaxed) as usize;
+    let mut out = alloc::string::String::new();
+    for i in 0..visible {
+        let idx = (h + SCROLL_ROWS - visible + i) % SCROLL_ROWS;
+        let line = if i + 1 == visible { *cur } else { s[idx] };
+        // Trailing blanks are padding, not content; trimming keeps the report
+        // readable and makes a short line visibly short.
+        let mut end = GRID_COLS;
+        if i + 1 == visible {
+            end = cur_col.min(GRID_COLS);
+        } else {
+            while end > 0 && line[end - 1] == SPACE {
+                end -= 1;
+            }
+        }
+        for c in 0..end {
+            push_utf8(&mut out, line[c]);
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn render() -> alloc::string::String {
-    alloc::format!(
+    let mut out = alloc::format!(
         "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\n",
         RUNNING.load(Ordering::Acquire),
         session::PANEL_SESSION,
@@ -514,5 +696,8 @@ pub fn render() -> alloc::string::String {
         REDRAWS.load(Ordering::Relaxed),
         KEYS_TAKEN.load(Ordering::Relaxed),
         KEYS_DROPPED.load(Ordering::Relaxed),
-    )
+    );
+    out.push_str("--- panel screen ---\n");
+    out.push_str(&ring_lines(TEXT_ROWS));
+    out
 }

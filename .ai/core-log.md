@@ -2347,3 +2347,37 @@ The glyph inventory is settled and the welcome message is the next piece of work
 - User Test: N/A
 
 ---
+
+## 73 COMMIT Unreleased 2026-12-12T00:44:43-07:00
+
+#### Coming From:
+
+Unreleased 576103c
+
+#### Purpose:
+
+Integrate the U+2500 box-drawing glyphs into the panel as real Unicode codepoints and use them to draw a welcome banner on seat0.
+
+#### Outcome:
+
+The banner draws on the glass and the operator confirmed it looks good, and the frame joins continuously across all 24 columns, which is the whole reason the second table exists. The glyphs became a generated table, `kernel/src/drivers/font_box.rs`, emitted by `tools/box_glyphs.py --emit-rust` from the same artwork the operator approved, carrying a header that records why it is separate from Lumen: the face's text glyphs keep their ink inside columns 1 to 5 and leave columns 0 and 6 as side bearing, so a rule built from them is dashed five dots on and two off, while every box glyph is full bleed and reaches both cell edges. Alongside it sits `--banner`, which parses `WELCOME` out of `panelterm.rs` and renders it with the real tables, following the same rule `font_sheet.py` uses for the glyph sheet: a preview that disagreed with what ships would be a picture of something that does not exist. The display path had to widen, and that was the substantial part. A cell now holds a codepoint rather than a byte, so `Line` became `[u16; GRID_COLS]` and `feed()` decodes UTF-8 with state held in statics, because a three-byte sequence can arrive split across the session ring's chunks just as an escape sequence can. The decoder rejects rather than guesses -- a continuation byte with no lead, a lead where a continuation belonged, or a codepoint outside the BMP all yield `?` and reset -- on the same argument the escape parser makes, that a wrong character is worse than an obviously wrong one. `st7789` grew `glyph_cp` and `draw_text_row_cp` as the codepoint-based core, with the existing byte entry point converting into it, so the ruler and the status rows kept calling exactly what they called before and the widening cost them nothing; `glyph_cp` scans the box table linearly, which is right for 41 entries and only reachable by codepoints a text line rarely carries. The banner itself goes through `feed()` rather than onto the grid directly, so it becomes ordinary scrollback with the shell's prompt beneath it; painting it straight onto the grid would have been overwritten by the first line the shell printed. One diagnostic was added that this cycle had earned: `ble panel` now appends the visible ring as text, and reading it is what proved the banner correct. Until then the panel was write-only from outside, its state reported only as counters, so every question about what had actually been drawn had to be answered by a person looking at the glass -- a poor loop for debugging a display and the reason the dump exists. Verified by reading that dump after a flash: the frame, the `├───┤` divider and the four text rows all appear, `panel_head` is 11 being ten banner lines plus the prompt, and the box characters are present as characters. One cosmetic consequence is recorded but not fixed: the userland shell prints its own `--- EspressoOS Shell (Userland) ---` line on start, which now duplicates the banner and wraps at 24 columns, so its tail is pushed onto a second row. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 72 are untouched, validated this entry as six sections in canonical order with single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified and allowed Status values, and confirmed the log holds seventy-three entries against the hundred allowed.
+
+#### Next Steps:
+
+The panel can now draw frames and text together, which was the blocker for anything laid out rather than scrolled, so the welcome screen can be designed for real instead of sketched. Three things are worth deciding before the next layer. The shell's own startup line duplicates the banner and wraps, so either it is suppressed when the session is the panel or the banner shrinks; suppressing it is the cleaner fix because a seat's greeting should come from the seat. The heavy and double sets ship untested visually -- the operator approved the reference sheet, which covered them, but only the light rules are on the glass, and heavy does not share a centre line with light, so mixing the two in one frame will look wrong in a way that has not been seen yet. And the banner currently says `ready` unconditionally, which is true at the moment it is drawn and may not stay true; a banner that reports `wifi` before DHCP has answered is a small lie of the kind this project has been careful to avoid elsewhere. Beyond the display the queue is unchanged from entry 72: the unreproducible notification difference with shallower discovery than entry 66, no line editor, the 32-byte key ring in `att.rs` that drops silently, the counters reachable through `ble hci` and `ble panel` but not `/proc/net/rns`, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, and the compiled credential at `a5d0161`.
+
+#### Files Modified:
+
+- kernel/src/drivers/font_box.rs
+- kernel/src/drivers/mod.rs
+- kernel/src/drivers/panelterm.rs
+- kernel/src/drivers/st7789.rs
+- tools/box_glyphs.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

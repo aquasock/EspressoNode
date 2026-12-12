@@ -410,10 +410,37 @@ pub const TEXT_ROWS: usize = TEXT_LAST_ROW - TEXT_FIRST_ROW + 1;
 /// on each side rather than all four on the right, so the text block is centred.
 const GRID_X_ORIGIN: usize = 2;
 
-fn glyph(ch: u8) -> &'static [u8; crate::drivers::font_lumen::FONT_CELL_H] {
+/// Fallback glyph, used for anything neither table carries.
+fn glyph_missing() -> &'static [u8; crate::drivers::font_lumen::FONT_CELL_H] {
+    use crate::drivers::font_lumen::{FONT, FONT_FIRST};
+    &FONT[(b'?' - FONT_FIRST) as usize]
+}
+
+/// Resolves one codepoint to a glyph, from either table.
+///
+/// Two tables rather than one because they obey opposite layout rules: Lumen's
+/// text keeps a side bearing in columns 0 and 6, while the box glyphs are full
+/// bleed so adjacent cells join. Keeping them apart is what lets each hold its
+/// own rule without one silently corrupting the other.
+///
+/// The box table is a linear scan. Forty-one entries is not worth a binary
+/// search, and it only runs for codepoints a text line rarely contains.
+pub fn glyph_cp(cp: u16) -> &'static [u8; crate::drivers::font_lumen::FONT_CELL_H] {
     use crate::drivers::font_lumen::{FONT, FONT_FIRST, FONT_LAST};
-    let c = if ch < FONT_FIRST || ch > FONT_LAST { b'?' } else { ch };
-    &FONT[(c - FONT_FIRST) as usize]
+
+    if (FONT_FIRST as u16..=FONT_LAST as u16).contains(&cp) {
+        return &FONT[(cp - FONT_FIRST as u16) as usize];
+    }
+    for (code, rows) in crate::drivers::font_box::BOX.iter() {
+        if *code == cp {
+            return rows;
+        }
+    }
+    glyph_missing()
+}
+
+fn glyph(ch: u8) -> &'static [u8; crate::drivers::font_lumen::FONT_CELL_H] {
+    glyph_cp(ch as u16)
 }
 
 /// Draws one row of characters into the given grid row.
@@ -433,6 +460,28 @@ pub fn draw_text_row(row: usize, chars: &[u8], fg: u16, bg: u16) -> KResult<()> 
 pub fn draw_text_row_coloured(
     row: usize,
     chars: &[u8],
+    fgs: Option<&[u16]>,
+    fg_default: u16,
+    bg: u16,
+) -> KResult<()> {
+    // Bytes in, codepoints to the core. ASCII is unchanged by the widening, so
+    // the callers that pass byte strings -- the ruler, the status rows -- keep
+    // working without knowing the cell now holds a codepoint.
+    let mut cps = [0u16; GRID_COLS];
+    for (i, &b) in chars.iter().take(GRID_COLS).enumerate() {
+        cps[i] = b as u16;
+    }
+    for c in chars.len().min(GRID_COLS)..GRID_COLS {
+        cps[c] = b' ' as u16;
+    }
+    draw_text_row_cp(row, &cps, fgs, fg_default, bg)
+}
+
+/// Draws one grid row from codepoints, which is what the panel's line buffer
+/// holds now that a cell can be a box-drawing character rather than a byte.
+pub fn draw_text_row_cp(
+    row: usize,
+    chars: &[u16],
     fgs: Option<&[u16]>,
     fg_default: u16,
     bg: u16,
@@ -466,8 +515,8 @@ pub fn draw_text_row_coloured(
                 x += 1;
             }
             for ci in 0..GRID_COLS {
-                let ch = chars.get(ci).copied().unwrap_or(b' ');
-                let g = glyph(ch);
+                let cp = chars.get(ci).copied().unwrap_or(b' ' as u16);
+                let g = glyph_cp(cp);
                 let bits = g[py];
                 if bits == 0 {
                     continue;
