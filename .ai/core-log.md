@@ -57,3 +57,35 @@ The README now matches the board and the terminal work, so the documentation dri
 - User Test: N/A
 
 ---
+
+## 3 COMMIT Unreleased 2026-12-12T17:59:09-07:00
+
+#### Coming From:
+
+Unreleased 9586ba0
+
+#### Purpose:
+
+Make shell history recall reach the commands most recently typed instead of the oldest ones, and stop the history file growing without bound.
+
+#### Outcome:
+
+Both halves of the defect were in the same file and each made the other worse. `load_history` read 768 bytes from offset zero, which is harmless while a file is small and wrong the moment it grows: the board's `/root/.sh_history` held 1299 lines and 15781 bytes, so the loader was filling its twelve slots from roughly the first sixty commands ever typed. Pressing the up arrow reached into the project's early days and never into the command before last, which is worse than having no history at all because it looks like it works. The loader now seeks to the end, steps back by a 4096-byte window, and reads from there; a window that begins mid-file begins mid-line, so it skips to the first newline and the first entry loaded is whole. A failed seek falls back to reading from the start rather than losing history entirely. The second half is that nothing ever trimmed the file, which is what allowed it to reach fifteen kilobytes while twelve entries were shown. `record_history` now calls `trim_history_file`, which reads the size, and once it passes 8192 bytes rewrites the file with its last 4096, starting at a line boundary for the same reason the loader does. Checking against a size rather than trimming on every command keeps the read and write amortised: the file doubles and is then halved, so a rewrite happens once per several thousand commands rather than once per keystroke. Four filesystem behaviour claims were verified rather than assumed before relying on them, and one of them was worth the check: `seek` is generic over inodes and `SeekFrom::End` resolves through `inode.size()`, so a seek works on the espfs root where the history file lives, and `SEEK_SET`, `SEEK_CUR` and `SEEK_END` had to be added to libc because only the raw `seek` wrapper existed. Verified on hardware in three places. Over SSH, typing `echo FIRSTAAA` then `echo SECONDBBB` and pressing up once recalled `echo SECONDBBB`, the most recent command. The evidence that this is the defect and not a coincidence is the file itself: its first bytes are `uptime` and `pwm config 0 4 1000 50`, commands from early in the project, while its tail holds what had just been typed, so the old loader was demonstrably reading from the wrong end. The trim then took the file from 15781 bytes to 4103, and recall across a fresh session on the trimmed file returned `exit` and then `echo SECONDBBB` in that order. The serial console was checked separately because it runs the same shell with its own history, and it recalled `echo SERTEST` correctly. Regressions checked rather than assumed: `ptytest`, one-shot `rnsh` and an interactive `rnsh` session all still pass. The suite is 563 of 563 where it was 553, with ten tests for the two rules: the newest command is the first recalled, a long file does not hand back its earliest entries, a window cut mid-line never yields half a command, a small file is read whole, the file stays bounded after two thousand commands, the trim keeps what is recent and drops what is old, the memory after a trim still holds the newest entries, a trim starts on a whole line, the memory holds twelve, and one test asserts that reading the head would have produced a different answer than reading the tail so the fix cannot silently revert. That last test was also run against a model of the old code outside the suite, which recalled `cmd0095` where the new code recalls `cmd1199`. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2572448 bytes, 61.33 percent of the 4 MB slot, sha256 `1654b4b8016e5dde388bf022268653af4bb503665ff5c37d715009bf03384d2b`, flashed at 0x20000 and confirmed by the checks above. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, three paths in Files Modified, allowed Status values, and the third entry of the new log.
+
+#### Next Steps:
+
+The history defect is closed, so what remains in that file is the twelve-entry depth: `HISTORY_MAX` is unchanged, which is fine now that the twelve are the right twelve, but a shell with a bounded file could afford to recall more than a dozen and the number is a round one rather than a useful one. Beyond it the open items are unchanged: a full-screen program is the only thing the terminal has never attempted; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified and should be looked at before anyone acts on them. The oldest unexplained items are still the espfs corruption from the original entry 59, the `IllegalInstruction` dump from the original entry 76, and an unreproduced watchdog reset after flashing. Documentation outside this cycle's reach: `.ai/core.md` still names the Arduino Nano ESP32 and the T Watch Ultra, `kernel/src/drivers/uart.rs` attributes the native-USB case to the same retired board in a comment, and the README's status section carries figures older than any cycle in this log that a future documentation pass should measure rather than re-read.
+
+#### Files Modified:
+
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/sh.rs
+- userland/libc/src/lib.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

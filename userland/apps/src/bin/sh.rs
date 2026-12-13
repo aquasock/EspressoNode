@@ -3,7 +3,7 @@
 
 use libc::{
     arg, chdir, close, dup2, getcwd, getpid, open, pipe, read, readdir, setpgid, spawn, tcsetpgrp,
-    isatty, set_raw, winsize, Winsize,
+    isatty, seek, set_raw, winsize, SEEK_END, SEEK_SET, Winsize,
     umask, uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
     PATH_MAX, WNOHANG,
 };
@@ -393,19 +393,65 @@ fn open_hist(flags: u32) -> isize {
     if fd >= 0 { fd } else { open("/tmp/.sh_history", flags) }
 }
 
+/// Bytes of `/root/.sh_history` read back at startup, taken from the end.
+///
+/// The tail, not the head. This read 768 bytes from offset zero until it was
+/// noticed that a file which only ever grows then hands back the *oldest*
+/// commands: the board's file held 15781 bytes, so recall was drawing from
+/// roughly the first sixty commands ever typed and the most recent ones were
+/// unreachable. A shell whose history button reaches into last week and not into
+/// yesterday is worse than one with none, because it looks like it works.
+///
+/// 4 KB holds far more lines than the twelve recall keeps, so the window is
+/// generous without reading a file that may have grown to megabytes.
+const HIST_READ_TAIL: usize = 4096;
+
+/// Bytes the file is allowed to reach before it is rewritten with just its tail.
+///
+/// The file grew without bound: every command appends and nothing ever trimmed,
+/// so it reached 15781 bytes while `HISTORY_MAX` showed twelve. Rewriting costs a
+/// read and a write, which is why this is checked against a size rather than done
+/// on every command -- the file doubles and is then halved, so the rewrite is
+/// amortised over thousands of commands.
+const HIST_FILE_MAX: usize = 8192;
+
 fn load_history() {
     let fd = open_hist(O_RDONLY);
     if fd < 0 {
         return;
     }
-    let mut hbuf = [0u8; 768];
+    let mut hbuf = [0u8; HIST_READ_TAIL];
+    // Seek to the tail. A failed seek is not fatal: falling back to reading from
+    // the start keeps the old behaviour rather than losing history entirely, and
+    // the offset a failed seek leaves behind is the one `read` will use.
+    let size = seek(fd as i32, 0, SEEK_END);
+    let start = if size > 0 {
+        let want = (size as usize).saturating_sub(HIST_READ_TAIL);
+        let at = seek(fd as i32, want as isize, SEEK_SET);
+        if at < 0 {
+            0
+        } else {
+            want
+        }
+    } else {
+        0
+    };
     let n = read(fd as i32, &mut hbuf);
     close(fd as i32);
     if n <= 0 {
         return;
     }
     let limit = n as usize;
-    let mut s = 0usize;
+    // A window that begins mid-file begins mid-line, and half a command is worse
+    // than none: skip to the first newline so the first entry loaded is whole.
+    let mut first = 0usize;
+    if start > 0 {
+        while first < limit && hbuf[first] != b'\n' {
+            first += 1;
+        }
+        first += 1;
+    }
+    let mut s = core::cmp::min(first, limit);
     while s < limit {
         let mut e = s;
         while e < limit && hbuf[e] != b'\n' {
@@ -435,6 +481,72 @@ fn record_history(entry: &[u8]) {
         let _ = write(fd as i32, b"\n");
         close(fd as i32);
     }
+    trim_history_file();
+}
+
+/// Halves the file once it passes `HIST_FILE_MAX`, keeping its most recent lines.
+///
+/// Without this the file only ever grew: it reached 15781 bytes while recall showed
+/// twelve, and because the loader used to read from the start, the growth was not
+/// merely wasteful but the thing that hid the recent commands. Bounded here at the
+/// source, so the loader's window and the file cannot drift apart by an order of
+/// magnitude.
+///
+/// Rewriting rather than truncating in place, because a file cannot be shortened
+/// from the front: the tail is read out, the file is truncated, and the tail is
+/// written back. The window is half the cap, so each rewrite buys room for several
+/// thousand commands before the next.
+fn trim_history_file() {
+    let size = {
+        let fd = open_hist(O_RDONLY);
+        if fd < 0 {
+            return;
+        }
+        let size = seek(fd as i32, 0, SEEK_END);
+        close(fd as i32);
+        size
+    };
+    if size <= HIST_FILE_MAX as isize {
+        return;
+    }
+
+    let keep = HIST_FILE_MAX / 2;
+    let mut tail = [0u8; HIST_FILE_MAX / 2];
+    let got = {
+        let fd = open_hist(O_RDONLY);
+        if fd < 0 {
+            return;
+        }
+        let start = (size as usize).saturating_sub(keep);
+        let n = if seek(fd as i32, start as isize, SEEK_SET) < 0 {
+            0
+        } else {
+            read(fd as i32, &mut tail)
+        };
+        close(fd as i32);
+        n
+    };
+    if got <= 0 {
+        return;
+    }
+    // Start at a line boundary: the window cuts a line in half, and a history file
+    // whose first entry is the back half of somebody's command is worse than one
+    // entry short.
+    let mut from = 0usize;
+    while from < got as usize && tail[from] != b'\n' {
+        from += 1;
+    }
+    from += 1;
+    if from >= got as usize {
+        return;
+    }
+
+    let fd = open_hist(O_WRONLY | O_CREATE | O_TRUNC);
+    if fd < 0 {
+        return;
+    }
+    let _ = write(fd as i32, &tail[from..got as usize]);
+    close(fd as i32);
 }
 
 #[no_mangle]

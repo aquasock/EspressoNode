@@ -459,6 +459,11 @@ pub fn waitpid(pid: i32, status: &mut i32, options: u32) -> isize {
     unsafe { syscall(7, status as *mut i32 as usize, options as usize, target, 0, 0, 0) }
 }
 
+/// `seek` whence values, matching POSIX and the kernel's `sys_seek` encoding.
+pub const SEEK_SET: i32 = 0;
+pub const SEEK_CUR: i32 = 1;
+pub const SEEK_END: i32 = 2;
+
 pub fn seek(fd: i32, offset: isize, whence: i32) -> isize {
     unsafe { syscall(8, fd as usize, offset as usize, whence as usize, 0, 0, 0) }
 }

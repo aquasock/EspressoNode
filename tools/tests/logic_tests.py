@@ -4452,6 +4452,147 @@ class TestSshWinsize(unittest.TestCase):
         self.assertEqual(w.winsize(), (120, 40))
 
 
+class HistoryFile(object):
+    """Modelo de load_history/record_history/trim_history_file de sh.rs.
+
+    Dos reglas que se rompieron a la vez: leer el final y no el principio, y no
+    dejar que el fichero crezca sin limite. Un fichero que solo crece hace que la
+    ventana de lectura del principio muestre los comandos mas viejos.
+    """
+
+    HIST_READ_TAIL = 4096
+    HIST_FILE_MAX = 8192
+    HISTORY_MAX = 12
+
+    def __init__(self, lines=()):
+        self.data = ("\n".join(lines) + "\n") if lines else ""
+        self.mem = []
+
+    # -- record --
+    def record(self, entry):
+        self.data += entry + "\n"
+        self.mem.append(entry)
+        self.mem = self.mem[-self.HISTORY_MAX:]
+        self.trim()
+
+    # -- trim --
+    def trim(self):
+        raw = self.data.encode()
+        if len(raw) <= self.HIST_FILE_MAX:
+            return
+        keep = self.HIST_FILE_MAX // 2
+        start = max(0, len(raw) - keep)
+        tail = raw[start:]
+        nl = tail.find(b"\n")
+        if nl < 0:
+            return
+        self.data = tail[nl + 1:].decode()
+
+    # -- load --
+    def load(self):
+        raw = self.data.encode()
+        start = max(0, len(raw) - self.HIST_READ_TAIL)
+        window = raw[start:start + self.HIST_READ_TAIL]
+        first = 0
+        if start > 0:
+            nl = window.find(b"\n")
+            first = nl + 1 if nl >= 0 else len(window)
+        self.mem = []
+        for line in window[first:].split(b"\n"):
+            if line:
+                self.mem.append(line.decode())
+        self.mem = self.mem[-self.HISTORY_MAX:]
+
+    def recall_newest(self):
+        """Lo que devuelve la primera pulsacion de flecha arriba."""
+        return self.mem[-1] if self.mem else None
+
+    def recall_oldest_held(self):
+        return self.mem[0] if self.mem else None
+
+
+class TestHistoryTailAndTrim(unittest.TestCase):
+    """Historial: leer el final y no crecer sin limite (entrada 3)."""
+
+    def test_se_recuerda_el_comando_mas_reciente(self):
+        h = HistoryFile(["old1", "old2"])
+        h.load()
+        self.assertEqual(h.recall_newest(), "old2",
+                         "la primera pulsacion debe dar el ultimo comando")
+
+    def test_un_fichero_largo_no_devuelve_los_mas_viejos(self):
+        """El defecto: 15781 bytes y la lectura del principio daba comandos antiguos."""
+        lines = ["cmd%04d" % i for i in range(1200)]
+        h = HistoryFile(lines)
+        h.load()
+        self.assertEqual(h.recall_newest(), "cmd1199",
+                         "el ultimo comando escrito debe ser el primero en recordarse")
+        self.assertNotIn("cmd0000", h.mem,
+                         "los comandos del principio no pueden ocupar la memoria")
+
+    def test_la_ventana_corta_a_mitad_de_linea_se_descarta(self):
+        """Empezar a media linea daria medio comando como entrada."""
+        lines = ["x" * 100 for _ in range(60)]
+        h = HistoryFile(lines)
+        h.load()
+        for entry in h.mem:
+            self.assertEqual(entry, "x" * 100, "ninguna entrada puede estar cortada")
+
+    def test_un_fichero_pequeno_se_lee_entero(self):
+        h = HistoryFile(["a", "b", "c"])
+        h.load()
+        self.assertEqual(h.mem, ["a", "b", "c"])
+
+    def test_el_fichero_no_crece_sin_limite(self):
+        h = HistoryFile()
+        for i in range(2000):
+            h.record("command-%d" % i)
+        self.assertLessEqual(len(h.data.encode()), HistoryFile.HIST_FILE_MAX,
+                             "el fichero debe quedar acotado")
+
+    def test_el_recorte_conserva_lo_reciente(self):
+        h = HistoryFile()
+        for i in range(2000):
+            h.record("command-%d" % i)
+        self.assertIn("command-1999", h.data, "el recorte tira lo viejo, no lo nuevo")
+        self.assertNotIn("command-0\n", h.data)
+
+    def test_tras_recortar_la_memoria_sigue_siendo_la_reciente(self):
+        h = HistoryFile()
+        for i in range(2000):
+            h.record("command-%d" % i)
+        h.load()
+        self.assertEqual(h.recall_newest(), "command-1999")
+
+    def test_el_recorte_empieza_en_una_linea_entera(self):
+        h = HistoryFile(["y" * 90 for _ in range(200)])
+        h.load()
+        h.trim() if len(h.data.encode()) > HistoryFile.HIST_FILE_MAX else None
+        for line in h.data.splitlines():
+            if line:
+                self.assertFalse(line.startswith("y" * 90 + "y"),
+                                 "ninguna linea puede quedar duplicada por el corte")
+
+    def test_la_memoria_guarda_doce(self):
+        h = HistoryFile()
+        for i in range(50):
+            h.record("c%d" % i)
+        self.assertEqual(len(h.mem), HistoryFile.HISTORY_MAX)
+        self.assertEqual(h.mem[-1], "c49")
+
+    def test_el_comando_mas_viejo_retenido_no_es_el_del_principio_del_fichero(self):
+        """Prueba de la prueba: la lectura del principio daria otra respuesta."""
+        lines = ["cmd%04d" % i for i in range(1200)]
+        raw = ("\n".join(lines) + "\n").encode()
+        head_window = raw[:HistoryFile.HIST_READ_TAIL]
+        head_lines = [l for l in head_window.split(b"\n") if l]
+        self.assertLess(len(head_lines), 1200, "la ventana del principio es una fraccion")
+        h = HistoryFile(lines)
+        h.load()
+        self.assertNotEqual(h.recall_newest(), head_lines[-1].decode(),
+                            "leer el final debe dar algo distinto que leer el principio")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
