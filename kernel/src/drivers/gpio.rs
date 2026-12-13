@@ -290,44 +290,43 @@ impl crate::vfs::devfs::Device for GpioDevice {
     }
 
     fn write(&self, _off: u64, buf: &[u8]) -> KResult<usize> {
-        if let Ok(cmd_str) = core::str::from_utf8(buf) {
-            let trimmed = cmd_str.trim();
-            let mut parts = trimmed.split_whitespace();
-            if let Some(verb) = parts.next() {
-                if let Some(pin_str) = parts.next() {
-                    if let Ok(pin) = pin_str.parse::<u8>() {
-                        match verb {
-                            "mode" => {
-                                if let Some(m) = parts.next() {
-                                    let mode = if m == "out" || m == "output" {
-                                        PinMode::Output
-                                    } else {
-                                        PinMode::Input
-                                    };
-                                    configure(pin, mode)?;
-                                    return Ok(buf.len());
-                                }
-                            }
-                            "write" => {
-                                if let Some(v) = parts.next() {
-                                    let high = v == "1" || v == "high" || v == "true";
-                                    write(pin, high)?;
-                                    return Ok(buf.len());
-                                }
-                            }
-                            "toggle" => {
-                                toggle(pin)?;
-                                return Ok(buf.len());
-                            }
-                            "dump" => {
-                                dump(pin)?;
-                                return Ok(buf.len());
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+        // Anything not understood is refused rather than reported as accepted.
+        // A caller cannot tell a silently ignored command from an applied one,
+        // and this handler used to answer every malformed request with success:
+        // `gpio mode xx out` printed "pin xx configured as out" and changed
+        // nothing, so a pin left in input mode looked configured and the next
+        // `gpio write` was refused for a reason nothing had reported.
+        let cmd_str = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
+        let mut parts = cmd_str.trim().split_whitespace();
+        let verb = parts.next().ok_or(KError::InvalidArgument)?;
+        let pin = parts
+            .next()
+            .ok_or(KError::InvalidArgument)?
+            .parse::<u8>()
+            .map_err(|_| KError::InvalidArgument)?;
+
+        match verb {
+            "mode" => {
+                // Only the two documented directions are accepted. Treating any
+                // other word as input made a typo look like a successful write.
+                let mode = match parts.next().ok_or(KError::InvalidArgument)? {
+                    "out" | "output" => PinMode::Output,
+                    "in" | "input" => PinMode::Input,
+                    _ => return Err(KError::InvalidArgument),
+                };
+                configure(pin, mode)?;
             }
+            "write" => {
+                let high = match parts.next().ok_or(KError::InvalidArgument)? {
+                    "1" | "high" | "true" => true,
+                    "0" | "low" | "false" => false,
+                    _ => return Err(KError::InvalidArgument),
+                };
+                write(pin, high)?;
+            }
+            "toggle" => toggle(pin)?,
+            "dump" => dump(pin)?,
+            _ => return Err(KError::InvalidArgument),
         }
         Ok(buf.len())
     }

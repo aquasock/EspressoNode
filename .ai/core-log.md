@@ -341,3 +341,35 @@ None.
 - User Test: N/A
 
 ---
+
+## 12 COMMIT Unreleased 2026-12-13T08:23:24-07:00
+
+#### Coming From:
+
+Unreleased b6d4c74
+
+#### Purpose:
+
+Make the kernel's GPIO character device refuse the commands it cannot understand instead of reporting them as applied, so a userland `gpio` failure names its own cause rather than surfacing as a generic one.
+
+#### Outcome:
+
+`/dev/gpio` answered success to every command it did not understand, because `GpioDevice::write` fell through to `Ok(buf.len())` after its match found nothing, and the userland `gpio` app treated any positive byte count as success. The visible consequence was that `gpio mode xx out` printed "pin xx configured as out" and changed nothing, so a pin left in input mode looked configured and the next `gpio write` was refused with the generic "gpio: write command failed", which named neither the cause nor the remedy. The operator hit exactly that while toggling GPIO 7, 8, 9 and 10, where the first three worked and pin 10 did not; the pin itself was never at fault, and pin 10 was measured working on hardware before any code was changed. The handler in `kernel/src/drivers/gpio.rs` now returns `InvalidArgument` for anything it cannot parse or match, covering an unknown verb, a missing or non-numeric or out-of-range pin, a direction other than in/out, and a level other than 0/1, and `mode` no longer treats an unrecognized word as input. The app in `userland/apps/src/bin/gpio.rs` now ranges-checks the pin and validates the direction and the level itself, and decodes the kernel's errno into the actual reason: -13 becomes "pin N is not an output -- run 'gpio mode N out' first" and -22 becomes a rejected-command message, so the failure that started this cycle now names its own remedy. Fifteen host tests were added in `tools/tests/logic_tests.py` as a faithful Python port of the parser, and the suite is 603 of 603 against 588 before. Build PASS with the esp toolchain's cargo and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`), with no new warnings from either changed file; the two build failures along the way were environment rather than code, first the pruned `rust-src` inside the esp toolchain and then the xtensa gcc linker absent from PATH, which are the conditions TOL-002 and TOL-006 already record. The image is 2582384 bytes at 61.57 percent of the 4 MB slot with sha256 `2085aef37f1e0aa4f643af17a25217e489fb96fc930f3ef8fa3c946eb30154cd`, flashed at 0x20000 with esptool 5.4.0, and a read-back of that region matched the saved image byte for byte, so the board is known to be running this build. A 16 MiB backup of the prior state was taken first, `backups/esp32s3-flash-2026-12-13T0819-gpioparse.bin` at sha256 `630fa8d40dfbbefd091eccd4953b1292d907627f9e766076f35f6a7e657e6a2d`, and writing the app slot left the espfs root at 0x820000 untouched. Verified on hardware over SSH after the fresh boot: the four rejection paths each report their own cause, pin 10 left in input mode prints the not-an-output remedy instead of a generic failure, and all four of GPIO 7, 8, 9 and 10 configure, drive high, read back as 1 and settle at `out_lo=0x00200780`. The operator has not yet tested this build, so User Test is NOT RUN. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: twelve of a permitted hundred entries, a four-field header, six sections in canonical order, single-paragraph prose, a one-sentence Purpose, three eligible paths, and allowed Status values.
+
+#### Next Steps:
+
+The parser defect is closed, so what this cycle leaves is the adjacent finding it did not fix: the userland shell recognizes `for ... done` only when the loop is the whole command line, so `gpio mode 10 in; for p in 7 8 9 10; do ...; done` fails with `Error executing: /bin/for` while the same loop on its own line runs, which is a shell parser limitation rather than a `gpio` one and should be taken as its own cycle; the board shell also rejects a long pasted line outright with `-c command too long`, and that bound is unmeasured. Nothing else in the `gpio` path is known to be wrong, and the standing items are unchanged: no application can own the display, since `lcd0` has no cell-addressed draw call and `panelterm` repaints over anything drawn directly, and the operator's choice among takeover mode, window regions and a real framebuffer remains the gate for that work; a full repaint measures 129 ms against 21 ms of wire time with the remainder unisolated; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified and should be looked at before anyone acts on them.
+
+#### Files Modified:
+
+- kernel/src/drivers/gpio.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/gpio.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

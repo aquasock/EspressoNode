@@ -63,6 +63,7 @@ NOT_SUPPORTED = "NotSupported"
 BUSY = "Busy"
 NO_MEM = "NoMem"
 NO_SPACE = "NoSpace"
+PERMISSION_DENIED = "PermissionDenied"
 
 
 # ===========================================================================
@@ -4844,6 +4845,176 @@ class TestHidCtrl(unittest.TestCase):
         """Los codigos resultantes estan por debajo de 0x20, como debe ser."""
         for code in (0x06, 0x1D, 0x04):
             self.assertLess(hid_to_ascii(code, HID_LCTRL), 0x20)
+
+
+# ===========================================================================
+# PORT del parser de /dev/gpio  ->  kernel/src/drivers/gpio.rs (GpioDevice::write)
+# ===========================================================================
+#
+# El handler devolvia exito para cualquier comando que no entendia, porque la
+# rama final era `Ok(buf.len())`. Una peticion malformada era indistinguible de
+# una aplicada: `gpio mode xx out` imprimia "pin xx configured as out" y no
+# tocaba nada, asi que un pin que seguia en entrada parecia configurado y el
+# siguiente `gpio write` se rechazaba sin que nada lo hubiera anunciado.
+# Ahora lo que no se entiende se rechaza con InvalidArgument, y escribir o
+# alternar un pin que no esta en salida se rechaza con PermissionDenied.
+
+GPIO_MAX_PIN = 48
+
+
+def _gpio_parse_u8(s: str):
+    """Espeja `str::parse::<u8>()`: digitos ASCII, signo + opcional, 0..=255."""
+    body = s[1:] if s.startswith("+") else s
+    if not body or not all("0" <= c <= "9" for c in body):
+        return None
+    v = int(body, 10)
+    return v if v <= 255 else None
+
+
+def gpio_parse_command(buf: bytes, outputs: set):
+    """Devuelve ('mode'|'write'|'toggle'|'dump', pin, valor) o lanza KError.
+
+    `outputs` es el conjunto de pines marcados como salida, el equivalente a
+    OUTPUT_MASK_LO/HI en el kernel.
+    """
+    try:
+        cmd = buf.decode()
+    except UnicodeDecodeError:
+        raise KError(INVALID_ARGUMENT)
+    parts = cmd.strip().split()
+    if not parts:
+        raise KError(INVALID_ARGUMENT)
+    verb = parts[0]
+    if len(parts) < 2:
+        raise KError(INVALID_ARGUMENT)
+    pin = _gpio_parse_u8(parts[1])
+    if pin is None or pin > GPIO_MAX_PIN:
+        raise KError(INVALID_ARGUMENT)
+
+    if verb == "mode":
+        if len(parts) < 3:
+            raise KError(INVALID_ARGUMENT)
+        d = parts[2]
+        if d in ("out", "output"):
+            return ("mode", pin, "out")
+        if d in ("in", "input"):
+            return ("mode", pin, "in")
+        raise KError(INVALID_ARGUMENT)
+    if verb == "write":
+        if len(parts) < 3:
+            raise KError(INVALID_ARGUMENT)
+        v = parts[2]
+        if v in ("1", "high", "true"):
+            high = True
+        elif v in ("0", "low", "false"):
+            high = False
+        else:
+            raise KError(INVALID_ARGUMENT)
+        if pin not in outputs:
+            raise KError(PERMISSION_DENIED)
+        return ("write", pin, high)
+    if verb == "toggle":
+        if pin not in outputs:
+            raise KError(PERMISSION_DENIED)
+        return ("toggle", pin, None)
+    if verb == "dump":
+        return ("dump", pin, None)
+    raise KError(INVALID_ARGUMENT)
+
+
+class TestGpioCommandParser(unittest.TestCase):
+    """Un comando que no se entiende no puede contestar que se aplico."""
+
+    def test_un_pin_no_numerico_se_rechaza(self):
+        """La regresion exacta: `mode xx out` decia haber configurado el pin."""
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"mode xx out", set())
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_verbo_desconocido_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"frobnicate 7", set())
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_una_direccion_desconocida_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"mode 10 sideways", set())
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_nivel_desconocido_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"write 10 5", {10})
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_comando_vacio_se_rechaza(self):
+        for buf in (b"", b"   ", b"mode", b"mode 10"):
+            with self.assertRaises(KError) as cm:
+                gpio_parse_command(buf, set())
+            self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_escribir_un_pin_en_entrada_se_rechaza(self):
+        """El sintoma que el operador vio: 'write command failed' sin causa."""
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"write 10 1", set())
+        self.assertEqual(cm.exception.code, PERMISSION_DENIED)
+
+    def test_alternar_un_pin_en_entrada_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"toggle 10", set())
+        self.assertEqual(cm.exception.code, PERMISSION_DENIED)
+
+    def test_escribir_un_pin_en_salida_se_acepta(self):
+        self.assertEqual(gpio_parse_command(b"write 10 1", {10}), ("write", 10, True))
+        self.assertEqual(gpio_parse_command(b"write 10 0", {10}), ("write", 10, False))
+        self.assertEqual(gpio_parse_command(b"write 7 high", {7}), ("write", 7, True))
+        self.assertEqual(gpio_parse_command(b"write 7 low", {7}), ("write", 7, False))
+
+    def test_alternar_un_pin_en_salida_se_acepta(self):
+        self.assertEqual(gpio_parse_command(b"toggle 10", {10}), ("toggle", 10, None))
+
+    def test_los_pines_7_a_10_se_configuran(self):
+        """Los cuatro pines del caso real, uno por uno."""
+        for pin in (7, 8, 9, 10):
+            cmd = f"mode {pin} out".encode()
+            self.assertEqual(gpio_parse_command(cmd, set()), ("mode", pin, "out"))
+
+    def test_el_limite_de_pin_es_48(self):
+        self.assertEqual(gpio_parse_command(b"mode 48 out", set()), ("mode", 48, "out"))
+        for bad in (b"mode 49 out", b"mode 99 out", b"mode 255 out", b"mode 256 out"):
+            with self.assertRaises(KError) as cm:
+                gpio_parse_command(bad, set())
+            self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_pin_negativo_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"mode -1 out", set())
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_pin_con_signo_mas_se_acepta(self):
+        """`u8::from_str` admite un '+' inicial, y el kernel hereda ese rasgo."""
+        self.assertEqual(gpio_parse_command(b"mode +10 out", set()), ("mode", 10, "out"))
+
+    def test_un_buffer_que_no_es_utf8_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"mode \xff out", set())
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_ya_no_hay_camino_que_devuelva_exito_sin_actuar(self):
+        """Todo comando o produce una accion concreta, o lanza."""
+        validos = [
+            b"mode 7 out", b"mode 7 in", b"write 7 1", b"toggle 7", b"dump 7",
+        ]
+        for buf in validos:
+            result = gpio_parse_command(buf, {7})
+            self.assertIsInstance(result, tuple)
+            self.assertEqual(len(result), 3)
+        invalidos = [
+            b"", b"   ", b"x", b"mode", b"mode 7", b"mode 7 up",
+            b"write", b"write 7", b"write 7 2", b"frob 7", b"mode xx out",
+        ]
+        for buf in invalidos:
+            with self.assertRaises(KError):
+                gpio_parse_command(buf, {7})
 
 
 if __name__ == "__main__":
