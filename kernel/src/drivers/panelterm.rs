@@ -212,25 +212,19 @@ static KEYS_TAKEN: AtomicU32 = AtomicU32::new(0);
 static BYTES_FED: AtomicU32 = AtomicU32::new(0);
 static REDRAWS: AtomicU32 = AtomicU32::new(0);
 
-/// What is physically on the glass, one cell and one colour per position.
-///
-/// Compare-and-skip: a redraw used to push all thirty rows every time, which cost
-/// about a hundred kilobytes over SPI for a clock that changes two rows. The shadow
-/// is what makes a partial redraw possible, and it is also what makes the difference
-/// observable -- `panel_rows_drawn` against `panel_rows_skipped` is the readout.
-///
-/// Held under `SHADOW` because `redraw()` runs from the panel task while `ring_lines`
-/// can run from another one, the same reason every other buffer here has a lock.
-static SHADOW: crate::arch::xtensa::sync::Mutex<[Line; TEXT_ROWS]> =
-    crate::arch::xtensa::sync::Mutex::new([[SPACE; GRID_COLS]; TEXT_ROWS]);
-static SHADOW_FG: crate::arch::xtensa::sync::Mutex<[LineFg; TEXT_ROWS]> =
-    crate::arch::xtensa::sync::Mutex::new([[FG_WHITE; GRID_COLS]; TEXT_ROWS]);
-/// Set when nothing has been drawn yet, so the first redraw paints every row.
-static SHADOW_VALID: AtomicBool = AtomicBool::new(false);
-/// Rows pushed to the panel since boot, and rows skipped because they matched.
-static ROWS_DRAWN: AtomicU32 = AtomicU32::new(0);
-static ROWS_SKIPPED: AtomicU32 = AtomicU32::new(0);
 /// Duration of the most recent redraw, in milliseconds.
+///
+/// Kept after the row-skipping experiment was removed, because it is the number that
+/// says whether a redraw is fast enough for whatever is refreshing the display, and
+/// it costs two clock reads.
+///
+/// There was a shadow of the whole visible grid here, used to skip rows that had not
+/// changed. It was removed: on this panel a skipped row sometimes stayed stale, and
+/// the saving was small -- one redraw is about 20 ms at the clock the panel now runs
+/// at, and a refresher that draws once a second spends two percent of its time on it.
+/// Repainting everything is the behaviour that is easy to reason about, and the
+/// counters that proved the skip was working (`panel_rows_drawn` and
+/// `panel_rows_skipped`) went with it rather than being left to report nothing.
 static LAST_REDRAW_MS: AtomicU32 = AtomicU32::new(0);
 
 /// The welcome banner, drawn into the scroll ring before the shell starts.
@@ -734,7 +728,6 @@ fn redraw() {
     REDRAWS.fetch_add(1, Ordering::Relaxed);
     let h = HEAD.load(Ordering::Relaxed) as usize;
     let visible = core::cmp::min(TEXT_ROWS, SCROLL_ROWS);
-    let valid = SHADOW_VALID.load(Ordering::Acquire);
 
     for i in 0..visible {
         let row = TEXT_FIRST_ROW + i;
@@ -769,20 +762,6 @@ fn redraw() {
             }
         };
 
-        // Skip a row that is already on the glass. The first redraw paints
-        // everything, because until then the shadow describes nothing.
-        if valid {
-            let same = {
-                let sh = SHADOW.lock();
-                let shfg = SHADOW_FG.lock();
-                sh[i] == line && shfg[i] == fg
-            };
-            if same {
-                ROWS_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-        }
-
         // Resolved from palette indices to panel colours here, so the ring stays one
         // byte per cell and the driver keeps owning the colour values.
         let mut colours = [st7789::COLOUR_WHITE; GRID_COLS];
@@ -796,19 +775,7 @@ fn redraw() {
             st7789::COLOUR_WHITE,
             st7789::COLOUR_BLACK,
         );
-        ROWS_DRAWN.fetch_add(1, Ordering::Relaxed);
-
-        // Only after the push: a shadow updated first would claim a row was drawn
-        // that a failed transfer never reached, and the row would then never be
-        // painted again because every later comparison would match.
-        {
-            let mut sh = SHADOW.lock();
-            let mut shfg = SHADOW_FG.lock();
-            sh[i] = line;
-            shfg[i] = fg;
-        }
     }
-    SHADOW_VALID.store(true, Ordering::Release);
     let elapsed = crate::arch::xtensa::timer::uptime_ms().wrapping_sub(started);
     LAST_REDRAW_MS.store(elapsed as u32, Ordering::Relaxed);
 }
@@ -914,7 +881,7 @@ fn ring_lines(n: usize) -> alloc::string::String {
 
 pub fn render() -> alloc::string::String {
     let mut out = alloc::format!(
-        "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\npanel_line_span: {}\npanel_rows_up: {}\npanel_rows_drawn: {}\npanel_rows_skipped: {}\npanel_redraw_ms: {}\n",
+        "panel_running: {}\npanel_session: {}\npanel_head: {}\npanel_bytes_fed: {}\npanel_redraws: {}\npanel_keys_taken: {}\npanel_keys_dropped: {}\npanel_line_span: {}\npanel_rows_up: {}\npanel_redraw_ms: {}\n",
         RUNNING.load(Ordering::Acquire),
         session::PANEL_SESSION,
         HEAD.load(Ordering::Relaxed),
@@ -924,8 +891,6 @@ pub fn render() -> alloc::string::String {
         KEYS_DROPPED.load(Ordering::Relaxed),
         SPAN.load(Ordering::Relaxed),
         ROWS_UP.load(Ordering::Relaxed),
-        ROWS_DRAWN.load(Ordering::Relaxed),
-        ROWS_SKIPPED.load(Ordering::Relaxed),
         LAST_REDRAW_MS.load(Ordering::Relaxed),
     );
     out.push_str("--- panel screen ---\n");

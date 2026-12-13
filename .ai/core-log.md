@@ -280,3 +280,34 @@ None.
 - User Test: PASS
 
 ---
+
+## 10 COMMIT Unreleased 2026-12-12T22:20:14-07:00
+
+#### Coming From:
+
+Unreleased cbbe6a9
+
+#### Purpose:
+
+Remove the row-skipping shadow from the panel, because it did not render correctly, and raise the SPI transfer chunk that was costing more than the wire time.
+
+#### Outcome:
+
+The shadow that made partial redraws possible is gone. It was built two cycles ago, it measured correctly -- 704 rows drawn against 886 skipped -- and the operator reported after using it that the clock still did not update correctly, with the fair observation that the panel may simply not tolerate it. Rather than keep a cache whose correctness on this glass is unproven, every redraw now repaints all thirty rows. The justification is arithmetic: one full redraw is 20 ms of wire time at 40 MHz and a refresher that draws once a second spends two percent of its time on it, so the saving was never worth an unverifiable cache. The two counters that existed to prove the skip worked went with it instead of being left reading zero. What was kept is the per-row lock release, which is unrelated and load-bearing: `Mutex::lock` disables interrupts until the guard drops, so holding four of them across a whole-screen push stops the timer tick and starves every other task, which is what made `^C` undeliverable before that was fixed. The redraw timing counter also stays, since it is the only way to say whether a redraw is fast enough. Measuring it turned up something worth fixing: a redraw reported 200 ms where the wire time for 103 KB at 40 MHz is 21 ms. Comparing that against `lcd fill`, which moved 110 KB in 50 ms and so achieved 17.6 Mbps of the 40 the bus is set to, showed the loss was per-transfer overhead rather than clock. `push` chunked at 64 bytes, so a text row -- ten pixel rows of 172 pixels at two bytes each -- cost six transfers per pixel row and sixty per text row. The chunk is now 512 bytes, which fits an entire pixel row in one call, and the measured redraw fell from 200 ms to 129 ms. That is still above the wire time and the remainder is not isolated; it is recorded as an open number rather than explained, because guessing at it would be worth less than measuring it later. No regression was masked: the panel renders its banner and prompt correctly after the change, which was confirmed by reading the screen dump, and the suite is unchanged at 588 of 588 because the change is a driver constant and a removal, neither of which the host tests reach. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2580912 bytes, 61.53 percent of the 4 MB slot, sha256 `66120abdc9d49c3251830cd4619f818821f7abc55bb0c70212f54fdc62f9c025`, flashed at 0x20000. The operator has not yet reported on this build, so `User Test` is `NOT RUN`.
+
+#### Next Steps:
+
+A full-screen application is the next thing and the reason the skip was removed rather than repaired: nothing else in the terminal has ever attempted one, and it is the honest test of whether the display path is finished. It needs two things the kernel does not have. First, a way for a program to address the panel by cell rather than by scrolling text, since `lcd0` can fill and draw a fixed character ruler but nothing else. Second, a decision about ownership, because `panelterm` redraws its grid whenever the session produces output and would paint over a program that drew directly -- the row-skipping shadow assumed one writer and the same question is now unavoidable. Worth measuring first: 129 ms for a full repaint is the floor a full-screen application would start from, and the unexplained gap between that and the 21 ms of wire time is probably the first thing to close, since a screen that repaints in eight frames a second justifies more than one that takes most of a second. Everything else is unchanged: `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+- kernel/src/drivers/panelterm.rs
+- kernel/src/drivers/st7789.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

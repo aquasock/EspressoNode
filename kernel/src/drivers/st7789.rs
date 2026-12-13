@@ -221,11 +221,25 @@ fn with_bus<R>(f: impl FnOnce(&mut LcdSpi) -> KResult<R>) -> KResult<R> {
     f(spi)
 }
 
+/// Bytes per SPI transfer.
+///
+/// This was 64, and the cost was not where it looked. Every `transfer` carries a
+/// fixed overhead that dwarfs the wire time for a small chunk: a full-screen fill
+/// moved 110 KB in 50 ms, which is 17.6 Mbps out of the 40 the bus is set to, and
+/// the missing 22 Mbps was per-call overhead, not clock. A text row is 344 bytes --
+/// ten pixel rows of 172 pixels at two bytes each -- so at 64 bytes per call that
+/// was six transfers per pixel row and sixty per text row.
+///
+/// 344 bytes now fits in one transfer, which is a whole text row's pixel row per
+/// call. The buffer is on the stack inside `push`; 512 bytes is comfortably more
+/// than one row and small enough to be safe on a 16 KB task stack.
+const PUSH_CHUNK: usize = 512;
+
 fn push(spi: &mut LcdSpi, bytes: &[u8]) -> KResult<()> {
-    let mut rx = [0u8; 64];
+    let mut rx = [0u8; PUSH_CHUNK];
     let mut off = 0usize;
     while off < bytes.len() {
-        let n = core::cmp::min(64, bytes.len() - off);
+        let n = core::cmp::min(PUSH_CHUNK, bytes.len() - off);
         // `transfer`, not `write`: esp-hal's blocking write is allowed to return
         // before the bus is idle, which would let the next DC change land on a
         // byte still in flight. This is the same lesson `panel.rs` records.
