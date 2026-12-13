@@ -373,3 +373,33 @@ The parser defect is closed, so what this cycle leaves is the adjacent finding i
 - User Test: NOT RUN
 
 ---
+
+## 13 COMMIT Unreleased 2026-12-13T08:25:41-07:00
+
+#### Coming From:
+
+Unreleased 1a8998a
+
+#### Purpose:
+
+Record the operator's acceptance of the GPIO parser behaviour that entry 12 could not confirm for itself.
+
+#### Outcome:
+
+Entry 12 is superseded in one respect only: it recorded `User Test: NOT RUN` because the functional evidence it had was the agent's own SSH session against the flashed build, and by this project's own rule a checksum comparison or a device-side diagnostic is not user acceptance. The operator has since tested the build and reported that it passed. Nothing else in that entry is affected and no code was touched, so this entry carries the acceptance and leaves the rest of the record as written. The substance is that the refusal path introduced in entry 12 behaves correctly on hardware as the operator exercised it, which closes the cycle that began with pin 10 appearing to fail while pins 7, 8 and 9 worked. Build and Deployment are `N/A` here rather than repeated from the superseded entry, because no build or flash happened in this cycle; restating them would claim an action that did not occur. The board is running the entry 12 image, 2582384 bytes at 61.57 percent of the 4 MB slot with sha256 `2085aef37f1e0aa4f643af17a25217e489fb96fc930f3ef8fa3c946eb30154cd`, and that is unchanged by this cycle. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: thirteen of a permitted hundred entries, a four-field header, six sections in canonical order, single-paragraph prose, a one-sentence Purpose, `None` for Files Modified since no engineering file changed, and allowed Status values with `N/A` where a stage did not apply.
+
+#### Next Steps:
+
+With the GPIO parser cycle closed, the adjacent finding it recorded is still open and is the natural next piece: the userland shell recognizes `for ... done` only when the loop occupies the whole command line, so a loop chained after other `;`-separated commands fails with `Error executing: /bin/for`, and the board shell also rejects a long pasted line with `-c command too long` at a bound nothing has measured. Independent of that, the display decision remains the operator's and is the gate for the next substantial work, since no application can own the panel while `lcd0` has no cell-addressed draw call and `panelterm` repaints over anything drawn directly; the three shapes put to the operator, takeover mode, window regions and a real framebuffer device, remain unchosen. Everything else is unchanged: a full repaint measures 129 ms against 21 ms of wire time with the remainder unisolated; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified and should be looked at before anyone acts on them.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
