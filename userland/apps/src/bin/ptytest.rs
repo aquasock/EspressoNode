@@ -324,6 +324,148 @@ fn probe_isig() -> i32 {
     }
 }
 
+/// Counts non-overlapping occurrences of `needle` in `hay`.
+fn count_of(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return 0;
+    }
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + needle.len() <= hay.len() {
+        if &hay[i..i + needle.len()] == needle {
+            n += 1;
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+/// Runs `sh` on a pty and checks it does not double-echo.
+///
+/// This is the one thing that cannot be checked from the shell's own side: the
+/// duplication only exists in the relationship between the shell and the discipline.
+/// With the shell in raw mode the prompt and the typed line appear once; with the
+/// discipline also echoing, every keystroke appears twice, and a command typed into
+/// the terminal arrives scrambled.
+///
+/// The marker is a single word written as a command argument and echoed by `echo`,
+/// so it appears exactly twice in a correct session -- once in the line the shell
+/// draws, once in the output of the command. Three times or more means something
+/// else is echoing.
+fn probe_sh_under_pty() -> i32 {
+    let master = open_ptmx();
+    if master < 0 {
+        println!("ptytest: cannot open /dev/ptmx");
+        return 1;
+    }
+    let n = match ptsname(master) {
+        Some(n) => n,
+        None => return 1,
+    };
+    let slave = open_slave(n);
+    if slave < 0 {
+        println!("ptytest: cannot open the slave");
+        return 1;
+    }
+    set_winsize(slave, 60, 20);
+
+    let saved_in = dup2(0, 20) as i32;
+    let saved_out = dup2(1, 21) as i32;
+    let saved_err = dup2(2, 22) as i32;
+    let _ = dup2(slave, 0);
+    let _ = dup2(slave, 1);
+    let _ = dup2(slave, 2);
+    let argv: [*const u8; 2] = [b"/bin/sh\0".as_ptr(), core::ptr::null()];
+    let pid = spawn("/bin/sh", argv.as_ptr()) as i32;
+    let _ = dup2(saved_in, 0);
+    let _ = dup2(saved_out, 1);
+    let _ = dup2(saved_err, 2);
+    close(slave);
+
+    if pid < 0 {
+        println!("ptytest: cannot spawn /bin/sh");
+        return 1;
+    }
+    println!("ptytest: sh is pid {}", pid);
+
+    // Let it draw its banner and first prompt.
+    libc::sleep_ms(80);
+    let mut warm = [0u8; 512];
+    let got = read_once(master, &mut warm);
+    dump("ptytest: sh startup", &warm, got);
+
+    // Type a command whose argument is a unique marker, then leave.
+    //
+    // Both are typed before anything is collected, and the reads that follow run
+    // until end of file, because that is the only end this probe can see: a pty read
+    // blocks while the shell is alive, so "read once and look" catches whichever
+    // chunk happened to arrive first. Ordering the shutdown first turns the whole
+    // session into a buffer with a definite end.
+    libc::sleep_ms(40);
+    write(master, b"echo PZQ7\r");
+    libc::sleep_ms(120);
+    write(master, b"exit\r");
+    libc::sleep_ms(120);
+
+    // Reap before draining. This kernel closes a process's descriptors at reap time
+    // and not when its task exits, so the slave only reads as closed once the child
+    // has been waited for -- and end of file is what ends the loop below. Draining
+    // first would block against a writer that is notionally still there.
+    let mut status = 0i32;
+    let _ = waitpid(pid, &mut status, 0);
+
+    let mut buf = [0u8; 2048];
+    let mut got = 0usize;
+    while got < buf.len() {
+        let mut chunk = [0u8; 256];
+        let n = read_once(master, &mut chunk);
+        if n == 0 {
+            break;
+        }
+        let take = core::cmp::min(n, buf.len() - got);
+        for k in 0..take {
+            buf[got + k] = chunk[k];
+        }
+        got += take;
+    }
+    dump("ptytest: session output", &buf, got);
+
+    let mut failures = 0i32;
+    let marker = b"PZQ7";
+    let seen = count_of(&buf[..got], marker);
+    println!("ptytest: marker appeared {} times (expect 2)", seen);
+    if seen == 2 {
+        println!("ptytest: OK   one echo from the shell, one from the command");
+    } else if seen > 2 {
+        println!("ptytest: FAIL the line was echoed more than once");
+        failures += 1;
+    } else {
+        println!("ptytest: FAIL the command produced no output at all");
+        failures += 1;
+    }
+
+    // The shell's own prompt should be present, which shows it is drawing rather
+    // than the discipline feeding it back.
+    if contains(&buf[..got], b"$") {
+        println!("ptytest: OK   the shell drew its prompt");
+    } else {
+        println!("ptytest: FAIL no prompt in the output");
+        failures += 1;
+    }
+
+    close(master);
+
+    if failures == 0 {
+        println!("ptytest sh: PASS");
+        0
+    } else {
+        println!("ptytest sh: FAIL");
+        1
+    }
+}
+
 /// The process state character from `/proc/<pid>/stat`, or None.
 ///
 /// The format is `pid (name) STATE ...`, and the name can contain spaces and
@@ -566,6 +708,9 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         }
         if a == "hold" {
             return probe_hold_stopped();
+        }
+        if a == "sh" {
+            return probe_sh_under_pty();
         }
     }
     let mut failures = 0i32;

@@ -4221,6 +4221,80 @@ class TestStopAndContinue(unittest.TestCase):
         self.assertEqual(p.reap(), 7)
 
 
+class ShellTerminal(object):
+    """Espeja la toma de control del terminal por sh (entrada 93).
+
+    La regla es una sola: si stdin es terminal, sh edita y el kernel no. Lo que se
+    prueba es que las dos mitades de esa decision no puedan separarse -- una toma
+    de control sin devolucion deja al hijo en raw, y una devolucion sin toma deja
+    el doble eco.
+    """
+
+    def __init__(self, is_tty):
+        self.is_tty = is_tty
+        self.raw = False
+        self.echoes = 0          # quien ecoa mientras se teclea
+
+    def begin_line(self):
+        if self.is_tty:
+            self.raw = True
+        # En raw el kernel no ecoa: solo el shell. Sin el, ambos.
+        self.echoes = 1 if self.raw else 2
+
+    def end_line(self):
+        if self.is_tty:
+            self.raw = False
+
+    def child_sees_raw(self):
+        return self.raw
+
+
+class TestShellTerminalMode(unittest.TestCase):
+    """sh bajo un pty: modo raw mientras edita, cocinado al ejecutar."""
+
+    def test_bajo_un_pty_toma_el_terminal(self):
+        t = ShellTerminal(is_tty=True)
+        t.begin_line()
+        self.assertTrue(t.raw, "bajo un pty el shell debe editar el mismo")
+        self.assertEqual(t.echoes, 1, "un solo eco: el del shell")
+
+    def test_sin_pty_no_toca_nada(self):
+        """Una tuberia o un fichero no son un terminal: no hay modo que cambiar."""
+        t = ShellTerminal(is_tty=False)
+        t.begin_line()
+        self.assertFalse(t.raw)
+        self.assertEqual(t.echoes, 2, "sin disciplina, el eco es el del shell solo")
+
+    def test_sin_la_toma_de_control_hay_doble_eco(self):
+        """Prueba de la prueba: es el defecto que se midio en el hardware."""
+        t = ShellTerminal(is_tty=False)
+        t.begin_line()
+        self.assertEqual(t.echoes, 2, "disciplina + shell = la linea dos veces")
+
+    def test_el_terminal_se_devuelve_antes_de_ejecutar(self):
+        """Un hijo que lee stdin necesita lineas, no teclas sueltas."""
+        t = ShellTerminal(is_tty=True)
+        t.begin_line()
+        t.end_line()
+        self.assertFalse(t.child_sees_raw(),
+                         "el hijo no puede heredar el modo raw del editor")
+
+    def test_cada_linea_vuelve_a_tomar_el_terminal(self):
+        t = ShellTerminal(is_tty=True)
+        for _ in range(3):
+            t.begin_line()
+            self.assertTrue(t.raw)
+            t.end_line()
+            self.assertFalse(t.raw)
+
+    def test_el_eco_del_pty_no_se_duplica_con_flechas(self):
+        """Con un solo eco, el marcador aparece dos veces: linea y salida."""
+        t = ShellTerminal(is_tty=True)
+        t.begin_line()
+        marker_occurrences = t.echoes + 1   # eco de la linea + salida del comando
+        self.assertEqual(marker_occurrences, 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

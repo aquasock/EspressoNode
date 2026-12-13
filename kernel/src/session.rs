@@ -584,6 +584,11 @@ impl SessionConsole {
     /// ioctl already returns. The same reasoning as `getuid`, which packs uid
     /// and gid into one usize for the same reason.
     pub const TC_WINSIZE: u32 = TC_WINSIZE;
+    /// Re-exported so every console-shaped node answers the same requests under the
+    /// same names, whether the caller reached a session or a pty.
+    pub const TC_ISATTY: u32 = TC_ISATTY;
+    pub const TC_SETPGRP: u32 = TC_SETPGRP;
+    pub const TC_GETPGRP: u32 = TC_GETPGRP;
 
     pub fn new(chan: Arc<SessionChannel>) -> Arc<dyn Inode> {
         Arc::new(SessionConsole { chan })
@@ -628,6 +633,20 @@ impl Inode for SessionConsole {
                 let (cols, rows) = self.chan.winsize();
                 Ok(((rows as usize) << 16) | cols as usize)
             }
+            // A session console is a terminal, and saying so matters: `sh` asks
+            // `isatty` to decide whether to put the terminal in raw mode and edit its
+            // own lines. Answering "not a terminal" here would have sent it down the
+            // non-terminal path on the panel and the serial console alike.
+            Self::TC_ISATTY => Ok(1),
+            // The same foreground-group requests the pty answers, backed by the
+            // `fg_pgid` this channel has carried since before there was a pty. The
+            // `tcsetpgrp` syscall sets it too; having both means a shell can use one
+            // spelling on every kind of console instead of branching on which it has.
+            Self::TC_SETPGRP => {
+                self.chan.set_fg_pgid(arg as u32);
+                Ok(0)
+            }
+            Self::TC_GETPGRP => Ok(self.chan.fg_pgid() as usize),
             _ => Err(KError::NotSupported),
         }
     }

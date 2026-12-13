@@ -3,7 +3,7 @@
 
 use libc::{
     arg, chdir, close, dup2, getcwd, getpid, open, pipe, read, readdir, setpgid, spawn, tcsetpgrp,
-    winsize, Winsize,
+    isatty, set_raw, winsize, Winsize,
     umask, uptime_ms, waitpid, write, yield_now, O_APPEND, O_CREATE, O_RDONLY, O_TRUNC, O_WRONLY,
     PATH_MAX, WNOHANG,
 };
@@ -479,6 +479,11 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         reap_background_jobs();
         print_prompt();
         let len = read_line(&mut buf[..LINE]);
+        // The line is finished, so the terminal goes back to the kernel before
+        // anything runs. A command that reads stdin wants lines and echo, not the
+        // raw stream this shell was using to edit its own input; and a background
+        // job started from this line inherits whatever mode is in force here.
+        terminal_give_back();
         if len == usize::MAX {
             break;
         }
@@ -1119,6 +1124,47 @@ fn hostname(out: &mut [u8]) -> usize {
     bcopy(out, 0, sub(raw, s, k))
 }
 
+/// True when stdin is a terminal that a line discipline sits behind.
+///
+/// Asked once per line, and the answer decides whether this shell is the thing
+/// editing input or the kernel is. Two consoles behave differently here and the
+/// shell should not have to know which it has.
+static mut TERM_IS_TTY: bool = false;
+
+/// Takes the terminal out of the kernel's hands while a line is being typed.
+///
+/// Under a pty this is not an optimisation, it is a requirement: the discipline runs
+/// in canonical mode, so it buffers everything until a newline and the `read` below
+/// would return nothing until Enter -- which means the arrows could not work even in
+/// principle, and every keystroke would be echoed once by the discipline and once by
+/// this shell's redraw. Raw mode turns both off together, because they are the same
+/// decision seen twice.
+///
+/// On the panel and the serial console there is no discipline, so `TC_RAW` only
+/// controls output post-processing; turning echo and canonical off is a no-op there
+/// and the shell keeps editing exactly as it did.
+fn terminal_take_over() {
+    unsafe {
+        if TERM_IS_TTY {
+            let _ = set_raw(0, true);
+        }
+    }
+}
+
+/// Gives the terminal back, so a child program sees the kitchen settings.
+///
+/// Called before a command runs and not after a line is read: a command that reads
+/// stdin wants a terminal that returns lines, not one that hands it individual
+/// keystrokes with no echo. Restoring in `read_line`'s caller keeps the takeover in
+/// one place and its release in the obvious one.
+fn terminal_give_back() {
+    unsafe {
+        if TERM_IS_TTY {
+            let _ = set_raw(0, false);
+        }
+    }
+}
+
 /// Text columns of the terminal on stdin, or 0 when it cannot say.
 ///
 /// Queried once per command through `TC_WINSIZE`. The panel answers 24 because the
@@ -1389,6 +1435,10 @@ fn read_line(buf: &mut [u8]) -> usize {
     // One ioctl per command. The panel's geometry cannot change under us, and the
     // serial console's answer cannot change at all, so re-asking is cheaper than
     // caching and cannot go stale.
+    unsafe {
+        TERM_IS_TTY = isatty(0);
+    }
+    terminal_take_over();
     unsafe {
         TERM_COLS = match winsize(0) {
             Winsize::Known(cols, _rows) => cols as usize,
