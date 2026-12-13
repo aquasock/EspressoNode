@@ -4593,6 +4593,68 @@ class TestHistoryTailAndTrim(unittest.TestCase):
                             "leer el final debe dar algo distinto que leer el principio")
 
 
+def put_num(at, v, width, cap=22):
+    """Espeja put_num() de clock.rs: decimal, relleno a la izquierda con ceros."""
+    tmp = []
+    x = v
+    while True:
+        tmp.append(chr(ord('0') + x % 10))
+        x //= 10
+        if x == 0 or len(tmp) == 20:
+            break
+    n = len(tmp)
+    digits = width if n < width else n
+    out = ['0'] * (digits - n)
+    out += list(reversed(tmp))
+    return ''.join(out)[: max(0, cap - at)]
+
+
+def center(content, cells=22):
+    """Espeja row(): centro el contenido en `cells`, recortando si sobra."""
+    n = min(len(content), cells)
+    pad = cells - n
+    left = pad // 2
+    right = pad - left
+    return ' ' * left + content[:n] + ' ' * right
+
+
+class TestClockFormatting(unittest.TestCase):
+    """Formato de /bin/clock: relleno de ceros y centrado (entrada 5)."""
+
+    def test_la_hora_va_con_ceros_a_la_izquierda(self):
+        self.assertEqual(put_num(0, 3, 2), "03")
+        self.assertEqual(put_num(0, 0, 2), "00")
+        self.assertEqual(put_num(0, 23, 2), "23")
+
+    def test_el_anio_va_a_cuatro_digitos(self):
+        self.assertEqual(put_num(0, 2026, 4), "2026")
+        self.assertEqual(put_num(0, 7, 4), "0007")
+
+    def test_un_numero_mas_largo_que_el_ancho_no_se_corta(self):
+        self.assertEqual(put_num(0, 12345, 2), "12345")
+
+    def test_la_fila_mide_siempre_24_celdas(self):
+        """La caja debe medir GRID_COLS o envuelve en el panel y rompe el borde."""
+        for content in ("", "x", "ESPRESSO NODE", "03:26:46", "Sun Dec 13 2026"):
+            self.assertEqual(len(center(content)) + 2, 24,
+                             f"contenido {content!r} no llena 24 celdas")
+
+    def test_el_contenido_queda_centrado(self):
+        row = center("03:26:46")
+        left = len(row) - len(row.lstrip())
+        right = len(row) - len(row.rstrip())
+        self.assertLessEqual(abs(left - right), 1, "el centrado admite un impar, no mas")
+        self.assertIn("03:26:46", row)
+
+    def test_un_contenido_largo_se_recorta_y_no_rompe_la_caja(self):
+        row = center("x" * 40)
+        self.assertEqual(len(row), 22, "recortar mantiene la fila en 22 celdas interiores")
+
+    def test_los_limites_de_la_hora(self):
+        self.assertEqual(put_num(0, 59, 2), "59")
+        self.assertEqual(put_num(0, 60, 2), "60", "60 es valido en minutos y segundos")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

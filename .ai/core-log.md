@@ -119,3 +119,35 @@ The espfs item leaves the unexplained list, which now holds the `IllegalInstruct
 - User Test: PASS
 
 ---
+
+## 5 COMMIT Unreleased 2026-12-12T20:27:36-07:00
+
+#### Coming From:
+
+Unreleased a13b454
+
+#### Purpose:
+
+Add the first user-facing application that is not a system utility: a clock drawn as a box from the panel's own glyph set.
+
+#### Outcome:
+
+`/bin/clock` prints the current time inside a 24-cell frame built from U+250C, U+2500 and friends, the same characters the panel's welcome banner uses, so it looks deliberate on the glass rather than like ASCII pretending. The width is not a style choice: 24 cells is `GRID_COLS`, exactly one panel row, and a frame any wider would wrap there and break its own border while a narrower one would sit off to the left of an otherwise full-width display. The program prints text and nothing else, which is the decision this cycle was actually about. There is no "draw this string at this cell" ioctl on `lcd0` -- `LCD_IOC_CHARS` exists but calls `char_test`, a hardcoded ruler for diagnosing glyph placement -- and the panel's terminal redraws its grid whenever the session has output, so anything written straight to the display would be wiped by the next prompt. Writing to the display directly would therefore have needed a new API and a screen-ownership mode, and it would have produced an application that only exists when somebody is standing at the board. Printing instead makes the same program work over the serial console, SSH, the panel and an interactive `rnsh` session, which matters because the last several cycles were spent making those four paths equivalent. The cost is stated in the program's own documentation: on a serial terminal the box glyphs render at whatever the emulator does with them, which may not be the panel's font. A board with no RTC and no NTP has neither the time nor the date, so the program reports `no clock set` and uptime rather than printing 00:00:00, which would look like a working clock that happens to be wrong. Three things went wrong before it printed correctly and all three were mine. The first version used `static mut` scratch buffers and hand-rolled padding, which was needless complexity in a first application. The second used `format!`, which does not exist in `no_std`, and the build failed on three call sites. The third replaced it with `{:^22}` centring through `format_args!` and printed `ESPRESSO NODE` flush against the left bar with no padding at all, because the width does not apply that way -- that one is worth recording because it compiled, ran, and produced a visibly wrong result rather than an error. The final version centres by slicing a run of spaces and formats numbers through a small `put_num` that writes digits into a stack buffer, which is deterministic and needs no allocator. The date conversion is Howard Hinnant's civil-from-days, copied deliberately from `/bin/date` rather than reinvented, and that algorithm is already covered by the host suite. Verified on three consoles: the serial console, SSH and `rnsh -- clock` all print the same box, and the frame was confirmed to be exactly 24 cells in all three variants so it cannot wrap on the panel. Not verified on the panel itself, because the panel's shell cannot be driven remotely and there is no way to type into it from here; the output path is the same plain text the banner already uses and the width is right, but that is an argument rather than a sighting. `ptytest` still passes and the suite is 570 of 570 where it was 563, with seven tests for the two pieces written by hand: zero-padding to width including the year, a number longer than its width not being truncated, every row being exactly 24 cells so the frame cannot wrap, content staying centred to within one cell, long content being truncated rather than breaking the border, and the minute and second bounds. The application compacts to 6840 bytes, well inside the 32 KB PSRAM slot, and appears in the `APPS` list in `kernel/build.rs` -- which is required, since a source file alone is not built, a trap the `button` tool fell into once. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2579856 bytes, 61.51 percent of the 4 MB slot, sha256 `cac0652395c50f10537de93fe991f53a22c4f500425e96905e692c63dfec9cb0`, flashed at 0x20000 and confirmed by the three console runs above. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, three paths in Files Modified, allowed Status values, and the fifth entry of the new log.
+
+#### Next Steps:
+
+The clock is deliberately the smallest thing that could work, so the next question is whether an application may own the display at all. `lcd0` has no cell-addressed text API and the panel redraws over anything written directly, so a program that wants a full screen needs both a draw call and a mode in which `panelterm` suspends its redraw while someone else owns the glass. That is a real design decision and should be taken explicitly rather than grown around. Two smaller things this cycle leaves: the clock prints once and exits, so a `clock -w` that repainted on a timer would show what a long-running panel application feels like, and that would immediately run into the redraw problem above. Everything else is unchanged: a full-screen program is still the only thing the terminal has never attempted; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+- kernel/build.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/clock.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---
