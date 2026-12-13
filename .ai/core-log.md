@@ -311,3 +311,33 @@ A full-screen application is the next thing and the reason the skip was removed 
 - User Test: NOT RUN
 
 ---
+
+## 11 COMMIT Unreleased 2026-12-12T22:26:00-07:00
+
+#### Coming From:
+
+Unreleased 6955d3f
+
+#### Purpose:
+
+Hand the project to the next agent at a clean boundary, with the state of the terminal work and the decision that is waiting on the operator written down.
+
+#### Outcome:
+
+The work since the log was rolled over has all been terminal work, and it is finished enough to stop describing and start using. There is now a pseudoterminal stack with a kernel line discipline, geometry from three sources, `isatty`, and job control including `^C`, `^Z`, `SIGCONT` and `SIGWINCH`; the userland shell runs under all of it on the panel, the serial console, SSH and an interactive `rnsh` session over Reticulum; and the panel console has working arrows, history, scrollback, wrapping, cursor-up and a real `Ctrl` modifier that was simply absent from the HID table until the clock would not stop. The first user-facing application, `/bin/clock`, prints a box drawn from the panel's own glyph set and can refresh in place. Two things this log records as found by running rather than by reading are worth an incoming agent knowing: a `cleanup_process_fds` that never called `on_close` was leaking pty slots and had never fired FAT32's clean flag either, and espfs compaction erased a whole half of flash without feeding the watchdog, which was the unexplained corruption carried since the original entry 59. Both are fixed. What is not fixed and is the next substantial piece: no application can own the display. `lcd0` has no cell-addressed draw call, and `panelterm` repaints its grid whenever the session produces output, so anything drawn directly is painted over on the next prompt. The row-skipping shadow that briefly made partial redraws possible was removed in the last cycle because the operator reported the clock still rendering incorrectly; it measured correctly and the removal was the right call anyway, since a full redraw is 20 ms of wire time at the clock the panel now runs and the cache was unverifiable on that glass. A full repaint currently measures 129 ms, which is above the 21 ms of wire time for the same bytes and the remainder is not isolated -- that gap is the first thing to close if a screen is going to repaint more than a few times a second. Board state: the node answers at 10.10.0.32, SSH is key-only with `/etc/authorized_keys` holding this machine's public key, and Reticulum destination `6cddf55309935ac98d74a69f77d9e702` serves both one-shot commands and interactive sessions. A fresh 16 MiB backup of the repaired state is at `backups/esp32s3-flash-2026-12-12T2221-waveshare-noskip.bin`, sha256 `17a09d0d758c8504ebdf6926ef2fdec5f302cf0af3355bd9afe87b929f42523a`, whose app region matches the built image and whose five NVS records all read back. The suite is 588 of 588, the image is 2580912 bytes at 61.53 percent of the 4 MB slot with sha256 `66120abdc9d49c3251830cd4619f818821f7abc55bb0c70212f54fdc62f9c025`, and that build was flashed and running when this entry was written, with no operator report on it yet -- the last acceptance on the glass was for the clock's row behaviour two cycles earlier. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, `None` for Files Modified since this cycle changed no engineering file, and allowed Status values with `N/A` where a stage did not apply.
+
+#### Next Steps:
+
+The pending decision is the operator's and it is this: an application that owns the panel needs both a cell-addressed draw call and an answer to what happens when `panelterm` wants to draw too. Three shapes were put to the operator and none has been chosen. A takeover mode, where `lcd takeover` stops the terminal drawing and `lcd release` repaints, is the smallest thing that makes a full-screen application possible and the recommendation. Window regions, where the panel reserves rows for an owner and the terminal keeps the rest, avoid stale-screen risk at the cost of shrinking the terminal. A real framebuffer device would replace the ST7789 primitives rather than extend them and is the largest of the three. The suggested first application is a big-digit clock, because it exercises takeover, drawing and input with a result anyone can judge at a glance, but that is also unconfirmed. Independent of that decision, the 129 ms redraw against 21 ms of wire time is worth closing before anything repaints quickly, and the obvious next measurement is how much of the remainder is the glyph scan -- `glyph_cp` is called 7,200 times per redraw on mostly box-drawing cells, and each of those walks a 43-entry table. Alongside all of it: `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log and a documentation pass should measure rather than re-read them; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified and should be looked at before anyone acts on them.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---
