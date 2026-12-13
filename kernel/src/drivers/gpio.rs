@@ -176,6 +176,138 @@ fn read_output_latch(pin: u8) -> bool {
     }
 }
 
+/// The most pins a single selector may name: GPIO 0 through 48.
+const MAX_PIN_SELECT: usize = 49;
+
+/// Parses a pin selector into the pins it names.
+///
+/// Accepted forms are one pin (`7`), an inclusive range (`7-10`), and a
+/// comma-separated list mixing both (`7,9-10`). A selector exists because the
+/// relay case needs one command to cover four pins: four separate invocations
+/// are four process spawns, which put the contacts tens of milliseconds apart
+/// instead of moving them together (core-log entry 12 measured one `gpio`
+/// invocation at 14 ms on this board).
+fn parse_pin_selector(sel: &str, pins: &mut [u8; MAX_PIN_SELECT]) -> KResult<usize> {
+    let mut n = 0usize;
+    for part in sel.split(',') {
+        if part.is_empty() {
+            return Err(KError::InvalidArgument);
+        }
+        if let Some((lo_s, hi_s)) = part.split_once('-') {
+            let lo = lo_s.parse::<u8>().map_err(|_| KError::InvalidArgument)?;
+            let hi = hi_s.parse::<u8>().map_err(|_| KError::InvalidArgument)?;
+            if lo > hi {
+                return Err(KError::InvalidArgument);
+            }
+            let mut p = lo;
+            loop {
+                // check_pin runs before the increment, so a range that runs past
+                // GPIO 48 is refused rather than walked into an overflow.
+                check_pin(p)?;
+                if n >= MAX_PIN_SELECT {
+                    return Err(KError::InvalidArgument);
+                }
+                pins[n] = p;
+                n += 1;
+                if p == hi {
+                    break;
+                }
+                p += 1;
+            }
+        } else {
+            let p = part.parse::<u8>().map_err(|_| KError::InvalidArgument)?;
+            check_pin(p)?;
+            if n >= MAX_PIN_SELECT {
+                return Err(KError::InvalidArgument);
+            }
+            pins[n] = p;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return Err(KError::InvalidArgument);
+    }
+    Ok(n)
+}
+
+/// Parses one level per named pin.
+///
+/// A single pin takes a level word (`0`, `1`, `low`, `high`, `false`, `true`).
+/// More than one pin takes a run of `0` and `1` characters, one per pin in the
+/// order the selector named them, so `write 7-10 1001` drives 7 and 10 high
+/// while 8 and 9 go low. That mixed form is the one the two-wire relay sequence
+/// needs, because its middle step is neither all-on nor all-off.
+fn parse_levels(v: &str, count: usize, out: &mut [bool; MAX_PIN_SELECT]) -> KResult<()> {
+    if count == 1 {
+        out[0] = match v {
+            "1" | "high" | "true" => true,
+            "0" | "low" | "false" => false,
+            _ => return Err(KError::InvalidArgument),
+        };
+        return Ok(());
+    }
+    let bytes = v.as_bytes();
+    if bytes.len() != count {
+        return Err(KError::InvalidArgument);
+    }
+    for (i, c) in bytes.iter().enumerate() {
+        out[i] = match c {
+            b'1' => true,
+            b'0' => false,
+            _ => return Err(KError::InvalidArgument),
+        };
+    }
+    Ok(())
+}
+
+/// Drives several pins in one operation.
+///
+/// `W1TS` and `W1TC` are write-1-to-set and write-1-to-clear masks, so each
+/// register write touches only the bits it names. That is why this is safe here
+/// and a read-modify-write of `GPIO_OUT_REG` would not be: the SD select on
+/// GPIO 21 and the panel's control pins share the same register and are written
+/// concurrently by their own drivers. Setting and clearing are two adjacent
+/// writes rather than one, so pins that must move together move within a few
+/// instructions instead of across separate process invocations.
+fn apply_levels(pins: &[u8], levels: &[bool]) -> KResult<()> {
+    let mut set_lo = 0u32;
+    let mut clr_lo = 0u32;
+    let mut set_hi = 0u32;
+    let mut clr_hi = 0u32;
+    for (i, &pin) in pins.iter().enumerate() {
+        check_pin(pin)?;
+        if !is_output(pin) {
+            return Err(KError::PermissionDenied);
+        }
+        if pin < 32 {
+            if levels[i] {
+                set_lo |= 1u32 << pin;
+            } else {
+                clr_lo |= 1u32 << pin;
+            }
+        } else if levels[i] {
+            set_hi |= 1u32 << (pin - 32);
+        } else {
+            clr_hi |= 1u32 << (pin - 32);
+        }
+    }
+    unsafe {
+        if set_lo != 0 {
+            reg_write(GPIO_OUT_W1TS, set_lo);
+        }
+        if clr_lo != 0 {
+            reg_write(GPIO_OUT_W1TC, clr_lo);
+        }
+        if set_hi != 0 {
+            reg_write(GPIO_OUT1_W1TS, set_hi);
+        }
+        if clr_hi != 0 {
+            reg_write(GPIO_OUT1_W1TC, clr_hi);
+        }
+    }
+    Ok(())
+}
+
 /// Prints every register that decides whether a pad drives, so two pins can be
 /// compared field by field instead of inferred from their voltage.
 pub fn dump(pin: u8) -> KResult<()> {
@@ -299,33 +431,58 @@ impl crate::vfs::devfs::Device for GpioDevice {
         let cmd_str = core::str::from_utf8(buf).map_err(|_| KError::InvalidArgument)?;
         let mut parts = cmd_str.trim().split_whitespace();
         let verb = parts.next().ok_or(KError::InvalidArgument)?;
-        let pin = parts
-            .next()
-            .ok_or(KError::InvalidArgument)?
-            .parse::<u8>()
-            .map_err(|_| KError::InvalidArgument)?;
+        let sel = parts.next().ok_or(KError::InvalidArgument)?;
+
+        let mut pins = [0u8; MAX_PIN_SELECT];
+        let n = parse_pin_selector(sel, &mut pins)?;
 
         match verb {
             "mode" => {
                 // Only the two documented directions are accepted. Treating any
                 // other word as input made a typo look like a successful write.
-                let mode = match parts.next().ok_or(KError::InvalidArgument)? {
-                    "out" | "output" => PinMode::Output,
-                    "in" | "input" => PinMode::Input,
+                let is_out = match parts.next().ok_or(KError::InvalidArgument)? {
+                    "out" | "output" => true,
+                    "in" | "input" => false,
                     _ => return Err(KError::InvalidArgument),
                 };
-                configure(pin, mode)?;
+                // Configuration is not time-critical, so each pin is programmed
+                // in turn; the pins only have to move together when written.
+                for &pin in &pins[..n] {
+                    configure(
+                        pin,
+                        if is_out {
+                            PinMode::Output
+                        } else {
+                            PinMode::Input
+                        },
+                    )?;
+                }
             }
             "write" => {
-                let high = match parts.next().ok_or(KError::InvalidArgument)? {
-                    "1" | "high" | "true" => true,
-                    "0" | "low" | "false" => false,
-                    _ => return Err(KError::InvalidArgument),
-                };
-                write(pin, high)?;
+                let mut levels = [false; MAX_PIN_SELECT];
+                parse_levels(parts.next().ok_or(KError::InvalidArgument)?, n, &mut levels)?;
+                apply_levels(&pins[..n], &levels[..n])?;
             }
-            "toggle" => toggle(pin)?,
-            "dump" => dump(pin)?,
+            "toggle" => {
+                // The latch is read once and the whole flip is then issued as
+                // one masked write, so a multi-pin toggle moves together rather
+                // than one contact per invocation.
+                let mut levels = [false; MAX_PIN_SELECT];
+                for (i, &pin) in pins[..n].iter().enumerate() {
+                    check_pin(pin)?;
+                    if !is_output(pin) {
+                        return Err(KError::PermissionDenied);
+                    }
+                    levels[i] = !read_output_latch(pin);
+                }
+                apply_levels(&pins[..n], &levels[..n])?;
+            }
+            "dump" => {
+                if n != 1 {
+                    return Err(KError::InvalidArgument);
+                }
+                dump(pins[0])?;
+            }
             _ => return Err(KError::InvalidArgument),
         }
         Ok(buf.len())

@@ -4860,6 +4860,7 @@ class TestHidCtrl(unittest.TestCase):
 # alternar un pin que no esta en salida se rechaza con PermissionDenied.
 
 GPIO_MAX_PIN = 48
+MAX_PIN_SELECT = 49
 
 
 def _gpio_parse_u8(s: str):
@@ -4871,11 +4872,71 @@ def _gpio_parse_u8(s: str):
     return v if v <= 255 else None
 
 
+def gpio_parse_selector(sel: str):
+    """Espeja `parse_pin_selector`: devuelve la lista de pines o lanza KError.
+
+    Acepta un pin (`7`), un rango inclusivo (`7-10`) y una lista separada por
+    comas de ambos (`7,9-10`). El selector existe porque el caso de los reles
+    necesita un solo comando para cuatro pines: cuatro invocaciones son cuatro
+    procesos, y los contactos quedan separados decenas de milisegundos.
+    """
+    if not sel or len(sel) > 64:
+        raise KError(INVALID_ARGUMENT)
+    pins = []
+    for part in sel.split(","):
+        if not part:
+            raise KError(INVALID_ARGUMENT)
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            lo = _gpio_parse_u8(lo_s)
+            hi = _gpio_parse_u8(hi_s)
+            if lo is None or hi is None or lo > hi:
+                raise KError(INVALID_ARGUMENT)
+            p = lo
+            while True:
+                if p > GPIO_MAX_PIN or len(pins) >= MAX_PIN_SELECT:
+                    raise KError(INVALID_ARGUMENT)
+                pins.append(p)
+                if p == hi:
+                    break
+                p += 1
+        else:
+            p = _gpio_parse_u8(part)
+            if p is None or p > GPIO_MAX_PIN or len(pins) >= MAX_PIN_SELECT:
+                raise KError(INVALID_ARGUMENT)
+            pins.append(p)
+    if not pins:
+        raise KError(INVALID_ARGUMENT)
+    return pins
+
+
+def gpio_parse_levels(v: str, count: int):
+    """Espeja `parse_levels`: un nivel por pin nombrado, o lanza KError."""
+    if count == 1:
+        if v in ("1", "high", "true"):
+            return [True]
+        if v in ("0", "low", "false"):
+            return [False]
+        raise KError(INVALID_ARGUMENT)
+    if len(v) != count:
+        raise KError(INVALID_ARGUMENT)
+    out = []
+    for c in v:
+        if c == "1":
+            out.append(True)
+        elif c == "0":
+            out.append(False)
+        else:
+            raise KError(INVALID_ARGUMENT)
+    return out
+
+
 def gpio_parse_command(buf: bytes, outputs: set):
-    """Devuelve ('mode'|'write'|'toggle'|'dump', pin, valor) o lanza KError.
+    """Devuelve (verbo, pines, valor) o lanza KError.
 
     `outputs` es el conjunto de pines marcados como salida, el equivalente a
-    OUTPUT_MASK_LO/HI en el kernel.
+    OUTPUT_MASK_LO/HI en el kernel. `valor` es 'out'/'in' para mode, una lista
+    de booleanos para write, y None para toggle y dump.
     """
     try:
         cmd = buf.decode()
@@ -4887,38 +4948,35 @@ def gpio_parse_command(buf: bytes, outputs: set):
     verb = parts[0]
     if len(parts) < 2:
         raise KError(INVALID_ARGUMENT)
-    pin = _gpio_parse_u8(parts[1])
-    if pin is None or pin > GPIO_MAX_PIN:
-        raise KError(INVALID_ARGUMENT)
+    pins = gpio_parse_selector(parts[1])
 
     if verb == "mode":
         if len(parts) < 3:
             raise KError(INVALID_ARGUMENT)
         d = parts[2]
         if d in ("out", "output"):
-            return ("mode", pin, "out")
+            return ("mode", pins, "out")
         if d in ("in", "input"):
-            return ("mode", pin, "in")
+            return ("mode", pins, "in")
         raise KError(INVALID_ARGUMENT)
     if verb == "write":
         if len(parts) < 3:
             raise KError(INVALID_ARGUMENT)
-        v = parts[2]
-        if v in ("1", "high", "true"):
-            high = True
-        elif v in ("0", "low", "false"):
-            high = False
-        else:
-            raise KError(INVALID_ARGUMENT)
-        if pin not in outputs:
-            raise KError(PERMISSION_DENIED)
-        return ("write", pin, high)
+        levels = gpio_parse_levels(parts[2], len(pins))
+        # El kernel comprueba todos los pines antes de escribir nada.
+        for p in pins:
+            if p not in outputs:
+                raise KError(PERMISSION_DENIED)
+        return ("write", pins, levels)
     if verb == "toggle":
-        if pin not in outputs:
-            raise KError(PERMISSION_DENIED)
-        return ("toggle", pin, None)
+        for p in pins:
+            if p not in outputs:
+                raise KError(PERMISSION_DENIED)
+        return ("toggle", pins, None)
     if verb == "dump":
-        return ("dump", pin, None)
+        if len(pins) != 1:
+            raise KError(INVALID_ARGUMENT)
+        return ("dump", pins, None)
     raise KError(INVALID_ARGUMENT)
 
 
@@ -4964,22 +5022,22 @@ class TestGpioCommandParser(unittest.TestCase):
         self.assertEqual(cm.exception.code, PERMISSION_DENIED)
 
     def test_escribir_un_pin_en_salida_se_acepta(self):
-        self.assertEqual(gpio_parse_command(b"write 10 1", {10}), ("write", 10, True))
-        self.assertEqual(gpio_parse_command(b"write 10 0", {10}), ("write", 10, False))
-        self.assertEqual(gpio_parse_command(b"write 7 high", {7}), ("write", 7, True))
-        self.assertEqual(gpio_parse_command(b"write 7 low", {7}), ("write", 7, False))
+        self.assertEqual(gpio_parse_command(b"write 10 1", {10}), ("write", [10], [True]))
+        self.assertEqual(gpio_parse_command(b"write 10 0", {10}), ("write", [10], [False]))
+        self.assertEqual(gpio_parse_command(b"write 7 high", {7}), ("write", [7], [True]))
+        self.assertEqual(gpio_parse_command(b"write 7 low", {7}), ("write", [7], [False]))
 
     def test_alternar_un_pin_en_salida_se_acepta(self):
-        self.assertEqual(gpio_parse_command(b"toggle 10", {10}), ("toggle", 10, None))
+        self.assertEqual(gpio_parse_command(b"toggle 10", {10}), ("toggle", [10], None))
 
     def test_los_pines_7_a_10_se_configuran(self):
         """Los cuatro pines del caso real, uno por uno."""
         for pin in (7, 8, 9, 10):
             cmd = f"mode {pin} out".encode()
-            self.assertEqual(gpio_parse_command(cmd, set()), ("mode", pin, "out"))
+            self.assertEqual(gpio_parse_command(cmd, set()), ("mode", [pin], "out"))
 
     def test_el_limite_de_pin_es_48(self):
-        self.assertEqual(gpio_parse_command(b"mode 48 out", set()), ("mode", 48, "out"))
+        self.assertEqual(gpio_parse_command(b"mode 48 out", set()), ("mode", [48], "out"))
         for bad in (b"mode 49 out", b"mode 99 out", b"mode 255 out", b"mode 256 out"):
             with self.assertRaises(KError) as cm:
                 gpio_parse_command(bad, set())
@@ -4992,7 +5050,7 @@ class TestGpioCommandParser(unittest.TestCase):
 
     def test_un_pin_con_signo_mas_se_acepta(self):
         """`u8::from_str` admite un '+' inicial, y el kernel hereda ese rasgo."""
-        self.assertEqual(gpio_parse_command(b"mode +10 out", set()), ("mode", 10, "out"))
+        self.assertEqual(gpio_parse_command(b"mode +10 out", set()), ("mode", [10], "out"))
 
     def test_un_buffer_que_no_es_utf8_se_rechaza(self):
         with self.assertRaises(KError) as cm:
@@ -5015,6 +5073,99 @@ class TestGpioCommandParser(unittest.TestCase):
         for buf in invalidos:
             with self.assertRaises(KError):
                 gpio_parse_command(buf, {7})
+
+
+class TestGpioSelector(unittest.TestCase):
+    """Un selector nombra varios pines para que muevan juntos."""
+
+    def test_un_pin_suelto(self):
+        self.assertEqual(gpio_parse_selector("7"), [7])
+
+    def test_un_rango_inclusivo(self):
+        self.assertEqual(gpio_parse_selector("7-10"), [7, 8, 9, 10])
+
+    def test_un_rango_de_un_solo_pin(self):
+        self.assertEqual(gpio_parse_selector("5-5"), [5])
+
+    def test_una_lista_con_rangos(self):
+        self.assertEqual(gpio_parse_selector("7,9-10"), [7, 9, 10])
+
+    def test_un_rango_invertido_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_selector("10-7")
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_rango_que_pasa_de_48_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_selector("47-49")
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_componente_vacio_se_rechaza(self):
+        for bad in ("", "7,", ",7", "7,,8", "-", "7-"):
+            with self.assertRaises(KError) as cm:
+                gpio_parse_selector(bad)
+            self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_el_rango_completo_cabe_en_el_limite(self):
+        pins = gpio_parse_selector("0-48")
+        self.assertEqual(len(pins), MAX_PIN_SELECT)
+        self.assertEqual(pins[0], 0)
+        self.assertEqual(pins[-1], 48)
+
+    def test_un_nivel_por_pin_en_orden(self):
+        """`write 7-10 1001` enciende 7 y 10 y apaga 8 y 9."""
+        cmd = b"write 7-10 1001"
+        self.assertEqual(
+            gpio_parse_command(cmd, {7, 8, 9, 10}),
+            ("write", [7, 8, 9, 10], [True, False, False, True]),
+        )
+
+    def test_un_patron_con_longitud_equivocada_se_rechaza(self):
+        for bad in (b"write 7-10 100", b"write 7-10 10011", b"write 7-10 1"):
+            with self.assertRaises(KError) as cm:
+                gpio_parse_command(bad, {7, 8, 9, 10})
+            self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_un_patron_con_caracteres_que_no_son_0_o_1_se_rechaza(self):
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"write 7-10 10a1", {7, 8, 9, 10})
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
+
+    def test_el_patron_de_los_tres_pasos_del_rele(self):
+        """Los tres pasos del guion original: 0000, 1001 y 1111."""
+        outputs = {7, 8, 9, 10}
+        self.assertEqual(
+            gpio_parse_command(b"write 7-10 0000", outputs),
+            ("write", [7, 8, 9, 10], [False, False, False, False]),
+        )
+        self.assertEqual(
+            gpio_parse_command(b"write 7-10 1111", outputs),
+            ("write", [7, 8, 9, 10], [True, True, True, True]),
+        )
+
+    def test_alternar_cuatro_pines_es_un_solo_comando(self):
+        self.assertEqual(
+            gpio_parse_command(b"toggle 7-10", {7, 8, 9, 10}),
+            ("toggle", [7, 8, 9, 10], None),
+        )
+
+    def test_alternar_un_rango_con_un_pin_en_entrada_se_rechaza(self):
+        """Si un solo pin del rango no es salida, no se mueve ninguno."""
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"toggle 7-10", {7, 8, 9})
+        self.assertEqual(cm.exception.code, PERMISSION_DENIED)
+
+    def test_configurar_un_rango_es_un_solo_comando(self):
+        self.assertEqual(
+            gpio_parse_command(b"mode 7-10 out", set()),
+            ("mode", [7, 8, 9, 10], "out"),
+        )
+
+    def test_dump_solo_admite_un_pin(self):
+        self.assertEqual(gpio_parse_command(b"dump 7", set()), ("dump", [7], None))
+        with self.assertRaises(KError) as cm:
+            gpio_parse_command(b"dump 7-10", set())
+        self.assertEqual(cm.exception.code, INVALID_ARGUMENT)
 
 
 if __name__ == "__main__":

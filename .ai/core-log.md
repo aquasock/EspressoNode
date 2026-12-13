@@ -403,3 +403,35 @@ None.
 - User Test: PASS
 
 ---
+
+## 14 COMMIT Unreleased 2026-12-13T08:34:46-07:00
+
+#### Coming From:
+
+Unreleased 77092a8
+
+#### Purpose:
+
+Let one command drive several GPIO pins so they switch together, because driving four relays with four `gpio write` invocations made the contacts click in sequence instead of simultaneously.
+
+#### Outcome:
+
+The operator reported that four relay contacts on GPIO 7, 8, 9 and 10 clicked in sequence rather than together, whether the four commands were typed or looped, and the cause was measured rather than assumed: one `gpio` invocation takes 14 ms on this board and most of that is the process itself, so four invocations spread the contacts across roughly 56 ms, which at relay pull-in times of a few milliseconds is plainly audible as four events. The kernel device had no way to move more than one pin per command, and `/dev/gpio` now takes a pin selector wherever it took a single pin: one pin (`7`), an inclusive range (`7-10`), or a comma-separated list of both (`7,9-10`). A selector naming several pins takes a matching run of `0` and `1` characters instead of a single level, so `gpio write 7-10 1001` drives 7 and 10 high while 8 and 9 go low, which is the mixed middle step the two-wire relay sequence needs and the one form a single level word could never express. The switch itself is one masked register write per direction through `GPIO_OUT_W1TS` and `GPIO_OUT_W1TC`, which are write-1-to-set and write-1-to-clear masks and therefore touch only the named bits; that is why a read-modify-write of `GPIO_OUT_REG` was rejected, since the SD select on GPIO 21 and the panel's control pins share that register and other drivers write them concurrently. Pins going the same way change in a single write, and a mixed pattern costs one set write and one clear write issued back to back, which is a few instructions apart and far below a relay's pull-in time. The same selector also applies to `mode`, so `gpio mode 7-10 out` configures all four in one command, and to `toggle`, which reads the latch once and issues the whole flip as one masked write. Every pin in a selector is checked as an output before any register is written, so a range that contains a pin left in input mode is refused wholesale rather than moving the pins it can, and the app names the whole selector in the remedy. The single-pin form is unchanged and still works. Sixteen host tests were added, taking the suite to 619 of 619 from 603, covering selector parsing, range and list forms, overrun past GPIO 48, inverted ranges, empty components, pattern length and character checks, the three relay steps, and the refusal of a range holding an input-mode pin. Build PASS with the esp toolchain's cargo and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) and no new warnings; the image is 2585536 bytes at 61.64 percent of the 4 MB slot with sha256 `e4615a4735d7c728d3e4b536b5f2b53043ed476a1eb3d6fc7de838f16a65ae53`, flashed at 0x20000 with esptool 5.4.0, and a read-back of that region matched the saved image byte for byte. Verified on hardware after the fresh boot: `gpio mode 7-10 out` set the output mask to `0x00200780` in one command; `gpio write 7-10 1001` read back as 7 high, 8 low, 9 low and 10 high; `gpio toggle 7-10` flipped all four at once; the sequence 0000 then 1001 then 1111 each held its pattern; a four-pin write timed at 12 ms as one command against four invocations at 14 ms each; `gpio write 10 1` and `gpio write 10 high` still behave as before; a malformed pattern and a malformed selector are both refused with their own message; and with pin 9 left in input mode, `gpio write 7-10 1111` was refused and pins 7, 8 and 10 were confirmed still low, so no partial move occurs. The one thing not verified here is the simultaneity itself, because this bench has no logic analyzer and the evidence available to the agent is register state rather than the ear: the contacts were left configured as outputs and driven low. User Test is NOT RUN for that reason, and the operator has not yet reported the result of this build. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: fourteen of a permitted hundred entries, a four-field header, six sections in canonical order, single-paragraph prose, a one-sentence Purpose, three eligible paths, and allowed Status values.
+
+#### Next Steps:
+
+The masked write is the mechanism the operator asked for, so the next step is the operator's own: confirming by ear that the four contacts now move together, since that is the acceptance this cycle could not make itself and the only evidence that distinguishes one register write from four. With the kernel side in place, the replacement for the two-wire relay script is the operator's to write, which is the boundary they set by taking the kernel change only; the sequence it needs is now three commands, `gpio write 7-10 0000`, then after the settle `gpio write 7-10 1001`, then after the boot wait `gpio write 7-10 1111`, each of which carries its whole four-bit state in one write. Two things worth knowing before that script exists are recorded rather than solved: a `gpio` invocation still costs about 12 to 14 ms because process start dominates, so if the script needs sub-millisecond gaps between steps it will need either a verb that takes a delay or a single process issuing all three, and the board's shell rejects a long pasted line with `-c command too long` at a bound nothing has measured, which limits how much of a sequence can be sent as one line. Everything else is unchanged: the userland shell recognizes `for ... done` only when the loop is the whole command line; no application can own the display, since `lcd0` has no cell-addressed draw call and `panelterm` repaints over anything drawn directly, and the operator's choice among takeover mode, window regions and a real framebuffer remains the gate for that work; a full repaint measures 129 ms against 21 ms of wire time; `ps` reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+- kernel/src/drivers/gpio.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/gpio.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---

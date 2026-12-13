@@ -46,16 +46,16 @@ const EINVAL: isize = -22;
 /// Turns a refused command into the reason the kernel gave for refusing it.
 /// A pin in input mode is the common case and the one that used to surface as
 /// "write command failed", which named neither the pin nor the remedy.
-fn explain_failure(verb: &str, pin: u8, rc: isize) -> i32 {
+fn explain_failure(verb: &str, sel: &str, rc: isize) -> i32 {
     if rc == EPERM {
         println!(
-            "gpio: {} {} refused: pin {} is not an output -- run 'gpio mode {} out' first",
-            verb, pin, pin, pin
+            "gpio: {} {} refused: not every pin there is an output -- run 'gpio mode {} out' first",
+            verb, sel, sel
         );
     } else if rc == EINVAL {
-        println!("gpio: {} {} refused: kernel rejected the command", verb, pin);
+        println!("gpio: {} {} refused: kernel rejected the command", verb, sel);
     } else {
-        println!("gpio: {} {} failed ({})", verb, pin, rc);
+        println!("gpio: {} {} failed ({})", verb, sel, rc);
     }
     1
 }
@@ -69,13 +69,91 @@ fn parse_pin(s: &str) -> Option<u8> {
     }
 }
 
-fn push_u8(buf: &mut [u8], pos: &mut usize, v: u8) {
-    if v >= 10 {
-        buf[*pos] = b'0' + v / 10;
-        *pos += 1;
+/// Validates a pin selector and returns how many pins it names.
+///
+/// Accepted forms are one pin (`7`), an inclusive range (`7-10`), and a
+/// comma-separated list of both (`7,9-10`). The count is returned because it
+/// decides whether a level argument is a word or a run of digits: a selector
+/// naming four pins needs `1001`, not `1`.
+fn parse_selector(s: &str) -> Option<usize> {
+    // A selector longer than this cannot be a real request, and the bound keeps
+    // the command buffer below from overrunning without a length check of its
+    // own for the selector half.
+    if s.is_empty() || s.len() > 64 {
+        return None;
     }
-    buf[*pos] = b'0' + v % 10;
-    *pos += 1;
+    let mut n = 0usize;
+    for part in s.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        match part.split_once('-') {
+            Some((lo_s, hi_s)) => {
+                let lo: u8 = lo_s.parse().ok()?;
+                let hi: u8 = hi_s.parse().ok()?;
+                if lo > hi || hi > 48 {
+                    return None;
+                }
+                n += (hi - lo) as usize + 1;
+            }
+            None => {
+                let p: u8 = part.parse().ok()?;
+                if p > 48 {
+                    return None;
+                }
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// Checks a level argument against however many pins the selector named.
+fn level_is_valid(v: &str, count: usize) -> bool {
+    if count == 1 {
+        matches!(v, "0" | "1" | "low" | "high" | "false" | "true")
+    } else {
+        v.len() == count && v.bytes().all(|b| b == b'0' || b == b'1')
+    }
+}
+
+fn push_str(buf: &mut [u8], pos: &mut usize, s: &str) -> bool {
+    let b = s.as_bytes();
+    if *pos + b.len() > buf.len() {
+        return false;
+    }
+    buf[*pos..*pos + b.len()].copy_from_slice(b);
+    *pos += b.len();
+    true
+}
+
+/// Builds `verb selector [argument]` and sends it in one write.
+///
+/// One command is the whole point: four single-pin invocations are four process
+/// spawns at about 14 ms each, which is what made the relay contacts click in
+/// sequence instead of together.
+fn send_selector_cmd(verb: &str, sel: &str, extra: Option<&str>) -> isize {
+    let mut buf = [0u8; 96];
+    let mut pos = 0usize;
+    if !push_str(&mut buf, &mut pos, verb)
+        || !push_str(&mut buf, &mut pos, " ")
+        || !push_str(&mut buf, &mut pos, sel)
+    {
+        return EINVAL;
+    }
+    if let Some(e) = extra {
+        if !push_str(&mut buf, &mut pos, " ") || !push_str(&mut buf, &mut pos, e) {
+            return EINVAL;
+        }
+    }
+    match core::str::from_utf8(&buf[..pos]) {
+        Ok(s) => send_cmd(s),
+        Err(_) => EINVAL,
+    }
 }
 
 #[no_mangle]
@@ -91,78 +169,70 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         "status" => show_status(),
         "mode" => {
             if argc < 4 {
-                println!("Usage: gpio mode <pin> <in|out>");
+                println!("Usage: gpio mode <pin|range> <in|out>");
                 return 1;
             }
-            let pin_s = unsafe { arg(argv, 2) };
+            let sel = unsafe { arg(argv, 2) };
             let mode = unsafe { arg(argv, 3) };
-            let pin = match parse_pin(pin_s) {
-                Some(p) => p,
-                None => {
-                    println!("gpio: bad pin '{}' (valid: 0 to 48)", pin_s);
-                    return 1;
-                }
-            };
+            if parse_selector(sel).is_none() {
+                println!(
+                    "gpio: bad pin selector '{}' (use 7, 7-10, or 7,9-10; valid: 0 to 48)",
+                    sel
+                );
+                return 1;
+            }
             // The direction is checked here so a typo is named as a typo
             // rather than sent on and refused by the kernel.
-            let dir: &[u8] = match mode {
-                "out" | "output" => b"out",
-                "in" | "input" => b"in",
+            let dir = match mode {
+                "out" | "output" => "out",
+                "in" | "input" => "in",
                 _ => {
                     println!("gpio: bad mode '{}' (use 'in' or 'out')", mode);
                     return 1;
                 }
             };
-            let mut cmd_buf = [0u8; 24];
-            let mut pos = 0;
-            for b in b"mode " { cmd_buf[pos] = *b; pos += 1; }
-            push_u8(&mut cmd_buf, &mut pos, pin);
-            cmd_buf[pos] = b' '; pos += 1;
-            for b in dir { cmd_buf[pos] = *b; pos += 1; }
-            let cmd_str = core::str::from_utf8(&cmd_buf[..pos]).unwrap_or("");
-            let rc = send_cmd(cmd_str);
+            let rc = send_selector_cmd("mode", sel, Some(dir));
             if rc > 0 {
-                println!("gpio: pin {} configured as {}", pin, mode);
+                println!("gpio: pin {} configured as {}", sel, mode);
                 0
             } else {
-                explain_failure("mode", pin, rc)
+                explain_failure("mode", sel, rc)
             }
         }
         "write" => {
             if argc < 4 {
-                println!("Usage: gpio write <pin> <0|1>");
+                println!("Usage: gpio write <pin|range> <0|1|bits>");
                 return 1;
             }
-            let pin_s = unsafe { arg(argv, 2) };
+            let sel = unsafe { arg(argv, 2) };
             let val = unsafe { arg(argv, 3) };
-            let pin = match parse_pin(pin_s) {
-                Some(p) => p,
+            let count = match parse_selector(sel) {
+                Some(c) => c,
                 None => {
-                    println!("gpio: bad pin '{}' (valid: 0 to 48)", pin_s);
+                    println!(
+                        "gpio: bad pin selector '{}' (use 7, 7-10, or 7,9-10; valid: 0 to 48)",
+                        sel
+                    );
                     return 1;
                 }
             };
-            let level: &[u8] = match val {
-                "1" | "high" | "true" => b"1",
-                "0" | "low" | "false" => b"0",
-                _ => {
+            if !level_is_valid(val, count) {
+                if count == 1 {
                     println!("gpio: bad value '{}' (use 0 or 1)", val);
-                    return 1;
+                } else {
+                    println!(
+                        "gpio: value '{}' must be {} bits of 0/1, one per pin (e.g. 1001)",
+                        val, count
+                    );
                 }
-            };
-            let mut cmd_buf = [0u8; 24];
-            let mut pos = 0;
-            for b in b"write " { cmd_buf[pos] = *b; pos += 1; }
-            push_u8(&mut cmd_buf, &mut pos, pin);
-            cmd_buf[pos] = b' '; pos += 1;
-            for b in level { cmd_buf[pos] = *b; pos += 1; }
-            let cmd_str = core::str::from_utf8(&cmd_buf[..pos]).unwrap_or("");
-            let rc = send_cmd(cmd_str);
+                return 1;
+            }
+            let rc = send_selector_cmd("write", sel, Some(val));
             if rc > 0 {
-                println!("gpio: pin {} set to {}", pin, val);
+                println!("gpio: pin {} set to {}", sel, val);
                 0
             } else {
-                explain_failure("write", pin, rc)
+                explain_failure("write", sel, rc)
             }
         }
         "read" => {
@@ -197,39 +267,40 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         }
         "toggle" => {
             if argc < 3 {
-                println!("Usage: gpio toggle <pin>");
+                println!("Usage: gpio toggle <pin|range>");
                 return 1;
             }
-            let pin_s = unsafe { arg(argv, 2) };
-            let pin = match parse_pin(pin_s) {
-                Some(p) => p,
-                None => {
-                    println!("gpio: bad pin '{}' (valid: 0 to 48)", pin_s);
-                    return 1;
-                }
-            };
-            let mut cmd_buf = [0u8; 24];
-            let mut pos = 0;
-            for b in b"toggle " { cmd_buf[pos] = *b; pos += 1; }
-            push_u8(&mut cmd_buf, &mut pos, pin);
-            let cmd_str = core::str::from_utf8(&cmd_buf[..pos]).unwrap_or("");
-            let rc = send_cmd(cmd_str);
+            let sel = unsafe { arg(argv, 2) };
+            if parse_selector(sel).is_none() {
+                println!(
+                    "gpio: bad pin selector '{}' (use 7, 7-10, or 7,9-10; valid: 0 to 48)",
+                    sel
+                );
+                return 1;
+            }
+            // One command flips every named pin together: the kernel reads the
+            // latch once and issues the whole change as a single masked write.
+            let rc = send_selector_cmd("toggle", sel, None);
             if rc > 0 {
-                println!("gpio: pin {} toggled", pin);
+                println!("gpio: pin {} toggled", sel);
                 0
             } else {
-                explain_failure("toggle", pin, rc)
+                explain_failure("toggle", sel, rc)
             }
         }
         "help" | "--help" | "-h" => {
             println!("Usage: gpio <command> [arguments]");
             println!("Commands:");
-            println!("  mode <pin> <in|out>    Configure pin direction");
-            println!("  write <pin> <0|1>      Set pin output level");
-            println!("  toggle <pin>           Toggle pin output level");
-            println!("  status                 Show GPIO output mask registers");
-            println!("  help                   Show this help message");
+            println!("  mode <pin|range> <in|out>  Configure pin direction");
+            println!("  write <pin|range> <level>   Set pin level(s)");
+            println!("  toggle <pin|range>         Toggle pin level(s)");
+            println!("  status                     Show GPIO output mask registers");
+            println!("  help                       Show this help message");
             println!("\nValid pins on ESP32-S3: 0 to 48");
+            println!("Selector forms: 7, 7-10, 7,9-10");
+            println!("Level forms: one pin takes 0|1|low|high;");
+            println!("  several pins take one 0/1 per pin, e.g. 'write 7-10 1001'");
+            println!("Several pins move together in one masked register write.");
             0
         }
         _ => {
