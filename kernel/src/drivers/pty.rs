@@ -733,3 +733,172 @@ pub fn render() -> alloc::string::String {
     ));
     out
 }
+
+// ---------------------------------------------------------------------------
+// Attachment: a session channel delegating to a pair
+// ---------------------------------------------------------------------------
+//
+// An interactive session needs the program's stdin and stdout to be a terminal,
+// and the thing a session channel already is -- the stdio of a task -- can
+// delegate to a pair instead of to a byte ring. That is the whole trick: the
+// shell keeps the fds it always had, and the channel underneath them changes what
+// it means. Nothing in the fd table, the ELF loader or the shell had to learn
+// about ptys.
+//
+// The three entry points below are the only surface. `attach` allocates a pair and
+// returns its index; the channel stores that index and calls in.
+
+/// Allocates a pair for a session and returns its index.
+///
+/// The pair starts with nobody holding either end: `attach` marks the slave open on
+/// the session's behalf, because the session channel *is* the slave as far as the
+/// program can tell, and the master is written to and drained by the net task.
+pub fn attach() -> Option<usize> {
+    let index = alloc()?;
+    let p = pair(index)?;
+    {
+        let mut st = p.state.lock();
+        st.slave_open = true;
+    }
+    Some(index)
+}
+
+/// Releases a pair a session attached, at session end.
+///
+/// Called when the channel is destroyed rather than when a program exits: the pair
+/// belongs to the session, and a session that runs two commands in a row wants the
+/// same terminal for both.
+pub fn detach(index: usize) {
+    if let Some(p) = pair(index) {
+        {
+            let mut st = p.state.lock();
+            st.master_open = false;
+            st.slave_open = false;
+            wake(&mut st.master_readers);
+            wake(&mut st.slave_readers);
+        }
+        p.allocated.store(false, Ordering::Release);
+    }
+}
+
+/// Reads what the program typed, without waiting.
+///
+/// A session channel cannot block -- its `read` reports `WouldBlock` and the shell
+/// yields -- so the blocking `read_at` is the wrong one here. Both exist because
+/// both callers are real: a program with the slave on fd 0 must wait, and a channel
+/// polled by a shell must not.
+pub fn channel_read(index: usize, buf: &mut [u8]) -> KResult<usize> {
+    let p = pair(index).ok_or(KError::BadFd)?;
+    let mut st = p.state.lock();
+    if st.lines.is_empty() {
+        return Err(KError::WouldBlock);
+    }
+    let n = core::cmp::min(buf.len(), st.lines.len());
+    for slot in buf.iter_mut().take(n) {
+        *slot = st.lines.pop_front().unwrap_or(0);
+    }
+    Ok(n)
+}
+
+/// Writes the program's output, which lands in the master's read ring.
+///
+/// Post-processing lives in the pair, so this does not add `\r` itself; the pair
+/// already turns `\n` into `\r\n` when it is in canonical mode, which is exactly
+/// when the far end is a person's terminal.
+pub fn channel_write(index: usize, buf: &[u8]) -> KResult<usize> {
+    let p = pair(index).ok_or(KError::BadFd)?;
+    let mut st = p.state.lock();
+    let post = st.canonical;
+    let need = if post {
+        buf.iter().filter(|&&b| b == b'\n').count() + buf.len()
+    } else {
+        buf.len()
+    };
+    if st.output.len() + need > PTY_RING {
+        return Err(KError::WouldBlock);
+    }
+    for &b in buf {
+        if post && b == b'\n' {
+            st.output.push_back(b'\r');
+        }
+        st.output.push_back(b);
+    }
+    wake(&mut st.master_readers);
+    Ok(buf.len())
+}
+
+/// Feeds bytes from the wire through the discipline, as if typed.
+pub fn channel_push(index: usize, data: &[u8]) {
+    if let Some(p) = pair(index) {
+        discipline(p, data);
+    }
+}
+
+/// Drains the master's read ring, which is what the wire should carry.
+pub fn channel_drain(index: usize, out: &mut Vec<u8>) {
+    let Some(p) = pair(index) else { return };
+    let mut st = p.state.lock();
+    while let Some(b) = st.output.pop_front() {
+        if out.len() >= PTY_RING {
+            // Put it back rather than dropping it: the caller will ask again, and a
+            // dropped byte here is a character missing from somebody's terminal.
+            st.output.push_front(b);
+            break;
+        }
+        out.push(b);
+    }
+}
+
+/// True when the pair has output waiting, so a pump can avoid a pointless drain.
+pub fn channel_has_output(index: usize) -> bool {
+    match pair(index) {
+        Some(p) => !p.state.lock().output.is_empty(),
+        None => false,
+    }
+}
+
+/// Sets raw (canonical off, echo off) on an attached pair.
+pub fn channel_set_raw(index: usize, raw: bool) {
+    if let Some(p) = pair(index) {
+        let mut st = p.state.lock();
+        st.canonical = !raw;
+        st.echo = !raw;
+    }
+}
+
+/// The attached pair's geometry, so a session can report the client's size.
+pub fn channel_winsize(index: usize) -> (u16, u16) {
+    match pair(index) {
+        Some(p) => {
+            let st = p.state.lock();
+            (st.cols, st.rows)
+        }
+        None => (0, 0),
+    }
+}
+
+/// Sets an attached pair's geometry from what a client reported.
+///
+/// Separate from `TC_SETWINSIZE` because that path also raises `SIGWINCH` to the
+/// foreground group, and a client reporting its size at connect time is not a
+/// resize: waking a program to tell it the size it has always had would make the
+/// first draw of every session redraw itself.
+pub fn channel_set_winsize(index: usize, cols: u16, rows: u16) {
+    if let Some(p) = pair(index) {
+        let mut st = p.state.lock();
+        st.cols = cols;
+        st.rows = rows;
+    }
+}
+
+/// Names the group that owns an attached pair.
+///
+/// The pair needs this to deliver `ISIG` at all: a `^C` goes to whatever group owns
+/// the terminal, and a shell names it with `tcsetpgrp` after forking a job. While
+/// this was unset, `^C` at an interactive session echoed and did nothing, which
+/// looks exactly like a working terminal until you try to interrupt something.
+pub fn channel_set_pgrp(index: usize, pgid: u32) {
+    if let Some(p) = pair(index) {
+        p.fg_pgid.store(pgid, Ordering::Release);
+    }
+}

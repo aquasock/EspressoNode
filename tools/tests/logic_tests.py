@@ -4295,6 +4295,94 @@ class TestShellTerminalMode(unittest.TestCase):
         self.assertEqual(marker_occurrences, 2)
 
 
+class PtyPool(object):
+    """Espeja alloc()/attach()/detach() de pty.rs (entrada 94).
+
+    Un par pertenece a la sesion, no al programa: cuatro sesiones simultaneas, y un
+    par vuelve al pool cuando la sesion acaba. Sin eso, cuatro sesiones por arranque
+    y la quinta rechazada -- que es el mismo fallo que la entrada 90 encontro una
+    capa mas abajo.
+    """
+
+    def __init__(self, n=4):
+        self.slots = [False] * n
+
+    def attach(self):
+        for i, used in enumerate(self.slots):
+            if not used:
+                self.slots[i] = True
+                return i
+        return None
+
+    def detach(self, i):
+        self.slots[i] = False
+
+    def live(self):
+        return sum(self.slots)
+
+
+def parse_exec_size(arr):
+    """Espeja parse_exec_size(): filas en 6, columnas en 7.
+
+    El tamano viaja dentro de ExecuteCommand y no en un mensaje aparte, que es por
+    lo que la primera version respondia 0 0 con los campos delante.
+    """
+    try:
+        rows = int(arr[6] or 0)
+        cols = int(arr[7] or 0)
+    except (IndexError, TypeError, ValueError):
+        return None
+    if rows == 0 or cols == 0:
+        return None
+    return (cols, rows)
+
+
+class TestPtySessionAttachment(unittest.TestCase):
+    """Un pty adjunto a un canal de sesion (entrada 94)."""
+
+    def test_cuatro_sesiones_simultaneas(self):
+        p = PtyPool()
+        got = [p.attach() for _ in range(4)]
+        self.assertEqual(got, [0, 1, 2, 3])
+        self.assertIsNone(p.attach(), "la quinta no cabe")
+
+    def test_una_sesion_que_termina_devuelve_su_par(self):
+        p = PtyPool()
+        i = p.attach()
+        p.detach(i)
+        self.assertEqual(p.live(), 0)
+        self.assertEqual(p.attach(), 0, "el slot vuelve a estar libre")
+
+    def test_seis_sesiones_seguidas_reutilizan_el_pool(self):
+        p = PtyPool()
+        for _ in range(6):
+            i = p.attach()
+            self.assertIsNotNone(i, "ninguna sesion debe quedarse sin pty")
+            p.detach(i)
+
+    def test_sin_detach_la_quinta_falla(self):
+        """Prueba de la prueba: sin devolver el par, el pool se agota."""
+        p = PtyPool()
+        for _ in range(4):
+            p.attach()
+        self.assertIsNone(p.attach())
+
+    def test_el_tamano_viene_dentro_de_execute_command(self):
+        # [argv, in, out, err, tcflags, term, rows, cols, hpix, vpix]
+        arr = [["sh"], True, True, True, [0, 0, 0, 0], "xterm", 24, 80, 0, 0]
+        self.assertEqual(parse_exec_size(arr), (80, 24))
+
+    def test_una_geometria_ausente_no_se_inventa(self):
+        arr = [["sh"], True, True, True, None, "xterm", 0, 0, 0, 0]
+        self.assertIsNone(parse_exec_size(arr),
+                          "sin tamano el pty queda desconocido, no 80x24")
+
+    def test_el_orden_es_filas_antes_que_columnas(self):
+        """El mensaje lleva [rows, cols]; devolvemos (cols, rows) como el kernel."""
+        arr = [["sh"], True, True, True, None, "xterm", 43, 132, 0, 0]
+        self.assertEqual(parse_exec_size(arr), (132, 43))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

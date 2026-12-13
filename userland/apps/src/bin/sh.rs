@@ -105,7 +105,21 @@ fn puts(s: &[u8]) {
 #[inline(never)]
 fn putln(s: &[u8]) {
     puts(s);
-    let _ = write(1, b"\n");
+    // `\r\n` while this shell owns the terminal, `\n` otherwise.
+    //
+    // In raw mode there is no ONLCR to turn a newline into CRLF, so a bare `\n`
+    // moves down without returning to column zero and every line after the first
+    // starts where the last one ended. That is the stair-step a terminal shows when
+    // something forgets, and it appeared the moment the shell started taking the
+    // terminal over. The byte is written here rather than left to the discipline
+    // because the discipline is exactly what has been switched off.
+    unsafe {
+        if TERM_IS_TTY && TERM_PREV_ROWS_RAW {
+            let _ = write(1, b"\r\n");
+        } else {
+            let _ = write(1, b"\n");
+        }
+    }
     // A newline ends whatever the line editor was tracking. Any redraw after this
     // starts at the cursor's own row, so the count of rows the previous render
     // occupied is no longer true and must not be used to move up.
@@ -1131,6 +1145,10 @@ fn hostname(out: &mut [u8]) -> usize {
 /// shell should not have to know which it has.
 static mut TERM_IS_TTY: bool = false;
 
+/// True while this shell has the terminal in raw mode, so output must supply the
+/// carriage return the kernel would otherwise add.
+static mut TERM_PREV_ROWS_RAW: bool = false;
+
 /// Takes the terminal out of the kernel's hands while a line is being typed.
 ///
 /// Under a pty this is not an optimisation, it is a requirement: the discipline runs
@@ -1147,6 +1165,7 @@ fn terminal_take_over() {
     unsafe {
         if TERM_IS_TTY {
             let _ = set_raw(0, true);
+            TERM_PREV_ROWS_RAW = true;
         }
     }
 }
@@ -1161,6 +1180,7 @@ fn terminal_give_back() {
     unsafe {
         if TERM_IS_TTY {
             let _ = set_raw(0, false);
+            TERM_PREV_ROWS_RAW = false;
         }
     }
 }

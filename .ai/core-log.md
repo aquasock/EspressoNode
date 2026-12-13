@@ -3038,3 +3038,37 @@ The interactive shell runs on a pseudoterminal with one echo and working arrows,
 - User Test: PASS
 
 ---
+
+## 94 COMMIT Unreleased 2026-12-12T17:36:07-07:00
+
+#### Coming From:
+
+Unreleased a3d9600
+
+#### Purpose:
+
+Serve interactive sessions over Reticulum by giving an `rnsh` session a pseudoterminal and running the userland shell on it.
+
+#### Outcome:
+
+`rnsh` with no command now opens an interactive shell over the link, with a working prompt, line editing, arrows, `^C` and a window size taken from the client, which closes the loop the pty work began. The design that made it small is that the terminal belongs to the session channel and not to a task: `start_command` attaches a pair, and `SessionChannel`'s `read`, `write`, `push_input` and `take_output` reach the pair instead of their byte rings when one is attached. Nothing above the channel had to learn what a pty is -- not the fd table, not the ELF loader, not the shell -- so the feature is a delegation rather than a second kind of session. The alternative was to seed an interactive session's descriptors with a different inode, which would have put a pty-shaped branch into every consumer of a session. Four faults were found by running it, and the first three all presented as the same symptom. The shell echoed every keystroke twice, and the probe that settled it was `stty raw` typed into a live session: after that the line appeared once, which proved the plumbing worked and the shell was simply not asking for it. The reason was that `run_session` runs the kernel shell and not `/bin/sh` -- the kernel shell has its own line editor and knows nothing about termios, so it echoed on top of the discipline. Interactive `rnsh` now runs `run_userland_at("sh")`, the same shell the panel runs, and an interactive session over radio is the same shell as the local console rather than a different one that happens to be reachable. Second, `stty size` answered `0 0` because the client's geometry travels inside the `ExecuteCommand` array at indices 6 and 7 and nothing read it; `parse_exec_size` now does, and the probe reports `24 80` from what the client sent. Third, once raw mode was on, the shell's own newlines stopped being turned into CRLF, because the discipline that would have done it is exactly what raw mode switches off -- so every line stair-stepped. The shell now writes `\r\n` itself while it holds the terminal. Fourth, and the one that mattered most: `^C` at an interactive session echoed and did nothing, because the pair's foreground group was never set -- `tcsetpgrp` went to the channel, and the discipline reads the pair. `SessionChannel::set_fg_pgid` now propagates to the attached pair, which is the one place both the syscall and the ioctl funnel through, and `^C` then interrupted `sleep 5` and returned the prompt. A leak of the same shape as entry 90's was written and caught before it shipped: `detach` existed but nothing called it, so four pairs would have been allocated once each and never returned, refusing the fifth interactive session on a boot. `session::destroy` now releases the pair, and six consecutive interactive sessions were run to prove the pool recycles. Verified on hardware: an interactive session prints the userland banner and prompt, executes a command with one echo, reports the client's `24 80`, interrupts a running `sleep 5` with `^C` and returns a prompt, and six such sessions in a row all succeed. Regressions checked rather than assumed: one-shot `rnsh -- uname -a` and `-- ls /` still work and still exit 0, the serial console is unaffected, and `ptytest` and `ptytest sh` still pass. The module documentation in `rnsh.rs` claimed there was no PTY on this kernel and that stdin was discarded, both of which stopped being true, and it now describes what the server actually does and keeps only the limitation that is still real, which is that stdout and stderr are merged because a session channel has one output ring. The suite is 546 of 546 where it was 539, with seven tests for the attachment: four simultaneous sessions fit and a fifth does not, a finished session returns its pair, six sequential sessions all get one, and the size is parsed as `(cols, rows)` from indices 6 and 7 while an absent geometry stays absent rather than becoming 80x24. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2571328 bytes, 61.31 percent of the 4 MB slot, sha256 `d2a24fb58c2ff785047100387785bdbeead8b547e6f355fc13834377b546b83a`, flashed at 0x20000 and confirmed by the runs above. All of that verification was performed by the harness with the Reticulum client on this machine, because the operator stated plainly that they were not going to run a list of commands by hand, and the evidence here is the client transcripts rather than a manual pass. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 93 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and ninety-four entries against the hundred allowed.
+
+#### Next Steps:
+
+Six entries remain before the hundred-entry ceiling and the log has no defined behaviour there, which is a decision for the operator and not a thing to discover by hitting it. Work that would earn those entries: a full-screen program is now the only thing the terminal cannot do, and trying one would show whether anything else is missing; `ps` still reports the scheduler's task state and so prints `blocked` for a process that is stopped; `ptytest` has six modes and a name one letter from a package tool and has become load-bearing enough to deserve a rename; the pty pool is a fixed four and a session that leaks one refunds nothing until it is destroyed, which held for six runs but is not the same as being bounded by construction; and the `Ssh` arm still reports no geometry because connecting a channel never reads the size from the pty request, which is the same gap this cycle just closed for `rnsh` and would close the same way. Everything else is unchanged from entry 93: the twelve-entry history and the uncapped `/root/.sh_history`, the keys the escape table still omits, Tab with no completion, the panel and `BLE_KEY_READ` competing for one key queue, the uid on an allow entry reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/drivers/pty.rs
+- kernel/src/drivers/rns/rnsh.rs
+- kernel/src/session.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/sh.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

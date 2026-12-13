@@ -32,14 +32,30 @@
 //! | 0xAC06 | Error            | `[msg, fatal, data]`                     |
 //! | 0xAC07 | CommandExited    | `return_code`                            |
 //!
-//! ## What this does not do
+//! ## Interactive sessions
 //!
-//! There is no PTY on this kernel, so there is no interactive session: a
-//! `rnsh` that asks for one gets an error message rather than a dead terminal.
-//! Stdin is accepted and discarded, which is a limitation and not a policy --
-//! the command runs to completion and its output streams back. stdout and
-//! stderr are merged, because a session channel here has one output ring; a
-//! client cannot tell the two apart.
+//! A `rnsh` that asks for a command with no argv gets an interactive shell on a
+//! pseudoterminal, which is what `rnsh` without `--` means on a machine with a
+//! terminal. The terminal belongs to the session channel rather than to a task:
+//! `start_command` attaches a pair, and the channel's `read`, `write`, `push_input`
+//! and `take_output` reach the pair instead of their byte rings. Nothing above the
+//! channel -- the fd table, the ELF loader, the shell -- had to learn about ptys,
+//! which is why the feature is a delegation rather than a second session type.
+//!
+//! The shell that runs is `/bin/sh`, the same one the panel runs, and not the kernel
+//! shell: the kernel shell has its own line editor and would echo on top of the
+//! discipline, making every keystroke appear twice. It is started without a command
+//! and reads lines from the slave, so `^C`, `^Z` and the arrows all work, and the
+//! window size comes from whatever the client reported in its `ExecuteCommand`.
+//!
+//! A one-shot command still runs on the plain byte rings with no pty, because it has
+//! no terminal to need one.
+//!
+//! ## What this still does not do
+//!
+//! stdout and stderr are merged, because a session channel here has one output ring;
+//! a client cannot tell the two apart. A client that asks for a command but not a
+//! terminal gets the merged form.
 //!
 //! ## Sequence and ownership
 //!
@@ -522,7 +538,7 @@ fn dispatch(link_id: &[u8; 16], msgtype: u16, body: &[u8]) {
                     return;
                 }
             };
-            start_command(link_id, cmd);
+            start_command(link_id, cmd, parse_exec_size(body));
         }
 
         MSG_NOOP => {
@@ -532,13 +548,58 @@ fn dispatch(link_id: &[u8; 16], msgtype: u16, body: &[u8]) {
             }
         }
 
-        // Stdin, window size and anything this server does not implement. Stdin
-        // is discarded rather than refused: the command has no terminal to feed,
-        // and refusing it would make a client that pipes input fail outright.
-        MSG_STREAM_DATA | MSG_WINDOW_SIZE => {}
+        // Stdin now reaches the session. For an interactive session that is the
+        // terminal's input, and the discipline edits it; for a one-shot command the
+        // channel has no pty and `push_input` puts it on the ring where the program's
+        // stdin reads it, so a piped input works too.
+        MSG_STREAM_DATA => {
+            let body = body;
+            if body.len() > 2 {
+                let data = &body[2..];
+                if let Some(chan) = session_chan(link_id) {
+                    chan.push_input(data);
+                }
+            }
+        }
+
+        // The size the client's terminal reports. Stored on the pair so a program
+        // asking `TC_WINSIZE` gets the truth rather than zero.
+        MSG_WINDOW_SIZE => {
+            let body = body;
+            if let Ok(v) = super::msgpack::decode_exact(body) {
+                if let Some(arr) = v.as_array() {
+                    let rows = arr.first().and_then(|x| x.as_u64()).unwrap_or(0);
+                    let cols = arr.get(1).and_then(|x| x.as_u64()).unwrap_or(0);
+                    if let Some(idx) = session_pty(link_id) {
+                        crate::drivers::pty::channel_set_winsize(
+                            idx,
+                            cols.max(0) as u16,
+                            rows.max(0) as u16,
+                        );
+                    }
+                }
+            }
+        }
 
         _ => {}
     }
+}
+
+/// Terminal geometry from the command array, when the client sent one.
+///
+/// The size travels *inside* ExecuteCommand and not as a separate WindowSize
+/// message, which is why the first version of this answered zero: the fields were
+/// there and nothing read them. Layout is `[argv, pipe_stdin, pipe_stdout,
+/// pipe_stderr, tcflags, term, rows, cols, hpix, vpix]`, so the size is at 6 and 7.
+fn parse_exec_size(body: &[u8]) -> Option<(u16, u16)> {
+    let v = super::msgpack::decode_exact(body).ok()?;
+    let arr = v.as_array()?;
+    let rows = arr.get(6).and_then(|x| x.as_u64()).unwrap_or(0);
+    let cols = arr.get(7).and_then(|x| x.as_u64()).unwrap_or(0);
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some((cols as u16, rows as u16))
 }
 
 /// Element 0 of the command array, joined into one line.
@@ -568,36 +629,74 @@ fn parse_exec(body: &[u8]) -> Option<Option<String>> {
 // Running the command
 // ---------------------------------------------------------------------------
 
+/// The session channel behind a link, if the session has one yet.
+fn session_chan(link_id: &[u8; 16]) -> Option<alloc::sync::Arc<crate::session::SessionChannel>> {
+    let id = {
+        let s = SESSIONS.lock();
+        s.iter().find(|x| x.link_id == *link_id).and_then(|x| x.chan)
+    };
+    id.and_then(crate::session::get)
+}
+
+/// The pty pair attached to a link's session, when it is interactive.
+fn session_pty(link_id: &[u8; 16]) -> Option<usize> {
+    session_chan(link_id).and_then(|c| c.pty_index())
+}
+
 /// Starts the command for a session, in its own task on its own session
 /// channel. Runs outside the session lock: it spawns a task, and the task will
 /// want that lock as soon as it exits.
-fn start_command(link_id: &[u8; 16], cmd: Option<String>) {
+fn start_command(link_id: &[u8; 16], cmd: Option<String>, exec_size: Option<(u16, u16)>) {
     {
         let mut s = SESSIONS.lock();
         let Some(sess) = s.iter_mut().find(|x| x.link_id == *link_id) else { return };
         if sess.state != SessState::WaitCmd {
             return;
         }
+        // An empty command is an interactive session, which is what a pty is for.
+        // It used to be an error, because there was no terminal to serve one on; now
+        // the channel itself becomes one.
         let line = match &cmd {
-            Some(l) if !l.trim().is_empty() => l.clone(),
-            _ => {
-                queue_error(sess, "no command: this node has no PTY, so an interactive session cannot be served", true);
-                sess.state = SessState::Done;
-                return;
-            }
+            Some(l) if !l.trim().is_empty() => Some(l.clone()),
+            _ => None,
         };
-        *LAST_CMD.lock() = Some(line);
+        *LAST_CMD.lock() = line.clone();
         sess.state = SessState::Running;
         sess.task_live = true;
     }
 
     let line = match &cmd {
-        Some(l) => l.clone(),
-        None => return,
+        Some(l) if !l.trim().is_empty() => Some(l.clone()),
+        _ => None,
     };
 
     let chan = crate::session::create(crate::session::ChannelKind::Rnsh { link_id: *link_id }, None);
-    chan.set_exec(line);
+    // Interactive sessions run under a pseudoterminal, so the shell on the other end
+    // has a terminal: it can check `isatty`, put it in raw mode while it edits, and
+    // take a window size from whatever the client reported. A one-shot command does
+    // not need one and is left on the plain byte rings.
+    if line.is_none() {
+        let Some(idx) = chan.attach_pty() else {
+            let mut s = SESSIONS.lock();
+            if let Some(sess) = s.iter_mut().find(|x| x.link_id == *link_id) {
+                queue_error(sess, "no free pty: four interactive sessions are already open", true);
+                sess.state = SessState::Done;
+                sess.task_live = false;
+            }
+            crate::session::destroy(chan.id);
+            return;
+        };
+        // The client's size, if it sent one. Zero stays zero: a client that did not
+        // report a geometry gets `unknown` rather than an invented 80x24.
+        if let Some((cols, rows)) = exec_size {
+            crate::drivers::pty::channel_set_winsize(idx, cols, rows);
+        }
+    }
+    // Only a one-shot command is set. An interactive session leaves `exec` empty,
+    // which is how `command_task` tells the two apart.
+    if let Some(l) = line {
+        chan.set_exec(l);
+    }
     let tid = match crate::scheduler::spawn_blocked(
         "rnsh-cmd",
         command_task,
@@ -654,7 +753,15 @@ fn command_task(arg: usize) {
         // The account is root: the allow list gates who may ask, and a node with
         // a single account has no other identity to run as.
         Some(line) => crate::shell::run_userland_exec(&line, None, None),
-        None => 127,
+        // No command means an interactive shell reading lines from the pty.
+        //
+        // The userland shell and not `run_session`: that runs the *kernel* shell,
+        // which has its own line editor and knows nothing about termios, so it
+        // echoed on top of the discipline and every keystroke appeared twice. The
+        // panel has always run `sh` this way, and an interactive session should be
+        // the same shell as the local console rather than a different one that
+        // happens to be reachable over radio.
+        None => crate::shell::run_userland_at("sh", None, None),
     };
     note_exit_by_chan(chan_id, code);
 }

@@ -122,6 +122,16 @@ pub struct SessionChannel {
     /// Foreground process group id for TTY job control (`0` = interactive shell owns TTY).
     fg_pgid: AtomicU32,
 
+    /// Index of the pty pair this channel's stdio is attached to, or `None`.
+    ///
+    /// When set, `read` and `write` reach the pair instead of the rings, and the
+    /// program on the other side of those fds is on a terminal without knowing it.
+    /// The alternative was to seed the fd table with a different inode for
+    /// interactive sessions, which would have meant every consumer of a session --
+    /// the ELF loader, the shell, the fd table -- learning what a pty is. This way
+    /// only the channel does.
+    pty: core::sync::atomic::AtomicI32,
+
     /// Output post-processing off, for a caller sending bytes rather than text.
     ///
     /// ONLCR is right for a terminal and wrong for a file: it turns every 0x0a in
@@ -234,6 +244,9 @@ impl SessionChannel {
                 Ok(buf.len())
             }
             ChannelKind::Panel | ChannelKind::Ssh { .. } | ChannelKind::Rnsh { .. } => {
+                if let Some(idx) = self.pty_index() {
+                    return crate::drivers::pty::channel_write(idx, buf);
+                }
                 let mut ring = self.from_session.lock();
                 let mut taken = 0usize;
                 for (body, nl) in onlcr_chunks(buf) {
@@ -281,7 +294,14 @@ impl SessionChannel {
                 got
             }
             ChannelKind::Panel | ChannelKind::Ssh { .. } | ChannelKind::Rnsh { .. } => {
-                pop(&self.to_session, buf)
+                match self.pty_index() {
+                    // An attached pair is the authority on what was typed, because
+                    // the discipline has already edited it. Reading the ring here
+                    // would hand the shell raw wire bytes alongside a terminal that
+                    // claims to have delivered lines.
+                    Some(idx) => return crate::drivers::pty::channel_read(idx, buf),
+                    None => pop(&self.to_session, buf),
+                }
             }
         };
         if n == 0 {
@@ -316,6 +336,34 @@ impl SessionChannel {
 
     pub fn set_fg_pgid(&self, pgid: u32) {
         self.fg_pgid.store(pgid, Ordering::Release);
+        // An attached pair delivers signals itself, and it reads a group of its own,
+        // so the two have to be told together. Propagating from here rather than at
+        // each call site means `tcsetpgrp` -- a syscall that has no idea a pty exists
+        // -- still reaches the discipline.
+        if let Some(idx) = self.pty_index() {
+            crate::drivers::pty::channel_set_pgrp(idx, pgid);
+        }
+    }
+
+    /// Attaches a pty pair to this channel and returns its index.
+    ///
+    /// Only a session with no terminal of its own needs one, which is why this is
+    /// something the session doer asks for rather than something every channel gets
+    /// at birth: the panel and the serial console already are terminals.
+    pub fn attach_pty(&self) -> Option<usize> {
+        let index = crate::drivers::pty::attach()?;
+        self.pty.store(index as i32, Ordering::Release);
+        Some(index)
+    }
+
+    /// The attached pair, if any.
+    pub fn pty_index(&self) -> Option<usize> {
+        let v = self.pty.load(Ordering::Acquire);
+        if v < 0 {
+            None
+        } else {
+            Some(v as usize)
+        }
     }
 
     pub fn fg_pgid(&self) -> u32 {
@@ -352,6 +400,13 @@ impl SessionChannel {
         if !self.is_open() {
             return 0;
         }
+        // An attached pair takes the bytes through its discipline, which is where
+        // echoing, line editing and `ISIG` live. Handling `^C` here as well would
+        // deliver the signal twice and eat the byte the discipline wanted.
+        if let Some(idx) = self.pty_index() {
+            crate::drivers::pty::channel_push(idx, data);
+            return data.len();
+        }
         let fg = self.fg_pgid.load(Ordering::Acquire);
         if fg != 0 && data.iter().any(|&b| b == 0x03 || b == 0x1A) {
             let mut sig = 0i32;
@@ -377,6 +432,20 @@ impl SessionChannel {
 
     /// SSH drain, called from the net task: bytes this session wants on the wire.
     pub fn take_output(&self, max: usize) -> Vec<u8> {
+        // An attached pair holds the program's output and the discipline's echo, so
+        // it is drained into the ring before the ring is read. Draining on demand
+        // rather than on a timer keeps the net task's pump the only mover of bytes
+        // toward the wire, the same as every other channel.
+        if let Some(idx) = self.pty_index() {
+            let mut ring = self.from_session.lock();
+            let room = RING_CAP.saturating_sub(ring.len());
+            if room > 0 {
+                let mut tmp: Vec<u8> = Vec::new();
+                crate::drivers::pty::channel_drain(idx, &mut tmp);
+                let take = core::cmp::min(room, tmp.len());
+                ring.extend(tmp[..take].iter().copied());
+            }
+        }
         let mut ring = self.from_session.lock();
         let n = core::cmp::min(max, ring.len());
         let mut out = Vec::with_capacity(n);
@@ -450,6 +519,7 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         to_session: Mutex::new(VecDeque::new()),
         from_session: Mutex::new(VecDeque::new()),
         fg_pgid: AtomicU32::new(0),
+        pty: core::sync::atomic::AtomicI32::new(-1),
         raw: AtomicBool::new(false),
         open: AtomicBool::new(true),
         exec: Mutex::new(None),
@@ -536,6 +606,15 @@ pub fn destroy(id: SessionId) {
     let chan = SESSIONS.lock().remove(&id);
     if let Some(c) = chan {
         c.close();
+        // A pair attached to this channel goes back to the pool here and not when a
+        // program exits, because the pair belongs to the session: a session that runs
+        // a shell and then a command wants the same terminal for both. Without this
+        // the four pairs were allocated once each and never returned, so the fifth
+        // interactive session on a boot would be refused -- the same shape as the
+        // slot leak entry 90 found, in the layer above it.
+        if let Some(idx) = c.pty_index() {
+            crate::drivers::pty::detach(idx);
+        }
     }
 }
 
@@ -626,11 +705,24 @@ impl Inode for SessionConsole {
     fn ioctl(&self, cmd: u32, arg: usize) -> KResult<usize> {
         match cmd {
             Self::TC_RAW => {
+                // On an attached pair this is the discipline's canonical and echo
+                // bits, not just output post-processing: a program asking for raw
+                // wants to see keystrokes, and leaving the discipline cooking them
+                // would make the request a lie.
+                if let Some(idx) = self.chan.pty_index() {
+                    crate::drivers::pty::channel_set_raw(idx, arg != 0);
+                }
                 self.chan.raw.store(arg != 0, Ordering::Relaxed);
                 Ok(0)
             }
             Self::TC_WINSIZE => {
-                let (cols, rows) = self.chan.winsize();
+                // The pair's geometry wins when there is one, because it is what the
+                // client reported; otherwise the channel's own answer stands, which
+                // is how the panel reports the display it owns.
+                let (cols, rows) = match self.chan.pty_index() {
+                    Some(idx) => crate::drivers::pty::channel_winsize(idx),
+                    None => self.chan.winsize(),
+                };
                 Ok(((rows as usize) << 16) | cols as usize)
             }
             // A session console is a terminal, and saying so matters: `sh` asks
