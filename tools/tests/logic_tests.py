@@ -3754,6 +3754,49 @@ class TestWrappedLineRedraw(unittest.TestCase):
         self.assertEqual(rows_used(25, 24), 2, "una celda mas empieza la segunda")
 
 
+    def _box(self, clock):
+        top = "\u250c" + "\u2500" * 22 + "\u2510"
+        mid = "\u251c" + "\u2500" * 22 + "\u2524"
+        bot = "\u2514" + "\u2500" * 22 + "\u2518"
+        bar = "\u2502"
+        row = lambda t: bar + t.center(22) + bar
+        return (
+            f"{top}\n{row('ESPRESSO NODE')}\n{mid}\n{row(clock)}\n{mid}\n"
+            f"{row('Sun Dec 13 2026')}\n{bot}\n"
+        )
+
+    def test_un_repintado_combinado_cambia_solo_la_fila_del_reloj(self):
+        """Lo que hace util el salto de filas: ESC[7A y la caja en UNA escritura.
+
+        Enviados por separado, el salto ocurre antes del repintado, el anillo pierde
+        siete filas y la vista entera se desplaza: veintinueve filas parecen distintas
+        y se repintan cada segundo. Combinados, el salto y el repintado caen en una
+        sola pasada y la comparacion ve lo que de verdad cambio.
+        """
+        p = PanelRows()
+        p.feed(self._box("04:26:54"))
+        before = list(p.screen())
+        head_before = p.head
+
+        p.feed("\x1b[7A\r" + self._box("04:26:55"))
+        after = list(p.screen())
+
+        differing = [i for i in range(len(before)) if before[i] != after[i]]
+        self.assertEqual(len(differing), 1, "solo la fila del reloj debe cambiar")
+        self.assertEqual(p.head, head_before, "el repintado no debe acumular filas")
+        self.assertIn("04:26:55", after[differing[0]])
+
+    def test_el_salto_por_separado_desplaza_la_vista(self):
+        """Prueba de la prueba: sin combinar, casi todas las filas parecen cambiar."""
+        p = PanelRows()
+        p.feed(self._box("04:26:54"))
+        before = list(p.screen())
+        p.feed("\x1b[7A\r")
+        after = list(p.screen())
+        differing = [i for i in range(len(before)) if before[i] != after[i]]
+        self.assertGreater(len(differing), 1,
+                           "el salto solo, antes del repintado, mueve la vista")
+
     def test_una_linea_vacia_puede_subir_a_filas_comiteadas(self):
         """Lo que hace posible repintar: tras \\n la linea esta vacia."""
         p = PanelRows()

@@ -80,6 +80,29 @@ impl Frame {
         Frame { buf: [0; 512], len: 0 }
     }
 
+    /// Starts the frame by moving back to the box's first row.
+    ///
+    /// The escape goes *into* the buffer rather than being written ahead of it.
+    /// That is the whole point: `print!` is its own `write`, and the panel redraws
+    /// whenever new output arrives, so an escape sent separately caused a second
+    /// redraw -- one that showed the screen shifted by seven rows, because moving
+    /// the cursor up pulls those rows out of the scroll ring and back into the line
+    /// being written. Twenty-nine rows then looked different and were repainted, once
+    /// per second, which is exactly what the operator saw as "all the rows still
+    /// update". Combined, the shift and the repaint land in one redraw and the
+    /// comparison sees what actually changed.
+    fn cursor_up(&mut self, rows: usize) {
+        self.push_str("\x1b[");
+        let mut b = [b'0'; 4];
+        let n = put_num(&mut b, 0, rows as u64, 1);
+        if let Ok(t) = core::str::from_utf8(&b[..n]) {
+            self.push_str(t);
+        }
+        // `\r` is not decoration: `cursor_up` leaves the column at the row's end, so
+        // without it the first cell wraps and the box grows a row per second.
+        self.push_str("A\r");
+    }
+
     fn push_str(&mut self, s: &str) {
         let b = s.as_bytes();
         let room = self.buf.len() - self.len;
@@ -174,8 +197,12 @@ fn put_num(buf: &mut [u8], at: usize, v: u64, width: usize) -> usize {
 const BOX_ROWS: usize = 7;
 
 /// Builds one complete box and writes it as a single call.
-fn draw(clock_set: bool, tv: &timeval) {
+fn draw(clock_set: bool, tv: &timeval, first: bool) {
     let mut f = Frame::new();
+    // One write covers the reposition and the repaint, so the panel redraws once.
+    if !first {
+        f.cursor_up(BOX_ROWS);
+    }
     f.rule(TOP);
     f.row("ESPRESSO NODE");
     f.rule(MID);
@@ -260,20 +287,18 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
         }
     }
 
+    let mut first = true;
     loop {
         let mut tv = timeval { tv_sec: 0, tv_usec: 0 };
         let res = gettimeofday(&mut tv);
         // 2020-01-01.
         let clock_set = res == 0 && tv.tv_sec >= 1_577_836_800;
 
-        draw(clock_set, &tv);
+        draw(clock_set, &tv, first);
         if !watch {
             return 0;
         }
+        first = false;
         libc::sleep_ms(1000);
-        // Back to the box's first row before the next frame. The `\r` is not
-        // decoration: `cursor_up` leaves the column at the row's end, so without it
-        // the first cell wraps and the box grows a row per second.
-        print!("\x1b[{}A\r", BOX_ROWS);
     }
 }

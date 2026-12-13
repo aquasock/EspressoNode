@@ -219,3 +219,34 @@ The panel is now fast enough to be worth watching, and the next question is whet
 - User Test: PASS
 
 ---
+
+## 8 COMMIT Unreleased 2026-12-12T21:27:28-07:00
+
+#### Coming From:
+
+Unreleased e6881be
+
+#### Purpose:
+
+Make the panel redraw only the row that changed when the clock refreshes, instead of every row on the screen.
+
+#### Outcome:
+
+Row skipping had already been built in the previous cycle and it worked -- 704 rows drawn against 886 skipped at the time of measurement -- but the clock was defeating it, and the reason is worth recording because it is a shape that will recur. The program moved the cursor with one write and then painted the box with another, and the panel redraws whenever new output arrives. So each second produced two redraws, and the first of them showed the screen shifted by seven rows: moving the cursor up pulls those rows out of the scroll ring and back into the line being written, so the visible window genuinely changes content. Twenty-nine rows looked different and were repainted, then the second redraw repainted them back. The fix is not to make the redraw smarter but to stop asking for two. The escape is now written into the same buffer as the frame, so the reposition and the repaint arrive as one write and produce one redraw, and the row comparison then sees what actually changed. A model of the panel confirms the result: painting the box, then sending `ESC[7A\\r` and the box again as one stream, leaves the head unchanged and leaves exactly one row different -- the clock line -- where the same steps sent separately move the view and differ on many rows. Both cases are pinned as tests, the second so the fix cannot be undone by someone helpfully splitting the writes again. The remaining question was whether to go further and repaint cells rather than rows. Measured rather than guessed: one text row pushes 3,440 bytes, which at 40 MHz is 688 microseconds, and repainting six cells instead of twenty-four inside that row would save 516 microseconds. That is half a millisecond out of a thousand, and it would cost a new ioctl for cell-addressed output plus a second way for text to reach the panel, so rows are the right granularity and the arithmetic is recorded to save anyone re-deriving it. Verified on the serial console that the combined write still repaints in place and that `^C` still ends it; not verified on the panel itself, since its shell cannot be driven from here, so what the operator saw before -- every row updating each second -- is what the board showed and what the model says is now one row. `ptytest` still passes and the suite is 588 of 588 where it was 586, with two tests for the write structure. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2583376 bytes, 61.59 percent of the 4 MB slot, sha256 `f376d324522afcaaf2baebef1cfe24d23dedc5d3e2c1bfc237e631bddccda7bc`, flashed at 0x20000.
+
+#### Next Steps:
+
+The panel should now push one row per second rather than thirty, which `panel_rows_drawn` against `panel_rows_skipped` will show if the operator reads `ble panel` while the clock runs; that readout is the confirmation this cycle could not make itself. The general lesson worth carrying into any application that refreshes: every `write` is a redraw trigger, so output that belongs to one logical update has to arrive in one call, and a program that paints in several pieces will be slow on this console no matter how efficiently the panel draws. Two things remain adjacent: the row comparison still scans all thirty rows and takes four locks per row, so a future refinement could compare fingerprints of whole rows before locking, and the shadow assumes a single writer per console, which is true today because there is one shell per console but is not enforced anywhere. Everything else is unchanged: a full-screen program is still the only thing the terminal has never attempted; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/clock.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
