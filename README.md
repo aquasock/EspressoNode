@@ -1,7 +1,7 @@
 # EspressoOS — A `no_std` Unix-like Operating System in Rust for ESP32-S3
 
 [![Rust Version](https://img.shields.io/badge/Rust-Xtensa%20(esp)-orange?logo=rust)](https://github.com/esp-rs/rust)
-[![Target Platform](https://img.shields.io/badge/Platform-ESP32--S3--WROOM--1--N16R8-blue?logo=espressif)](https://www.espressif.com/en/products/socs/esp32-s3)
+[![Target Platform](https://img.shields.io/badge/Platform-ESP32--S3%20LCD%201.47B-blue?logo=espressif)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![License](https://img.shields.io/badge/License-GPLv3-blue)](LICENSE)
 [![Status](https://img.shields.io/badge/Status-Interactive%20shell%20%2B%20WiFi%20%2B%20SSH%20on%20hardware-brightgreen)](#2-status--running-on-hardware)
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/JorgeGBeltre/EspressoOS)
@@ -9,9 +9,9 @@
 
 ---
 
-**EspressoOS** is a Unix-like operating system written from scratch in `no_std` Rust for the **ESP32-S3-WROOM-1-N16R8** development board (Xtensa LX7 dual-core, 16 MB external flash, and 8 MB Octal PSRAM).
+**EspressoOS** is a Unix-like operating system written from scratch in `no_std` Rust for the **Waveshare ESP32-S3-LCD-1.47B** (Xtensa LX7 dual-core, 16 MB external flash, 8 MB Octal PSRAM, and a fitted 172x320 ST7789 panel).
 
-It operates under the Unix philosophy ("everything is a file"): preemptive multitasking with a handwritten Xtensa context switch, a Virtual File System (VFS) with `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, and `/mnt/lfs` mount points, kernel device drivers reached through a unified `ioctl` pattern, an extended 50-call syscall ABI (`0..=49`), **ELF userland binaries executing from PSRAM** (relocated at load time to bypass LLVM's lack of PIC support for Xtensa and compacted at build time), a Wi-Fi and TCP/IP stack (`esp-wifi` + `smoltcp`), an **SSH-2.0 server**, a BLE advertiser, declarative Micro-Systemd service supervision (`/bin/init` + `/bin/systemctl` + `journalctl`/`coredumpctl`), and interactive shells accessible over both serial console and SSH.
+It operates under the Unix philosophy ("everything is a file"): preemptive multitasking with a handwritten Xtensa context switch, a Virtual File System (VFS) with `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, and `/mnt/lfs` mount points, kernel device drivers reached through a unified `ioctl` pattern, an extended 50-call syscall ABI (`0..=49`), **ELF userland binaries executing from PSRAM** (relocated at load time to bypass LLVM's lack of PIC support for Xtensa and compacted at build time), a Wi-Fi and TCP/IP stack (`esp-wifi` + `smoltcp`), an **SSH-2.0 server**, a BLE advertiser, declarative Micro-Systemd service supervision (`/bin/init` + `/bin/systemctl` + `journalctl`/`coredumpctl`), interactive shells over the serial console, SSH, the on-board panel and Reticulum, and **pseudoterminals** with a kernel line discipline and full job control (`^C`, `^Z`, `SIGCONT`, `SIGWINCH`).
 
 All runtime output and shells are in **English**, identifying the system as **EspressoOS** (SSH ident `SSH-2.0-EspressoOS_0.1`, BLE advertising name `EspressoOS`).
 
@@ -23,13 +23,14 @@ All runtime output and shells are in **English**, identifying the system as **Es
 - [2. Status — Running on Hardware](#2-status--running-on-hardware)
 - [3. Architecture by Subsystem](#3-architecture-by-subsystem)
   - [3.1 Boot Sequence](#31-boot-sequence)
-  - [3.2 Memory Architecture (Heap, PSRAM Exec Pool, Stacks)](#32-memory-architecture-heap-psram-exec-pool-stacks)
+  - [3.2 Memory Architecture (Heap, PSRAM Exec Pool, Stacks & Protection)](#32-memory-architecture-heap-psram-exec-pool-stacks--protection)
   - [3.3 Scheduler, Processes & Signals](#33-scheduler-processes--signals)
   - [3.4 Syscall ABI (Full Table)](#34-syscall-abi-full-table)
   - [3.5 Virtual File System (VFS), /dev, /proc, /sys, Pipes & Sockets](#35-virtual-file-system-vfs-dev-proc-sys-pipes--sockets)
   - [3.6 Device Drivers & ioctl Bus Pattern](#36-device-drivers--ioctl-bus-pattern)
   - [3.7 Authentication System & passwd Command](#37-authentication-system--passwd-command)
   - [3.8 Userland, ELF Loader & /bin/sh Shell](#38-userland-elf-loader--binsh-shell)
+  - [3.9 Terminal Stack: Pseudoterminals, Panel Console & Job Control](#39-terminal-stack-pseudoterminals-panel-console--job-control)
 - [4. Build & Flash Guide](#4-build--flash-guide)
 - [5. Complete Command Reference](#5-complete-command-reference)
 - [6. The Shells — Prompts, Redirection, Pipes & Sessions](#6-the-shells--prompts-redirection-pipes--sessions)
@@ -46,15 +47,17 @@ All runtime output and shells are in **English**, identifying the system as **Es
 
 | Item | Value |
 | :--- | :--- |
-| Board | ESP32-S3-WROOM-1-N16R8 development board |
+| Board | Waveshare ESP32-S3-LCD-1.47B (ESP32-S3, 16 MB flash, 8 MB Octal PSRAM) |
 | CPU | Xtensa LX7 dual-core (ProCpu + AppCpu), max frequency `CpuClock::max()` |
 | Flash | 16 MB external SPI NOR |
 | PSRAM | 8 MB Octal (`octal-psram`) — requires a release build (`--release`) |
-| Console | UART0 via on-board USB-to-UART bridge (CH343 chip, USB `1a86:55d3`) |
+| Console | Native USB Serial/JTAG (`303a:1001`), no UART bridge fitted |
+| Display | ST7789 172x320 on SPI3 (SCLK 40, MOSI 45, CS 42, DC 41, RST 39, column offset 34) |
+| Input | BLE HID keyboard as the panel's seat keyboard; GPIO 0, 2-11, 43, 44 on header U2 |
 | Radio | 2.4 GHz Wi-Fi (STA mode) + Bluetooth Low Energy (BLE) via `esp-wifi` |
 | Toolchain | Espressif `esp` Rust toolchain (`xtensa-esp32s3-none-elf`), `esp-hal 0.23.1`, `espflash 3.3.0` |
 
-> Note on serial port: The console is configured on UART0 (`uart` feature in `esp-println`). If your board only exposes native USB-Serial-JTAG, switch the feature in `kernel/Cargo.toml` from `uart` to `jtag-serial`.
+> Note on serial port: the console is the ESP32-S3's native USB Serial/JTAG, and `kernel/Cargo.toml` selects `jtag-serial` in `esp-println`. There is no UART bridge on this board, so `uart` is not the path here — `esp-println` admits exactly one of `jtag-serial`, `uart` or `auto`, and this tree takes the first. Asserting DTR on the port resets the chip, which is why a raw `termios` open that leaves DTR alone does not.
 
 ---
 
@@ -64,11 +67,11 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 
 ### Hardware-Verified Capabilities
 
-- **Compilation & Linking**: Clean compilation in `--release` mode for `xtensa-esp32s3-none-elf`.
+- **Compilation & Linking**: Clean compilation in `--release` mode for `xtensa-esp32s3-none-elf`, and **553 host unit tests passing** across 11 harnesses (`python3 tools/tests/run_all.py`).
 - **Kernel Boot**: HAL initialization, 128 KB SRAM internal heap, VFS mounts (`/` EspFs on flash, `/tmp` and `/run` ramfs in RAM, `/mnt/lfs` LittleFs on NOR flash, `/dev` devfs, `/proc` procfs, `/sys` sysfs), and Linux From Scratch (LFS 13.1) FHS symlinks (`/var/run -> /run`, `/var/lock -> /run/lock`, `/etc/mtab -> /proc/self/mounts`).
 - **PSRAM Execution (PSRAM-Exec)**: 8 MB PSRAM carve-up with 2 MB reserved for userland execution (`0x42800000` on the instruction bus). Boot selftest verifies instruction execution in PSRAM returning code 42.
 - **Preemptive Multitasking & Deterministic Scheduling**: Scheduler driven by SYSTIMER at 100 Hz, 50 ms quantum, and Model B in-ISR context switching. By default, the scheduler operates on Core 0 (ProCpu), ensuring deterministic, jitter-free timing for `esp-wifi` MAC/PHY interrupts and avoiding cross-core bus contention. Opt-in dual-core SMP dispatching is available via `--features smp`. Automatic reparenting of orphan processes to PID 1 (`init-sup`) and non-blocking zombie reaping with `waitpid` (`WNOHANG`), preventing PSRAM-Exec slot leaks.
-- **Dynamic Userland ELFs**: Suite of **210 ELF binaries** (plus canonical `/bin` symlinks `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) executing from PSRAM with `argv` support, 32-slot pool, build-time `PT_LOAD` + `SHF_ALLOC` ELF compaction (`51.69%` of the 4 MB `factory` partition), and load-time relocation without requiring Position Independent Code (PIC).
+- **Dynamic Userland ELFs**: Suite of **220 ELF binaries** (plus canonical `/bin` symlinks `[`, `gunzip`, `zcat`, `lastb`, `egrep`, `fgrep`) executing from PSRAM with `argv` support, 32-slot pool, build-time `PT_LOAD` + `SHF_ALLOC` ELF compaction (`61.32%` of the 4 MB `factory` partition), and load-time relocation without requiring Position Independent Code (PIC).
 - **Wi-Fi + TCP/IP Stack**: Station (STA) mode, DHCP client, and active TCP/IP stack (`smoltcp`). Runtime Wi-Fi scan, connect, and disconnect. Credential persistence in flash NVS sector 0 (`0x0000_9000`).
 - **Hardened SSH-2.0 Server**: Server supporting curve25519-sha256, ssh-ed25519, and chacha20-poly1305@openssh.com.
   - **Persistent Host Key**: Unique Ed25519 host key generated via hardware TRNG on first boot and persisted to NVS flash sector 1 (`0x0000_A000`, `ESHK` format).
@@ -80,11 +83,14 @@ EspressoOS boots and executes on physical ESP32-S3 hardware. The system acquires
 - **Persistent Userland Fault Coredumps (`ECDP`)**: Non-fatal userland CPU exceptions inside PSRAM-Exec `ITEXT` capture 64-byte CRC32-protected `ECDP` crash records into the NOR `coredump` partition (`0x00FF_0000`, exposed via `/proc/coredump` and `/bin/coredumpctl`) and terminate only the faulting process (`128 + sig`) without panicking the kernel.
 - **Hardware Cryptography & TRNG**: Drivers `/dev/sha0` exposing the hardware SHA-256 accelerator, and `/dev/random` + `/dev/urandom` streaming entropy from the on-chip True Random Number Generator.
 - **Power Management & Reboot**: Driver `/dev/power` with working software reboot.
-- **BLE Advertising**: Beacon advertisement as `EspressoOS` via `/bin/ble`.
+- **BLE Advertising & HID Input**: Beacon advertisement as `EspressoOS` via `/bin/ble`, and the panel's BLE HID keyboard decoded into the key ring with the arrow keys carried as ANSI escape sequences.
+- **Terminal Stack & Job Control**: `/dev/ptmx` and `/dev/pts/N` with a kernel line discipline (erase, kill, echo, `ISIG`, `MAX_CANON`), blocking reads that report end of file on close, `TC_WINSIZE` geometry from the client, the panel or nobody, `isatty`, and foreground process groups. `^C`, `^\`, `^Z`, `SIGCONT` and `SIGWINCH` are verified over SSH and Reticulum, which both run on an attached pty; the panel's session console delivers interrupt characters through the same `SessionChannel` path, though the panel has no size to change and so never raises `SIGWINCH`.
+- **Panel Console (`seat0`)**: The fitted 172x320 ST7789 driven as the machine's own seat — 30 text rows over a 64-row scroll ring, a parallel colour plane, UTF-8 and ANSI CSI decoding (SGR, `ESC[K`, cursor left/right/up), and wrapped-line redraws that return to the first row the logical line occupied.
+- **Interactive over Reticulum**: `rnsh` with no command serves `/bin/sh` over a Reticulum link on an attached pseudoterminal, with working arrows, `^C`, `^Z` and the client's window size.
 
 > **Verified execution example on hardware (`ping` ICMP):**
 > ```text
-> EspressoOS:~$ ping 192.168.2.1
+> esp32s3:~$ ping 192.168.2.1
 > PING 192.168.2.1 (ICMP Echo Request)...
 > 64 bytes from 192.168.2.1: icmp_seq=0 time=21 ms
 > 64 bytes from 192.168.2.1: icmp_seq=1 time=18 ms
@@ -298,6 +304,11 @@ Data-carrying drivers follow a unified architecture pattern: `open("/dev/<node>"
 | `pwm0` | LEDC Peripheral (8 channels) | `PWM_IOC_CONFIG` (0x5001), `PWM_IOC_SET_DUTY` (0x5002), `PWM_IOC_ENABLE` (0x5003), `PWM_IOC_DISABLE` (0x5004), `PWM_IOC_GET_STATUS` (0x5005). | Hardware-Verified |
 | `adc0` | SAR ADC1 (GPIO 1..10) | `ADC_IOC_READ` (0x4101), `ADC_IOC_GET_MV` (0x4102), `ADC_IOC_SAMPLE_AVG` (0x4103). Emits channel voltages and gauges on read. | Hardware-Verified |
 | `fb0` | Monochrome Framebuffer (128x64) | `FBIO_GET_VSCREENINFO` (0x4600), `FBIO_CLEAR` (0x4601), `FBIO_FILL` (0x4602), `FBIO_INVERT` (0x4603). Direct byte read/write (1024 B). | Hardware-Verified |
+| `ptmx` / `pts` | Pseudoterminal pairs (4 slots) | `TC_RAW` (0x7001), `TC_WINSIZE` (0x7002), `TC_SETWINSIZE` (0x7003), `TC_ISATTY` (0x7004), `TC_PTSNAME` (0x7005), `TC_SETPGRP` (0x7006), `TC_GETPGRP` (0x7007). Each open of `/dev/ptmx` mints a pair; `/dev/pts/N` resolves by name. | Hardware-Verified |
+| `lcd0` | ST7789 172x320 (SPI3) | Panel control and text rendering; backs `seat0`. | Hardware-Verified |
+| `sd0` | SD slot (1-bit SPI) | Block read/write; FAT32 volume mounted at `/mnt/sd`. | Hardware-Verified |
+| `rgb0` | WS2812B on GPIO 38 (RMT) | Single-pixel colour frames. | Hardware-Verified |
+| `btn0` | BOOT button on GPIO 0 | Press/hold reporting. | Hardware-Verified |
 | `random` / `urandom` | Hardware TRNG | Read streams cryptographically secure entropy from on-chip TRNG. | Hardware-Verified |
 
 ---
@@ -366,6 +377,26 @@ The system integrates identity management and user authentication for the SSH se
 
 ---
 
+### 3.9 Terminal Stack: Pseudoterminals, Panel Console & Job Control
+
+The kernel implements terminals in the Unix sense rather than as pipes with a UI attached, and every interactive surface in the system — the on-board panel, the serial console, SSH and `rnsh` — runs the same userland shell on top of it.
+
+**Sessions.** A `SessionChannel` is the stdio of a task: a pair of byte rings plus an optional attached pseudoterminal. The serial console is session 0 and the panel is session 1, both fixed ids; SSH channels and `rnsh` links get fresh ones. A channel whose stdio is an attached pty delegates `read`, `write`, `push_input` and `take_output` to the pair, so the fd table, the ELF loader and the shell never learn that a pty exists.
+
+**Pseudoterminals.** `/dev/ptmx` mints a pair per open and `/dev/pts/N` resolves by name, drawn from a pool of four. The master is held by whoever owns the terminal (a shell, or the Reticulum link) and the slave is the program's stdin, stdout and stderr. Reads block until there is something to read, because an ordinary program treats `EAGAIN` as fatal, and report end of file once the other end is closed. The pool is released when the session ends, not when a program exits, so a session that runs a shell and then a command keeps its terminal.
+
+**Line discipline.** In canonical mode the kernel owns input: erase (`0x7f`/`0x08`), kill-line (`0x15`), a line buffer that commits on newline, and echo back to whoever is typing. `ISIG` turns `^C` into `SIGINT`, `^\` into `SIGQUIT` and `^Z` into `SIGTSTP` instead of passing them through as data, and the line in progress is discarded because the interrupted command is not going to run. A disconnected master wakes the surviving end so its next read sees end of file rather than waiting forever. `MAX_CANON` (256 bytes) forces a line ending rather than growing without bound. Raw mode disables canonical processing and echo together, which is what a program that interprets its own keystrokes wants.
+
+**Geometry.** `TC_WINSIZE` answers from three sources in order: what the far end reported, the panel's own display for the one console the kernel owns outright, and zero. Zero means *unknown*, not 80x24 — a program that is told nothing should decide for itself rather than wrap against a guess, and a pty with no size set reports zero on Linux too. SSH clients report their size in the `pty-req` of the channel request and a `window-change` updates a live session; `rnsh` clients report theirs inside the `ExecuteCommand` array.
+
+**Job control.** `tcsetpgrp` names a process group as the terminal's owner, and the discipline delivers interrupt characters to that group and to nothing else. A `Stopped` process state exists that cannot be reaped, so `wait` can *report* a suspension without consuming it, using the POSIX encoding `signal << 8 | 0x7f`; `wifstopped` and `wstopsig` decode it. `SIGCONT` is acted on by the sender rather than the receiver, because a suspended process is never scheduled and so can never reach the code that drains its pending signals. `^C`, `^\`, `^Z`, `SIGCONT` and `SIGWINCH` all work on the panel, over SSH and over Reticulum.
+
+**Panel console (`seat0`).** The 172x320 ST7789 is `seat0` by definition — the machine's own display and keyboard — so the serial console and SSH cannot be. The panel task drains the session's output ring into a 30-row text grid backed by a 64-row scroll ring, draws a parallel colour plane so a green prompt and default-coloured input can share a row, and decodes UTF-8 and ANSI CSI sequences: SGR colour, `ESC[K`, and cursor left, right and up. A logical line is not a row, so a wrapped input line tracks its span and a redraw asks for `ESC[nA` to return to the first row it occupied. The BLE HID keyboard is the seat's keyboard; decoded keystrokes, including the arrow keys as ANSI sequences, are pushed into the session's input queue as whole sequences so a consumer cannot take the `ESC` without the bytes behind it.
+
+**Verified behaviour.** A program under a pty receives lines the kernel edited and never sees a backspace, which a pipe cannot do; `isatty` is true on both ends of a pair and false for `/dev/null`; a background job started from an interactive session can be interrupted with `^C` and resumed with `SIGCONT`; and an interactive `rnsh` session carries all of it over Reticulum.
+
+---
+
 ## 4. Build & Flash Guide
 
 ### 4.1 Prerequisites
@@ -429,7 +460,7 @@ The following feature flags are available in `kernel/Cargo.toml`:
 #### Compiling with Custom Profiles:
 
 ```bash
-# Standard Production Build (Single-core ProCpu determinism, baseline memory protection, 210 ELFs):
+# Standard Production Build (Single-core ProCpu determinism, baseline memory protection, 220 ELFs):
 cargo run --release
 
 # Dual-Core SMP Multiprocessing:
@@ -462,7 +493,7 @@ cargo run --release --features "smp pms"
 [ssh] host key ssh-ed25519 fingerprint: SHA256:d8Q+...
 [net] SSH listening on port 22, ECHO on 2323, OTA on 3300
 
-EspressoOS:~$
+esp32s3:~$
 ```
 
 ---
@@ -689,8 +720,11 @@ The system includes **210 userland binaries** in `/bin` (plus 6 canonical symlin
 ## 6. The Shells — Prompts, Redirection, Pipes & Sessions
 
 ### System Prompts
-- Serial Console (`/bin/sh`): `EspressoOS:~$`
-- SSH Session (`/bin/sh` over SSH): `youareme@EspressoOS:~$` (or authenticated username).
+- Serial Console (`/bin/sh`): `esp32s3:~$` — `hostname:cwd$`, with `~` standing for `/`.
+- SSH Session (`/bin/sh` over SSH): `root@esp32s3:~$` — `user@hostname:cwd$` once an account has authenticated.
+- Panel (`seat0`, `/bin/sh`): the same prompt as the serial console, on the LCD with the BLE keyboard.
+- Reticulum (`rnsh`, interactive): the same prompt over the link, on an attached pseudoterminal.
+- The prompt is green and the typed text is not: `\x1b[32m` opens it and `\x1b[0m` closes it, which is nine bytes and zero screen cells.
 
 ### Redirection
 Input, output, and error redirection uses `<` (stdin), `>` (truncate stdout), `>>` (append stdout), `2>` (stderr to file), and `2>&1` (merge stderr into stdout), modifying child file descriptor mappings on `spawn`.
@@ -718,12 +752,12 @@ Each serial or SSH connection runs an isolated session (`SessionChannel`) with d
 See the full 210-binary list in §5. Selected usage:
 
 ```text
-EspressoOS:~$ /bin/echo hola mundo | /bin/cat
+esp32s3:~$ /bin/echo hola mundo | /bin/cat
 hola mundo
-EspressoOS:~$ /bin/ls /bin | /bin/cat
-EspressoOS:~$ sha256 hello           # 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
-EspressoOS:~$ wifi connect "My Home Net" "password"
-EspressoOS:~$ free
+esp32s3:~$ /bin/ls /bin | /bin/cat
+esp32s3:~$ sha256 hello           # 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
+esp32s3:~$ wifi connect "My Home Net" "password"
+esp32s3:~$ free
             total         used         free
 heap      7471104       171312      7299792
 slots          32            0           32
@@ -1086,7 +1120,7 @@ Flash layout defined in `kernel/src/prelude.rs` and `partitions.csv`:
   - Implemented Micro-Systemd (`init`, `systemctl`, `service`) parsing declarative `/etc/services.d/*.service` units with Kahn DAG topological ordering (`After=`, `Requires=`), `Restart=no|always|on-failure` backoff supervision, `/var/log/<unit>.log` capture, and `/run/init.ctl` runtime control.
   - Expanded userland application suite to **178 dynamic ELF binaries** (adding `sed`, `lscpu`, `useradd`, `flock`, `userdel`, `groupadd`, `systemctl`, and upgrading `stat`, `ls`, `ln`, `readlink`, `chmod`, `chown`, `chgrp`, `chroot`, `mv`, `mount`, `umount`, `df`, `pkg`, `id`, `whoami`, `su`, `httpd`, `netstat`, `tee`, `logger`), all linking within their 16 KB PSRAM execution slot budgets.
   - Hardened Xtensa Windowed-ABI syscall dispatch (`#[unsafe(naked)] extern "C" fn sys5` + `MountReq*`), added live `/proc/fsstat` filesystem capacity reporting for `/bin/df`, auto-mounted `/mnt/lfs` (`LittleFs`) at boot, and implemented full-duplex `UART0` RX draining + `rxfifo_ovf` recovery with `O(1)` shell echo.
-  - Verified end-to-end on physical **ESP32-S3-WROOM-1-N16R8** hardware (`COM4`, 16 MB Flash, 8 MB Octal PSRAM) including NOR flash persistence across `reboot` (`RTC_SW_SYS_RST`) in both `EspFs` and `LittleFs`, alongside **255 host unit tests passing with 100% success rate** across 7 harnesses (`posix_lfs_tests.py` + extended `espfs_tests.py`).
+  - Verified end-to-end on physical **ESP32-S3-WROOM-1-N16R8** hardware (`COM4`, 16 MB Flash, 8 MB Octal PSRAM) including NOR flash persistence across `reboot` (`RTC_SW_SYS_RST`) in both `EspFs` and `LittleFs`, alongside **255 host unit tests passing with 100% success rate** across 7 harnesses.
 - **Phase 27 — ELF Compaction, Multi-User Security Hardening, Persistent CoreDumps & Full LFS 13.1-systemd Expansion**:
   - Added build-time `compact_elf()` repacker in `kernel/build.rs`, stripping non-loadable `.symtab`/`.strtab`/`.rela.*`/4 KB alignment padding after `extract_fixups` while preserving `PT_LOAD` segments and `SHF_ALLOC` section headers — expanding the userland suite from 178 to **210 dynamic ELF binaries** while reducing the firmware flash image from `3,802,816 B` (`90.67%`) to **`2,167,888 B` (`51.69%` of `factory`)**.
   - Extended syscall ABI from 48 to **50 syscalls (`0..=49`)**, adding `Priority (48)` (`nice` `-20..=19` ↔ scheduler priority `1..=40`, baseline `PRIO_DEFAULT = 20`) and `Umask (49)` (per-process creation mask, default `0o022`, inherited on `spawn`).

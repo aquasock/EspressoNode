@@ -27,3 +27,33 @@ None.
 - User Test: N/A
 
 ---
+
+## 2 COMMIT Unreleased 2026-12-12T17:51:47-07:00
+
+#### Coming From:
+
+Unreleased bff338b
+
+#### Purpose:
+
+Correct the README where it described hardware and numbers this project no longer has, and document the terminal stack that the last several cycles built.
+
+#### Outcome:
+
+The README described a board the project stopped using. It named the ESP32-S3-WROOM-1-N16R8 in the badge, the introduction, the hardware table and the closing verification line, and it described the console as UART0 through a CH343 USB bridge with a note telling a reader to switch `esp-println` from `uart` to `jtag-serial`. The board is a Waveshare ESP32-S3-LCD-1.47B whose console is the ESP32-S3's native USB Serial/JTAG with no bridge fitted, and `kernel/Cargo.toml` selected `jtag-serial` already, so the note was instructing a reader to make a change that had been made long before. The hardware table gained the fitted 172x320 ST7789 with its SPI3 pins, the BLE keyboard as the seat's input, and the header pins U2 actually breaks out, all taken from `BRD-001`, `BRD-002` and `BRD-004` in the reference library rather than from memory. The note now states what is true, including that `esp-println` admits exactly one of `jtag-serial`, `uart` and `auto` and that asserting DTR resets the chip, which is the reason a raw `termios` open behaves differently. Three numbers were wrong and all three were measured before being changed: the userland suite is 220 ELFs and not 210, the image occupies 61.32 percent of the 4 MB factory partition and not 51.69, and the host suite is 553 tests across 11 harnesses and not 255 across seven. The two subsystems the last cycles produced had no documentation at all beyond a device-table row, so they gained one: a new section 3.9 covers sessions and channel delegation, the pseudoterminal pair and its pool, the line discipline including `ISIG` and `MAX_CANON`, the three sources `TC_WINSIZE` answers from, job control and the `Stopped` state, the panel console as `seat0` with its scroll ring and CSI handling, and what has actually been verified on hardware. The device table gained the nodes that were never listed: `ptmx` and `pts` with their seven terminal ioctls, `lcd0`, `sd0`, `rgb0` and `btn0`. The prompts in section 6 were wrong in a way a reader would notice immediately, since they were documented as `EspressoOS:~$` when the shell builds `hostname:cwd$` and prints `esp32s3:~$` or `root@esp32s3:~$`, so they were corrected and the panel and Reticulum sessions were added beside the serial and SSH ones. Two errors were found while checking the work rather than while writing it. A ToC anchor for section 3.2 had been broken since the heading gained `& Protection` and the link did not; a scan of every internal anchor found it, and the scan's first version reported five false positives because it collapsed the double hyphen GitHub produces where an em-dash was removed, which is worth recording as the reason a tool's output was checked rather than trusted. And the historical changelog was left alone deliberately: Phases 26 and 27 record 255 tests across seven harnesses and 210 ELFs at 51.69 percent, which was true when they were written, so those lines keep their numbers and the current figures live in the status section instead, where one edit had to be undone because it had put a present-day count inside a past record. One claim was narrowed rather than shipped as written: an earlier draft said `SIGWINCH` works on the panel, and the panel has no size to change and never raises it, so the sentence now says what was verified and over which transports. The suite is unchanged at 553 of 553 because no code was touched, and no image was built or flashed. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, one path in Files Modified, allowed Status values with `N/A` where no build or deployment happened, and the second entry of the new log.
+
+#### Next Steps:
+
+The README now matches the board and the terminal work, so the documentation drift that remains is in places a cycle cannot reach without approval: `.ai/core.md` still names the Arduino Nano ESP32 and the T Watch Ultra and is operator-only, and a comment in `kernel/src/drivers/uart.rs` still attributes the native-USB case to the Nano and the NORA-W106 rather than to the board in hand. The status section carries several claims older than this cycle that were not audited, including the PSRAM carve-up figures, the 128 KB SRAM heap, the syscall table and the filesystem capacities, and a future doc cycle should measure rather than re-read them. Beyond documentation the open items are unchanged: a full-screen program is the only thing the terminal has never attempted; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; history keeps twelve entries against an uncapped file; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified and should be looked at before anyone acts on them.
+
+#### Files Modified:
+
+- README.md
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: N/A
+
+---
