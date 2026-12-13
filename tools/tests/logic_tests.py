@@ -4383,6 +4383,75 @@ class TestPtySessionAttachment(unittest.TestCase):
         self.assertEqual(parse_exec_size(arr), (132, 43))
 
 
+class SshWinsize(object):
+    """Espeja el reparto de geometria del canal SSH (entrada 95).
+
+    Tres fuentes en orden: lo que el cliente reporto, la geometria propia del panel,
+    y cero. Cero significa desconocido y no puede convertirse en 80x24.
+    """
+
+    def __init__(self, client=(0, 0), panel=None):
+        self.client = client
+        self.panel = panel
+
+    def report_size(self, cols, rows):
+        """Solo un tamano real sobrescribe: un cero es "no lo se"."""
+        if cols > 0 and rows > 0:
+            self.client = (cols, rows)
+
+    def winsize(self):
+        if self.client[0] > 0 and self.client[1] > 0:
+            return self.client
+        if self.panel:
+            return self.panel
+        return (0, 0)
+
+
+class TestSshWinsize(unittest.TestCase):
+    """La geometria del terminal SSH (entrada 95)."""
+
+    def test_sin_pty_el_tamano_es_desconocido(self):
+        """Un `exec` sin pty no tiene terminal: cero, no una invencion."""
+        w = SshWinsize()
+        self.assertEqual(w.winsize(), (0, 0),
+                         "sin pty-req no hay geometria que reportar")
+
+    def test_el_tamano_del_cliente_gana(self):
+        w = SshWinsize()
+        w.report_size(132, 43)
+        self.assertEqual(w.winsize(), (132, 43))
+
+    def test_un_cero_no_borra_un_tamano_anterior(self):
+        """Una peticion sin tamano no puede deshacer la que si lo traia."""
+        w = SshWinsize()
+        w.report_size(200, 50)
+        w.report_size(0, 0)
+        self.assertEqual(w.winsize(), (200, 50))
+
+    def test_el_panel_es_el_ultimo_recurso(self):
+        w = SshWinsize(panel=(24, 30))
+        self.assertEqual(w.winsize(), (24, 30))
+
+    def test_el_cliente_gana_sobre_el_panel(self):
+        w = SshWinsize(panel=(24, 30))
+        w.report_size(132, 43)
+        self.assertEqual(w.winsize(), (132, 43))
+
+    def test_el_orden_de_stty_size_es_filas_columnas(self):
+        w = SshWinsize()
+        w.report_size(132, 43)
+        cols, rows = w.winsize()
+        self.assertEqual(f"{rows} {cols}", "43 132",
+                         "stty size imprime filas y luego columnas")
+
+    def test_un_redimensionado_se_aplica_en_vivo(self):
+        w = SshWinsize()
+        w.report_size(80, 24)
+        self.assertEqual(w.winsize(), (80, 24))
+        w.report_size(120, 40)
+        self.assertEqual(w.winsize(), (120, 40))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

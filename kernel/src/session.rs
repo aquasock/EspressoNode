@@ -132,6 +132,15 @@ pub struct SessionChannel {
     /// only the channel does.
     pty: core::sync::atomic::AtomicI32,
 
+    /// Text size the far end reported, if it reported one.
+    ///
+    /// `0` in either field means it did not, and that distinction is the same one
+    /// `TC_WINSIZE` makes: a client that never sent a `pty-req` size has an unknown
+    /// terminal, not an 80x24 one. Kept on the channel because the size arrives with
+    /// the channel request and the channel is what survives between requests.
+    client_cols: AtomicU32,
+    client_rows: AtomicU32,
+
     /// Output post-processing off, for a caller sending bytes rather than text.
     ///
     /// ONLCR is right for a terminal and wrong for a file: it turns every 0x0a in
@@ -356,6 +365,23 @@ impl SessionChannel {
         Some(index)
     }
 
+    /// Records the size the far end reported.
+    ///
+    /// Zero means "did not report", which is why a zero does not overwrite: a client
+    /// that sends a `shell` request without a preceding `pty-req` should not erase a
+    /// size it sent earlier in the same session.
+    pub fn set_client_winsize(&self, cols: u32, rows: u32) {
+        if cols > 0 && rows > 0 {
+            self.client_cols.store(cols, Ordering::Release);
+            self.client_rows.store(rows, Ordering::Release);
+        }
+        // An attached pair takes it too, since a program asking the pair is asking
+        // the same question and should get the same answer.
+        if let Some(idx) = self.pty_index() {
+            crate::drivers::pty::channel_set_winsize(idx, cols as u16, rows as u16);
+        }
+    }
+
     /// The attached pair, if any.
     pub fn pty_index(&self) -> Option<usize> {
         let v = self.pty.load(Ordering::Acquire);
@@ -373,19 +399,33 @@ impl SessionChannel {
     /// Text columns and rows this session's terminal shows, or `(0, 0)` when it
     /// has no answer.
     ///
-    /// Only the panel has a geometry the kernel actually knows, because the panel
-    /// *is* a display of fixed size: 24 columns of 7 pixels across a 172-pixel
-    /// strip, and 30 rows clear of the bezel. It is read from the display driver
-    /// rather than repeated here, so the two cannot disagree.
+    /// Three sources, in order. What the far end reported wins, because it is a fact
+    /// about the terminal a person is looking at. The panel is next, because it is
+    /// the one console whose size the kernel owns outright: 24 columns of 7 pixels
+    /// across a 172-pixel strip and 30 rows clear of the bezel, read from the display
+    /// driver rather than repeated here so the two cannot disagree.
     ///
-    /// Everything else answers zero, and that is the honest answer rather than a
-    /// default: a serial console's geometry belongs to whatever emulator is on the
-    /// other end of the cable, and an SSH client's to that client -- neither is
-    /// knowable from this side. `80x24` is what a program assumes when told
-    /// nothing, and returning it here would convert "unknown" into a wrong fact
-    /// that a caller could then wrap against. Zero means unknown so a caller can
-    /// tell the difference.
+    /// Zero is last, and it is the honest answer rather than a default. A serial
+    /// console's geometry belongs to whatever emulator is on the other end of the
+    /// cable, and an SSH client's belongs to that client until it says so --
+    /// `80x24` is what a program assumes when told nothing, and returning it here
+    /// would convert "unknown" into a wrong fact a caller could then wrap against.
+    /// Zero means unknown so a caller can tell the difference.
+    ///
+    /// An SSH client reports its size in the `pty-req` of the channel request, and a
+    /// channel that carried that number but never passed it up is what made this arm
+    /// answer zero for four cycles.
     pub fn winsize(&self) -> (u16, u16) {
+        // What the client reported wins, because it is a fact about the terminal the
+        // person is actually looking at. The panel is the one console whose geometry
+        // the kernel owns outright and is the fallback for exactly that reason; an
+        // SSH client that sent no size gets zero, which is honest, rather than 80x24,
+        // which would be a guess that a program would then wrap against.
+        let cols = self.client_cols.load(Ordering::Acquire);
+        let rows = self.client_rows.load(Ordering::Acquire);
+        if cols > 0 && rows > 0 {
+            return (cols as u16, rows as u16);
+        }
         match self.kind {
             ChannelKind::Panel => (
                 crate::drivers::st7789::GRID_COLS as u16,
@@ -520,6 +560,8 @@ pub fn create(kind: ChannelKind, user: Option<String>) -> Arc<SessionChannel> {
         from_session: Mutex::new(VecDeque::new()),
         fg_pgid: AtomicU32::new(0),
         pty: core::sync::atomic::AtomicI32::new(-1),
+        client_cols: AtomicU32::new(0),
+        client_rows: AtomicU32::new(0),
         raw: AtomicBool::new(false),
         open: AtomicBool::new(true),
         exec: Mutex::new(None),

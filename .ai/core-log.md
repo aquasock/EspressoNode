@@ -3072,3 +3072,36 @@ Six entries remain before the hundred-entry ceiling and the log has no defined b
 - User Test: PASS
 
 ---
+
+## 95 COMMIT Unreleased 2026-12-12T17:42:16-07:00
+
+#### Coming From:
+
+Unreleased f8b82b6
+
+#### Purpose:
+
+Make an SSH session report the terminal size its client asked for, which the `Ssh` arm had been answering zero to since the geometry work began.
+
+#### Outcome:
+
+An SSH session now reports the size the client sent, and a resize reaches the program while it runs. The fault was a gap between two working halves rather than a mistake in either: the `pty-req` parser had read columns and rows out of the request into the `Channel` since the server was written, and `TC_WINSIZE` had answered honestly since entry 88, and nothing joined them -- `SessionChannel::winsize()` matched on the panel and returned zero for every other kind. The size is now recorded on the session channel when the shell starts, carried from the `Channel` that parsed it, and `winsize()` answers from the client first, the panel second, and zero last. The panel keeps its place because it is still the one console whose geometry the kernel owns outright; the client wins because its size is a fact about the screen a person is looking at. Recording the size on the channel rather than only at shell start means an `exec` also gets it, since a program started by one may still ask how wide it is. `window-change` was handled for the first time as well: it had been in neither the parser nor the dispatcher, so a client that resized got nothing, and the session now takes the new geometry live. Testing it required provisioning, which is state on the board and is recorded here rather than done quietly: SSH password login is disabled and there was no account, so `/etc/authorized_keys` was written from the serial console with this machine's public key. With that, four things were verified against real clients. An SSH `exec` with no pty reports `0 0`, which is the honest answer and was not true before. An interactive `ssh -tt` reports the size the client's terminal had, checked at 43x132, 24x80 and 50x200 because three values that differ catch an off-by-transposition that one would not. A resize mid-session moves a live session from `24 80` to `40 120`, which is `window-change` reaching a running shell. And an interactive SSH session runs the userland shell with a `root@esp32s3` prompt, which is the entry-93 path still working. Testing also found a fabrication worth removing: `Channel::new` defaulted `pty_cols` and `pty_rows` to 80 and 24, so an `exec` with no pty claimed a geometry nobody sent -- the exact thing the `TC_WINSIZE` design rejected, sitting one layer away in a default. Both now start at zero, and an `exec` reports `0 0` because a client that asked for no terminal has no terminal to describe. Regressions checked rather than assumed: one-shot `rnsh -- uname -a`, interactive `rnsh`, `ptytest` and `ptytest sh` all still pass, and the serial console is untouched. Two documentation corrections belong with the change: the `winsize()` comment still said only the panel had a geometry and that everything else answers zero, and it now names the three sources in order and says that a channel carrying a number it never passed up is what made this arm wrong; the `rnsh` module docs, corrected in entry 94, were left alone. The suite is 553 of 553 where it was 546, with seven tests for the size rules: no pty means unknown rather than 80x24, the client's number wins, a zero-size request does not erase a size sent earlier, the panel is the fallback and loses to the client, `stty size` prints rows before columns, and a resize applies live. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2572000 bytes, 61.32 percent of the 4 MB slot, sha256 `923415c3167d75fbba9db605fe3e8330b679d840df1ce389a0f82209ad14b39f`, flashed at 0x20000 and confirmed by the four client checks above after the final rebuild. All verification was performed by the harness against real SSH clients on this machine. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged and entries 1 to 94 are untouched, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, eligible repository-relative paths only in Files Modified, allowed Status values, and ninety-five entries against the hundred allowed.
+
+#### Next Steps:
+
+Five entries remain before the ceiling and the log still has no defined behaviour there, which is the operator's decision and the most pressing item on this list. Beyond it: the SSH server now has three sizes to reconcile and no way to report them, so `stty` on an SSH session names the geometry but nothing surfaces which source answered, and a debug line in the boot log or a `TC_WINSIZE` variant that names its source would make a future regression one readout instead of a client test. The pty pool is a fixed four, which held for six interactive `rnsh` sessions and is not bounded by construction. `ptytest` has six modes and a name one letter from a package tool. A full-screen program is still the only thing the terminal cannot attempt, and trying one would show whether anything else is missing. `ps` reports the scheduler's task state, so a stopped process reads `blocked`. And the log should say what happens at a hundred before it is reached rather than after. Everything else is unchanged from entry 94: the twelve-entry history and the uncapped `/root/.sh_history`, the keys the escape table still omits, Tab with no completion, the panel and `BLE_KEY_READ` competing for one key queue, the uid on an allow entry reported but not enforced, the BLE and ATT counters reachable only by ioctl, the panel banner asserting `ready` as literal text, an unbounded RMT `wait`, the unexplained `IllegalInstruction` dump from entry 76, the shell startup line duplicating the banner, the Reticulum shell's two open questions, the SSH reconnect floor, the espfs corruption from entry 59, the compiled credential in history at `a5d0161`, the missing bounds assertion on `PEER_KEY_LEN`, the LEDC backlight parked behind the panel's claim on GPIO 46, the unreproduced watchdog reset after flashing, and where a sixth NVS record goes.
+
+#### Files Modified:
+
+- kernel/src/drivers/ssh/channel.rs
+- kernel/src/drivers/ssh/mod.rs
+- kernel/src/session.rs
+- tools/tests/logic_tests.py
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

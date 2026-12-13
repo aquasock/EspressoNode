@@ -994,6 +994,36 @@ impl Connection {
             let cols = r.get_u32()?;
             let rows = r.get_u32()?;
             (cols, rows)
+        } else if req_type == b"window-change" {
+            // A resize on a live session. The four fields are columns, rows and the
+            // pixel dimensions, which this kernel has no use for; the size is applied
+            // to the session directly below rather than going through `on_request`,
+            // because the session already exists by the time a client resizes.
+            let cols = r.get_u32()?;
+            let rows = r.get_u32()?;
+            if let Some(ch) = self.channel.as_mut() {
+                ch.pty_cols = cols;
+                ch.pty_rows = rows;
+            }
+            // Through the channel's shell, which is where the session is reachable
+            // from here. A resize with no shell running is not an error: a client may
+            // resize before it asks for one, and `pty_cols` above has already recorded
+            // it for whenever the shell does start.
+            if let Some(ch) = self.channel.as_mut() {
+                if let Some(shell) = ch.session_chan() {
+                    shell.set_client_winsize(cols, rows);
+                }
+            }
+            if want_reply {
+                // SSH expects no reply to window-change; a client that asked for one
+                // gets a success anyway rather than a hang.
+                let mut w = crate::drivers::ssh::proto::Writer::new();
+                w.put_u8(crate::drivers::ssh::proto::SSH_MSG_CHANNEL_SUCCESS)
+                    .put_u32(self.channel.as_ref().map(|c| c.remote_id).unwrap_or(0));
+                let p = w.into_bytes();
+                self.send_packet(&p)?;
+            }
+            return Ok(());
         } else if req_type == b"exec" {
             if let Ok(cmd) = r.get_string() {
                 exec_cmd = Some(cmd.to_vec());

@@ -34,8 +34,8 @@ impl SessionShell {
     /// a table conjured by `or_insert_with(new_process_table)`, hardcoded to
     /// /dev/console. That function is gone and the race now yields BadFd, so the order
     /// is still required but no longer has a silently wrong answer.
-    pub fn start(channel_id: u32, user: &str) -> KResult<SessionShell> {
-        Self::spawn(channel_id, user, None)
+    pub fn start(channel_id: u32, user: &str, cols: u32, rows: u32) -> KResult<SessionShell> {
+        Self::spawn(channel_id, user, None, cols, rows)
     }
 
     /// Starts a session that runs one command instead of a terminal.
@@ -44,19 +44,39 @@ impl SessionShell {
     /// output, not for a terminal. Sharing `spawn` keeps every guarantee the
     /// interactive path has -- the account's identity, the home directory, the
     /// seeded fd table -- and changes only which program mode runs.
-    pub fn start_exec(channel_id: u32, user: &str, cmd: &[u8]) -> KResult<SessionShell> {
+    pub fn start_exec(
+        channel_id: u32,
+        user: &str,
+        cmd: &[u8],
+        cols: u32,
+        rows: u32,
+    ) -> KResult<SessionShell> {
         // The command arrives as packet bytes. A command line that is not valid
         // UTF-8 cannot be represented as one here, and silently mangling it would
         // run something the client did not ask for, so it is refused instead.
         let cmd = core::str::from_utf8(cmd).map_err(|_| KError::InvalidArgument)?;
-        Self::spawn(channel_id, user, Some(cmd))
+        Self::spawn(channel_id, user, Some(cmd), cols, rows)
     }
 
-    fn spawn(channel_id: u32, user: &str, exec: Option<&str>) -> KResult<SessionShell> {
+    fn spawn(
+        channel_id: u32,
+        user: &str,
+        exec: Option<&str>,
+        cols: u32,
+        rows: u32,
+    ) -> KResult<SessionShell> {
         let chan = session::create(
             ChannelKind::Ssh { channel_id },
             Some(String::from(user)),
         );
+        // The size from the client's `pty-req`, recorded before the task is unblocked
+        // so the shell cannot ask before the answer is there. Recorded even for an
+        // `exec`, because a program started by one may still ask how wide it is.
+        //
+        // This is the gap the `Ssh` arm of `winsize()` had: the size was parsed out
+        // of the request and stored on the `Channel`, and nothing ever carried it the
+        // last step to the session the program actually talks to.
+        chan.set_client_winsize(cols, rows);
         // Recorded before the task is unblocked below, so the task cannot start
         // without seeing it.
         if let Some(c) = exec {
@@ -174,11 +194,25 @@ impl Channel {
             peer_max_packet,
             recv_window: INITIAL_WINDOW,
             shell_started: false,
-            pty_cols: 80,
-            pty_rows: 24,
+            // Zero until a `pty-req` says otherwise, which means "no terminal size
+            // known" and not "80x24". A client that runs a command without asking for
+            // a pty has no terminal to describe, and answering 80x24 made every such
+            // session lie about a geometry nobody sent -- the same fabrication the
+            // `TC_WINSIZE` design rejected, sitting in the default an arm away from it.
+            pty_cols: 0,
+            pty_rows: 0,
             shell: None,
             sftp: None,
         }
+    }
+
+    /// The session channel behind this SSH channel, when a shell or command is
+    /// running on it.
+    ///
+    /// Exposed so a resize can reach the terminal without the SSH layer holding a
+    /// second reference to the session or knowing how a pty is attached.
+    pub fn session_chan(&self) -> Option<Arc<SessionChannel>> {
+        self.shell.as_ref().map(|s| s.chan.clone())
     }
 
     pub fn on_request(
@@ -196,7 +230,7 @@ impl Channel {
                 self.pty_rows = rows;
                 true
             }
-            b"shell" => match SessionShell::start(self.local_id, user) {
+            b"shell" => match SessionShell::start(self.local_id, user, self.pty_cols, self.pty_rows) {
                 Ok(s) => {
                     self.shell = Some(s);
                     self.shell_started = true;
@@ -211,7 +245,13 @@ impl Channel {
                     Some(c) => c,
                     None => return false,
                 };
-                match SessionShell::start_exec(self.local_id, user, c) {
+                match SessionShell::start_exec(
+                    self.local_id,
+                    user,
+                    c,
+                    self.pty_cols,
+                    self.pty_rows,
+                ) {
                     Ok(s) => {
                         self.shell = Some(s);
                         self.shell_started = true;
