@@ -250,3 +250,33 @@ The panel should now push one row per second rather than thirty, which `panel_ro
 - User Test: NOT RUN
 
 ---
+
+## 9 COMMIT Unreleased 2026-12-12T22:12:45-07:00
+
+#### Coming From:
+
+Unreleased 884ca61
+
+#### Purpose:
+
+Record the operator's acceptance of the panel behaviour that entry 8 could not confirm, and close the row-skipping question it left open.
+
+#### Outcome:
+
+Entry 8 is superseded in one respect only: it recorded `User Test: NOT RUN` because the panel's shell cannot be driven from this side, and the operator has since reported that the result is accepted. Nothing else in that entry is affected and no code was touched, so this entry carries the acceptance and leaves the rest of the record as written. The substance is that the previous cycle's claim holds on the hardware -- a `clock --watch` frame now updates one row per second rather than all thirty, which is what the combined single-write change was for. The mechanism it depended on is worth restating because it is the reusable part: every `write` to a console is a redraw trigger, so output belonging to one logical update has to arrive in one call, or the panel performs an intermediate redraw that shows the screen shifted and repaints rows that are about to be repainted again. The row counters, `panel_rows_drawn` and `panel_rows_skipped`, remain the way to check this on any future application without watching the glass. Build and Deployment are `N/A` here rather than repeated from the superseded entry, because no build or flash happened in this cycle; restating them would claim an action that did not occur. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, `None` for Files Modified since only project-control metadata changed, and allowed Status values with `N/A` where a stage did not apply.
+
+#### Next Steps:
+
+With the clock accepted, the panel is at a state worth consolidating rather than extending: text refreshes one row at a time, the clock runs at 40 MHz, `^C` interrupts, and `lcd spi` can step the rate without a reflash. The next substantial item is unchanged and is the only thing the terminal has never attempted -- a full-screen program, which the row-skipping shadow would support if the single-writer assumption it rests on were made explicit. Alongside that: `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
