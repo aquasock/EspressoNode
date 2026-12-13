@@ -424,14 +424,34 @@ fn shell_entry(arg: usize) {
 /// to keep, and it means a program that asks for more rows than it owns gets the
 /// rows it owns rather than an error.
 fn cursor_up(n: usize, cur: &mut Line, curfg: &mut LineFg) {
-    for _ in 0..n {
-        if SPAN.load(Ordering::Relaxed) <= 1 {
+    for i in 0..n {
+        if HEAD.load(Ordering::Relaxed) == 0 {
             break;
         }
+        // Two reasons a step can be refused, and they are different questions.
+        //
+        // Inside the logical line, `SPAN` is the bound: up past its first row would
+        // be leaving the line, and the count is what stops a stray escape from
+        // eating scrollback.
+        //
+        // Once `SPAN` has reached 1, the step is leaving the line for a row that is
+        // already committed. That stays refused while the current line holds text,
+        // because it is then indistinguishable from the stray escape above. It is
+        // allowed when the line is empty, because then it is a program repositioning
+        // to repaint rows it wrote earlier -- the only way a terminal has to go back
+        // up, and therefore the only way a refreshing display can exist without
+        // owning the screen.
+        //
+        // `i == 0` is what keeps this to one decision: after the first step into the
+        // committed rows the cursor is on one, and every further step is the same
+        // operation, so the blank-line test would be asking about a line that is no
+        // longer the concern.
+        let span = SPAN.load(Ordering::Relaxed);
+        if span <= 1 && i == 0 && CUR_COL.load(Ordering::Relaxed) != 0 {
+            break;
+        }
+
         let h = HEAD.load(Ordering::Relaxed) as usize;
-        if h == 0 {
-            break;
-        }
         let idx = (h - 1) % SCROLL_ROWS;
         {
             let s = SCROLL.lock();
@@ -442,7 +462,9 @@ fn cursor_up(n: usize, cur: &mut Line, curfg: &mut LineFg) {
             *curfg = s[idx];
         }
         HEAD.store((h - 1) as u32, Ordering::Relaxed);
-        SPAN.fetch_sub(1, Ordering::Relaxed);
+        if span > 1 {
+            SPAN.fetch_sub(1, Ordering::Relaxed);
+        }
         // The restored row is full, and a terminal would leave the cursor at its
         // end: a `\r` then takes it to column zero, and text with no `\r` wraps
         // again, which is what writing past the end of a full row does anywhere.

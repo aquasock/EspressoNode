@@ -3432,14 +3432,21 @@ class PanelRows(object):
         self.col = 0
 
     def cursor_up(self, n=1):
-        """Espeja cursor_up(): descomitea filas, acotado por el span."""
-        for _ in range(n):
-            if self.span <= 1 or self.head == 0:
+        """Espeja cursor_up() con la regla relajada (entrada 6).
+
+        Dentro de la linea manda el span. Fuera de ella solo se permite si la
+        linea actual esta vacia, que es el caso al empezar un repintado.
+        """
+        for i in range(n):
+            if self.head == 0:
+                break
+            if self.span <= 1 and i == 0 and self.col != 0:
                 break
             idx = (self.head - 1) % len(self.ring)
             self.cur = list(self.ring[idx])
             self.head -= 1
-            self.span -= 1
+            if self.span > 1:
+                self.span -= 1
             self.col = self.cols
             self.rows_up += 1
 
@@ -3700,13 +3707,30 @@ class TestWrappedLineRedraw(unittest.TestCase):
         ed.redraw("x" * 13)
         self.assertEqual(ed.panel.head, base, "y el backspace debe deshacerlo")
 
-    def test_el_cursor_arriba_no_come_historial(self):
-        """Un ESC [ A de mas no puede comerse el scrollback."""
+    def test_el_cursor_arriba_sobre_linea_vacia_si_se_mueve(self):
+        """Regla relajada (entrada 6): sin texto en la linea, subir es legal.
+
+        Antes esto no se movia. Se cambio a proposito para que un programa pueda
+        repintar filas ya escritas, que es como funciona cualquier display que se
+        refresca. La proteccion que importa -- que un escape perdido no se coma el
+        scrollback -- la cubre el test siguiente, sobre una linea CON texto.
+        """
         p = PanelRows()
         p.feed("linea uno\nlinea dos\n")
         head0 = p.head
-        p.feed("\x1b[99A")  # span es 1 aqui: no hay fila propia que descomitear
-        self.assertEqual(p.head, head0, "el span acota el cursor arriba")
+        p.feed("\x1b[99A")  # linea vacia: el movimiento esta permitido
+        self.assertEqual(p.head, 0, "baja hasta el principio del anillo")
+        self.assertGreater(p.rows_up, 0)
+
+    def test_el_cursor_arriba_con_texto_no_come_historial(self):
+        """Lo que la regla relajada NO permite: salir de una linea con contenido."""
+        p = PanelRows()
+        p.feed("linea uno\n")
+        p.feed("texto a medio escribir")
+        head0 = p.head
+        p.feed("\x1b[99A")
+        self.assertEqual(p.head, head0,
+                         "con texto en la linea, el escape no puede comer scrollback")
         self.assertEqual(p.rows_up, 0)
 
     def test_el_span_acota_aunque_haya_envuelto(self):
@@ -3728,6 +3752,75 @@ class TestWrappedLineRedraw(unittest.TestCase):
             self.assertEqual(rows_used(cells, 24), expect, f"cells={cells}")
         self.assertEqual(rows_used(24, 24), 1, "exactamente el ancho es una fila")
         self.assertEqual(rows_used(25, 24), 2, "una celda mas empieza la segunda")
+
+
+    def test_una_linea_vacia_puede_subir_a_filas_comiteadas(self):
+        """Lo que hace posible repintar: tras \\n la linea esta vacia."""
+        p = PanelRows()
+        p.feed("a\nb\nc\nd\ne\n")
+        head_tras = p.head
+        self.assertEqual(p.span, 1, "cada \\n reinicia el span")
+        self.assertEqual(p.col, 0, "la linea esta vacia")
+        p.cursor_up(5)
+        self.assertEqual(p.head, head_tras - 5,
+                         "cinco filas arriba sobre filas ya comiteadas")
+        self.assertEqual(p.rows_up, 5)
+
+    def test_con_texto_en_la_linea_no_se_puede_salir_de_ella(self):
+        """La proteccion contra un escape perdido sigue en pie."""
+        p = PanelRows()
+        p.feed("texto")
+        head_antes = p.head
+        p.cursor_up(5)
+        self.assertEqual(p.head, head_antes, "sin \\n el cursor no sale de la linea")
+
+    def test_una_sola_fila_arriba_con_texto_tampoco(self):
+        p = PanelRows()
+        p.feed("abc")
+        antes = p.head
+        p.cursor_up(1)
+        self.assertEqual(p.head, antes)
+
+    def test_el_primer_paso_es_el_condicional_y_los_demas_no(self):
+        """Tras entrar en las filas comiteadas, seguir subiendo es la misma operacion."""
+        p = PanelRows()
+        p.feed("a\nb\nc\n")
+        p.cursor_up(2)
+        self.assertEqual(p.rows_up, 2, "el segundo paso no vuelve a preguntar")
+
+    def test_no_se_sube_mas_alla_del_anillo(self):
+        p = PanelRows()
+        p.feed("a\n")
+        p.cursor_up(10)
+        self.assertEqual(p.head, 0, "HEAD no puede bajar de cero")
+        self.assertEqual(p.rows_up, 1)
+
+    def test_repintar_siete_filas_devuelve_el_mismo_head(self):
+        """El caso del reloj: pintar 7 filas, subir 7, volver a columna 0, pintar.
+
+        El `\r` es obligatorio. `cursor_up` deja el cursor al final de la fila, como
+        un terminal de verdad, asi que sin el la primera celda del repintado envuelve
+        y anade una fila -- un repintado que crece una fila por segundo. La app manda
+        `ESC[7A\r` junto y por eso no le pasa.
+        """
+        p = PanelRows()
+        base = p.head
+        for _ in range(3):
+            p.feed("1\n2\n3\n4\n5\n6\n7\n")
+            p.cursor_up(7)
+            p.feed("\r")
+        self.assertEqual(p.head, base,
+                         "tres repintados no deben acumular filas")
+        self.assertEqual(p.rows_up, 21, "7 por repintado")
+
+    def test_sin_el_retorno_de_carro_el_repintado_crece(self):
+        """Prueba de la prueba: olvidar el `\r` hace que la caja se arrastre."""
+        p = PanelRows()
+        for _ in range(3):
+            p.feed("1\n2\n3\n4\n5\n6\n7\n")
+            p.cursor_up(7)
+        self.assertGreater(p.head, 0,
+                           "sin \\r cada repintado deja filas de mas")
 
 
 class TestVisibleWindow(unittest.TestCase):

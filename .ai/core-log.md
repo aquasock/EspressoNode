@@ -151,3 +151,35 @@ The clock is deliberately the smallest thing that could work, so the next questi
 - User Test: PASS
 
 ---
+
+## 6 COMMIT Unreleased 2026-12-12T20:41:30-07:00
+
+#### Coming From:
+
+Unreleased e79abdb
+
+#### Purpose:
+
+Let a program repaint rows it has already printed, so the clock can refresh once a second in place instead of being a one-shot timestamp.
+
+#### Outcome:
+
+`/bin/clock --watch` repaints the same five-row box every second until interrupted, and the panel gained the one behaviour that makes repainting possible. The mechanism is `cursor_up` on the panel. Its bound was `SPAN`, the row count of the logical line being edited, which resets to one at every newline -- so after a five-line box the escape that a refreshing program emits could never step back into the rows it had written, and the repaint would have appended and scrolled. The rule now allows a step past the line's own rows when the current line is empty, which is exactly the case at the top of a redraw, and keeps refusing it when the line holds text, which is the case a stray escape would arrive in. Only the first such step is conditional, because once it is taken the cursor really is on a committed row and every further step is the same operation. This is not a full-screen mode: the box is seven rows of ordinary scrollback that happen to be rewritten, and printing past it scrolls it away like anything else. Exiting needed no work at all, which is worth recording because it is the part that looked like it would be hard: `^C` already becomes `SIGINT` to the terminal's foreground group on every console, and the program installs no handler, so the kernel ends it. Verified before writing any of it -- `sleep 30` was interrupted on the serial console and returned a prompt in under a second, and `sleep_ms` busy-yields through `uptime_ms`, a syscall, so a looping process traps often enough for the signal to be delivered. The loop itself is draw, `sleep_ms(1000)`, `ESC[7A` and `\r`, repeat. On hardware the serial console showed four cursor-up escapes and five distinct advancing timestamps, and SSH showed the box repainting from `03:41:21` to `03:41:22`. The model tests caught a defect in my own second attempt that the hardware would have shown only as a slowly growing display: `cursor_up` leaves the column at the end of the row, exactly as a terminal does, so the carriage return is not decoration -- without it the first cell of each repaint wraps and adds a row, and the box grows by one row per second. The escape is sent as `ESC[7A\\r` together and there is now a test asserting that omitting the `\\r` makes the repaint accumulate rows, so the trap cannot be reintroduced silently. One test that encoded the old invariant was rewritten rather than deleted: an escape on a blank line used to be refused and is now permitted, so that test now asserts the permission and a new one asserts the protection that still holds, that an escape cannot leave a line containing text. Not verified: the panel itself, because its shell cannot be driven remotely and there is no way to type into it from here. The kernel side is exercised by the model and the same bytes are proven on three other consoles, but seeing the box repaint on the glass is an argument rather than a sighting and the operator has not reported one. The suite is 578 of 578 where it was 570, with eight new tests: a blank line can step into committed rows, a line holding text cannot, one step past the line is allowed and further steps are unconditional, the ring start is never crossed, three seven-row repaints return to the same head, and the same cycle without the carriage return grows. The application compacts to 8452 bytes, well inside the 32 KB slot. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2581536 bytes, 61.55 percent of the 4 MB slot, sha256 `7a025a98cc05a87f63885545246c0fa62317416e75074b2fd1582d3834e6653e`, flashed at 0x20000 and confirmed by the serial and SSH runs above. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, three paths in Files Modified, allowed Status values, and the sixth entry of the new log.
+
+#### Next Steps:
+
+The panel has still not been seen repainting, and that is the one thing this cycle leaves open; the next opportunity to load a program there should run `/bin/clock --watch` and confirm the box updates rather than scrolling. Two things follow from the mechanism once it is confirmed. The relaxation is bounded by `SCROLL_ROWS` and by the ring start, but it is a real weakening of the invariant that a stray escape cannot reach scrollback, and a program that emits `ESC[nA` on an empty line with no intention of repainting will now move the cursor; if that ever bites, the tighter rule is to allow the step only for a counted number of rows matching what the program printed, which would need the panel to remember a second span. And a `clock --watch` that repaints every second is the cheapest possible test bed for anything that redraws on a timer, including whether the panel's redraw rate can keep up with a one-second refresh on a display that shares its task with the BLE stack. Everything else is unchanged: a full-screen program is still the only thing the terminal has never attempted; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+- kernel/src/drivers/panelterm.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/clock.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: NOT RUN
+
+---
