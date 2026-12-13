@@ -183,3 +183,39 @@ The panel has still not been seen repainting, and that is the one thing this cyc
 - User Test: NOT RUN
 
 ---
+
+## 7 COMMIT Unreleased 2026-12-12T21:20:32-07:00
+
+#### Coming From:
+
+Unreleased a9eaacb
+
+#### Purpose:
+
+Make the panel's clock refresh usefully and let it be interrupted, which turned out to need four separate things rather than one.
+
+#### Outcome:
+
+Four faults, none of them where the symptom pointed. Reported first as the panel being slow to refresh and Ctrl+C not working, and the second turned out not to be a signal problem at all: `hid_to_ascii` had no control-modifier handling, only shift, so Ctrl+C from the keyboard arrived as a plain `c` and the kernel never saw `0x03`. The signal path had been correct since the job-control cycles. Letters now map through the modifier to the ASCII control block, Ctrl taking precedence over Shift because a control code has no case, which is the same shape as the arrow keys that were missing from this function once before: the decoder is a table and an unlisted case is silence rather than an error. A counter, `hid_keys_control`, was added so the two failures stay distinguishable -- a keystroke that never arrives and one that arrives and is dropped look identical from the outside, and the number says which. On the board it read 1 after a single Ctrl press, so the decode path is live and confirmed. The slowness was two independent costs. The first was a false premise: the panel ran at 8 MHz because it was believed to share its bus with the SD card, and on the board this project actually uses it does not. The card is SPI2 on GPIO 14, 15, 16 and 21; the panel is SPI3 on GPIO 40, 45 and 42, with separate drivers and separate locks and no shared pin. That was true of the ASX00061 carrier the SD driver was written for, and the module header and a comment in the mount path still said so, which is why the caution outlived the hardware. Measured with `time lcd fill`, which pushes 110,080 bytes: 140 ms at 8 MHz, 50 ms at 40, 39 ms at 80. Past 40 the transfer overhead dominates the wire time and the ST7789 write cycle is specified to about 62.5 MHz, so 40 is the default and 80 would have been both slower to gain and outside the part's rating. The second cost was mine: each `println!` is one `write` syscall and the panel redraws when new output appears, so a seven-line box caused about seven redraws per frame. A redraw measured 144 ms at the old clock, so seven of those is the second the operator saw. The clock now assembles the whole frame in a stack buffer and emits it in one write, and `panel_redraw_ms` reports 35. A third fault was found while looking: `redraw()` held four interrupt-disabling spinlocks across the entire thirty-row draw, and since `Mutex::lock` calls `interrupts::disable` the timer tick was stopped for the length of a full screen push -- nothing was preempted, the shell task never ran, and a keystroke whose delivery needs the shell could not have been processed even after the decode was fixed. It now copies one row out under the locks and releases them before touching the bus. Row skipping was added at the same time, so a frame whose rows have not changed pushes nothing at all: `panel_rows_drawn` and `panel_rows_skipped` are the readout, and at boot 18 of 60 rows were skipped. `lcd spi` was added to report the rate and `lcd spi <hz>` to change it, because the panel has no read line (DEV-001) and a clock too fast for the wiring shows up as garbled pixels rather than as an error, so the rate has to be steppable without a reflash. The operator confirmed the screen looks correct at 40 MHz, which is the only evidence there can be for that. Not verified: none of the panel-side behaviour was observed by the harness, since the panel's shell cannot be driven remotely; the clock on that console, the Ctrl+C interrupt there, and the visual result all rest on the operator's report, which is what the last line of Status records. The suite is 586 of 586 where it was 578, with eight tests for the modifier: Ctrl+C is 0x03, Ctrl+Z is 0x1A, the right-hand Ctrl counts the same, Shift still produces capitals when Ctrl is absent, Ctrl wins over Shift, every letter in the block is reachable, and no control code lands in the printable range. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2584960 bytes, 61.63 percent of the 4 MB slot, sha256 `566935b85dea2c6e85de4cf8ccfaaeb7c554a66cedf967c07ac4bbf1eda4a634`, flashed at 0x20000 and confirmed by the counters above and by the operator on the glass.
+
+#### Next Steps:
+
+The panel is now fast enough to be worth watching, and the next question is whether a repaint can be made cheaper still by having the panel skip the ring scan as well as the row push, since `panel_redraw_ms` at 35 still includes thirty row comparisons and four lock acquisitions per row. The larger item this cycle exposes is the assumption that only one application will ever draw at a time: row skipping uses a shadow of the whole visible grid, so a second writer to the same session would make the shadow describe the wrong thing and rows would stop updating until they changed back. Nothing does that today because there is one shell per console, but it is the kind of invariant worth writing down before something relies on it. Otherwise unchanged: a full-screen program is still the only thing the terminal has never attempted; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+- kernel/src/drivers/att.rs
+- kernel/src/drivers/panelterm.rs
+- kernel/src/drivers/sd.rs
+- kernel/src/drivers/st7789.rs
+- tools/tests/logic_tests.py
+- userland/apps/src/bin/clock.rs
+- userland/apps/src/bin/lcd.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

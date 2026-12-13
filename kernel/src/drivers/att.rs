@@ -188,12 +188,13 @@ pub fn render() -> alloc::string::String {
     // The key ring, which had no line here at all: a full ring dropped
     // keystrokes and nothing anywhere said so.
     out.push_str(&alloc::format!(
-        "hid_keys_pending: {}\nhid_keys_taken: {}\nhid_keys_dropped: {}\nhid_key_ring: {}\nhid_keys_escaped: {}\n",
+        "hid_keys_pending: {}\nhid_keys_taken: {}\nhid_keys_dropped: {}\nhid_key_ring: {}\nhid_keys_escaped: {}\nhid_keys_control: {}\n",
         keys_pending(),
         keys_taken(),
         key_drops(),
         KEY_RING,
         escapes(),
+        controls(),
     ));
     // Raw last notification, so the layout can be confirmed by eye.
     let n = LAST_NTF_LEN.load(Ordering::Relaxed) as usize;
@@ -585,6 +586,12 @@ static KEY_TAKEN: AtomicU32 = AtomicU32::new(0);
 /// that arrives but is dropped downstream can be told apart from one that never
 /// arrived at all.
 static ESCAPES: AtomicU32 = AtomicU32::new(0);
+/// Keys decoded into an ASCII control code by a modifier, since boot.
+///
+/// A separate count from escaped keys because the two failures look identical from
+/// the outside: if Ctrl+C does nothing, either the keyboard never sent it or the
+/// signal path dropped it. This number says which.
+static CONTROLS: AtomicU32 = AtomicU32::new(0);
 
 fn note_report(payload: &[u8]) {
     if payload.len() < 8 {
@@ -604,6 +611,11 @@ fn note_report(payload: &[u8]) {
             push_bytes(seq);
             ESCAPES.fetch_add(1, Ordering::Relaxed);
         } else if let Some(c) = hid_to_ascii(k, mods) {
+            if c < 0x20 && c != b'\n' && c != b'\t' && c != 0x08 {
+                // Arrived by modifier rather than as itself: a control code the
+                // keyboard produced, which is what `^C` is.
+                CONTROLS.fetch_add(1, Ordering::Relaxed);
+            }
             push_char(c);
         }
     }
@@ -676,6 +688,11 @@ pub fn escapes() -> u32 {
     ESCAPES.load(Ordering::Relaxed)
 }
 
+/// Keys decoded as ASCII control codes by a modifier, since boot.
+pub fn controls() -> u32 {
+    CONTROLS.load(Ordering::Relaxed)
+}
+
 /// Keys whose meaning is an ANSI escape sequence rather than a character.
 ///
 /// The arrows were absent from this driver entirely, which is why they did
@@ -707,9 +724,22 @@ fn hid_escape(code: u8) -> Option<&'static [u8]> {
 /// None and is dropped rather than guessed at.
 fn hid_to_ascii(code: u8, mods: u8) -> Option<u8> {
     let shift = mods & 0x22 != 0; // left or right shift
+    let ctrl = mods & 0x11 != 0; // left or right control
+
     // Letters: usage 0x04..0x1D are a..z
     if (0x04..=0x1D).contains(&code) {
         let base = b'a' + (code - 0x04);
+        // Control is a mask, not a modifier that produces a character: `ctrl`+`c`
+        // has to arrive as 0x03, which is what a terminal reads as an interrupt.
+        // This was missing entirely -- only shift was decoded -- so Ctrl+C from the
+        // keyboard sent a plain 'c' and the panel could not interrupt anything. It
+        // looked like the signal path was broken, and the signal path was fine.
+        //
+        // The mapping is `ctrl` + letter -> 0x01..0x1A, the ASCII control block, in
+        // alphabet order. Applied before shift because a control code has no case.
+        if ctrl {
+            return Some(base - b'a' + 1);
+        }
         return Some(if shift { base - 32 } else { base });
     }
     // Digits 1..9 then 0, with their shifted symbols.

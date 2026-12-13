@@ -45,6 +45,7 @@ use crate::drivers::gpio;
 use esp_hal::gpio::{Level, Output};
 use crate::prelude::*;
 
+use core::sync::atomic::{AtomicU32, Ordering};
 use esp_hal::peripherals::SPI3;
 use esp_hal::spi::master::{Config, Spi};
 use esp_hal::spi::Mode;
@@ -71,10 +72,25 @@ pub const LCD_H: usize = 320;
 /// colours present but displaced, this is the constant to change.
 const X_OFFSET: u16 = 34;
 
-/// 8 MHz to start. The glass is rated well above this, but a first bring-up wants
-/// the slowest clock that still updates the screen faster than a person notices,
-/// so that a timing fault is not confused with a wiring fault.
-const LCD_SPI_HZ: u32 = 8_000_000;
+/// 40 MHz, brought up from 8 after the reason for 8 turned out not to apply.
+///
+/// The slow clock was a first-bring-up caution, and it was held there afterwards
+/// because the panel was believed to share its bus with the SD card. It does not:
+/// the card is SPI2 on GPIO 14/15/16/21 and the panel is SPI3 on GPIO 40/45/42,
+/// with separate drivers and separate locks. The two share no pin.
+///
+/// Measured on this board with `time lcd fill`, which pushes 110,080 bytes over the
+/// wire: 140 ms at 8 MHz, 50 ms at 40 MHz, 39 ms at 80 MHz. The last step buys 11 ms
+/// for doubling the clock, so past 40 the transfer overhead dominates the wire time
+/// and the risk is no longer worth the return -- and the ST7789 write cycle is
+/// specified to about 62.5 MHz, so 80 is outside the part's rating in any case.
+///
+/// What is not established: whether the glass renders correctly at 40 MHz. The
+/// panel has no read line (DEV-001), so a clock too fast for the wiring shows up as
+/// garbled pixels and nothing else, and that is a judgement only an eye can make.
+/// `lcd spi <hz>` changes the rate at runtime for exactly that reason, so the rate
+/// can be stepped down without a reflash if the picture degrades.
+const LCD_SPI_HZ: u32 = 40_000_000;
 
 /// Pixels pushed per transfer. Bounds the stack buffer; the controller has no flow
 /// control of its own.
@@ -82,6 +98,8 @@ const CHUNK_PX: usize = 128;
 
 pub type LcdSpi = Spi<'static, Blocking>;
 static LCD_BUS: Mutex<Option<LcdSpi>> = Mutex::new(None);
+/// The SPI rate last applied, in Hz. Reported by `LCD_IOC_SPI_GET`.
+static LCD_HZ: AtomicU32 = AtomicU32::new(LCD_SPI_HZ);
 
 // ST7789 commands.
 const CMD_SWRESET: u8 = 0x01;
@@ -648,6 +666,16 @@ pub const LCD_IOC_FILL: u32 = 0x4C01;
 pub const LCD_IOC_BANDS: u32 = 0x4C02;
 pub const LCD_IOC_INFO: u32 = 0x4C03;
 pub const LCD_IOC_BACKLIGHT: u32 = 0x4C04;
+/// Sets the panel's SPI clock in Hz, returning the rate actually applied.
+///
+/// Exists for bring-up rather than for applications: the panel has no read line
+/// (DEV-001), so a clock too fast for the wiring cannot be detected in software --
+/// it shows up as garbled pixels and nothing else. Being able to step the rate at
+/// runtime turns "reflash and look" into "try a number and look", which is what
+/// makes finding the failure point practical.
+pub const LCD_IOC_SPI_HZ: u32 = 0x4C06;
+/// Returns the value the driver believes it is running at, in Hz.
+pub const LCD_IOC_SPI_GET: u32 = 0x4C07;
 pub const LCD_IOC_CHARS: u32 = 0x4C05;
 
 pub struct LcdDevice;
@@ -726,6 +754,30 @@ impl crate::vfs::devfs::Device for LcdDevice {
                 set_backlight((arg & 1) != 0)?;
                 Ok(0)
             }
+            LCD_IOC_SPI_HZ => {
+                let hz = arg as u32;
+                if hz == 0 || hz > 80_000_000 {
+                    // 80 MHz is the ceiling worth offering on this part; above it
+                    // the request is more likely a typo than an intention.
+                    return Err(KError::InvalidArgument);
+                }
+                let mut guard = LCD_BUS.lock();
+                let spi = match guard.as_mut() {
+                    Some(s) => s,
+                    None => return Err(KError::IoError),
+                };
+                let config = Config::default()
+                    .with_frequency(fugit::HertzU32::Hz(hz))
+                    .with_mode(Mode::_0);
+                match spi.apply_config(&config) {
+                    Ok(()) => {
+                        LCD_HZ.store(hz, Ordering::Relaxed);
+                        Ok(hz as usize)
+                    }
+                    Err(_) => Err(KError::InvalidArgument),
+                }
+            }
+            LCD_IOC_SPI_GET => Ok(LCD_HZ.load(Ordering::Relaxed) as usize),
             LCD_IOC_CHARS => {
                 char_test()?;
                 Ok(0)

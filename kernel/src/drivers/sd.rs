@@ -7,10 +7,15 @@
 //! filesystem has something to sit on and a userland program cannot leave the
 //! bus at 400 kHz or the select pin driving.
 //!
-//! What the hardware is, from the carrier schematic and confirmed on the board
-//! (BRD-009): 1-bit SD SPI. SCLK and MOSI are shared with the SSD1351 panel,
-//! MISO is card-only, and the select is a solder jumper -- SJ1 on D4, GPIO 7 on
-//! this unit.
+//! What the hardware is (BRD-003): 1-bit SD SPI on SPI2, WITH CLK on GPIO 14,
+//! CMD/MOSI on GPIO 15, D0/MISO on GPIO 16 and D3 as the select on GPIO 21.
+//!
+//! The header above this paragraph used to describe the ASX00061 carrier -- SCLK
+//! and MOSI shared with an SSD1351 panel, MISO card-only, and a solder jumper on
+//! GPIO 7 selecting the card. None of that describes this board. The panel here is
+//! an ST7789 on SPI3 with its own clock and MOSI, so the two share no pin and no
+//! bus, and the card's select is a plain GPIO rather than a jumper. The shared-bus
+//! assumption is why the display spent its whole life at 8 MHz: it was true once.
 //!
 //! Three things this driver has to get right, each of which cost a session on
 //! the probe and is recorded here rather than in a comment at the call site:
@@ -350,8 +355,15 @@ pub fn init() -> KResult<Geometry> {
     });
 
     // Whatever happened, the bus goes back to the rate the rest of the system
-    // expects. The display shares SCLK, so leaving it slow would be a silent
-    // performance fault for someone else.
+    // expects.
+    //
+    // This used to say the display shared SCLK, so leaving it slow would be a
+    // silent performance fault for someone else. That was true on the ASX00061
+    // carrier this code was written for, where the panel and the card shared one
+    // bus. On this board they do not: the card is SPI2 on GPIO 14/15/16/21 and the
+    // panel is SPI3 on GPIO 40/45/42, with separate drivers and separate locks.
+    // Restoring the rate here is still right -- the SD driver lowers it to 400 kHz
+    // for card identification on its own bus -- but the panel is not the reason.
     let _ = spi::set_frequency(SPI_RUN_HZ);
 
     let geom = geom?;

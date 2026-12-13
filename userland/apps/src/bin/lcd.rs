@@ -19,6 +19,8 @@ const LCD_IOC_BANDS: u32 = 0x4C02;
 const LCD_IOC_INFO: u32 = 0x4C03;
 const LCD_IOC_BACKLIGHT: u32 = 0x4C04;
 const LCD_IOC_CHARS: u32 = 0x4C05;
+const LCD_IOC_SPI_HZ: u32 = 0x4C06;
+const LCD_IOC_SPI_GET: u32 = 0x4C07;
 
 fn usage() {
     println!("Usage: lcd <info|bands|fill RRGGBB|on|off>");
@@ -27,6 +29,24 @@ fn usage() {
     println!("  fill RRGGBB  fill the whole panel with a colour");
     println!("  on | off     backlight");
     println!("  chars        fill the grid with printable ASCII (legibility test)");
+    println!("  spi          report the panel's SPI clock");
+    println!("  spi N        set the SPI clock to N Hz (8000000 to 80000000)");
+}
+
+/// Decimal only, so a stray `0x` is an error rather than a surprise.
+fn parse_u32(s: &str) -> Option<u32> {
+    let mut v: u32 = 0;
+    for b in s.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+    }
+    if v == 0 {
+        None
+    } else {
+        Some(v)
+    }
 }
 
 fn parse_hex(s: &str) -> Option<usize> {
@@ -141,6 +161,35 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
             } else {
                 println!("lcd: char grid drawn -- look at the panel");
                 0
+            }
+        }
+        "spi" => {
+            if argc > 2 {
+                let arg1 = unsafe { arg(argv, 2) };
+                let hz = match parse_u32(arg1) {
+                    Some(v) => v,
+                    None => {
+                        println!("lcd: '{}' is not a number", arg1);
+                        return 1;
+                    }
+                };
+                let rc = query(LCD_IOC_SPI_HZ, hz as usize);
+                if rc < 0 {
+                    println!("lcd: set clock failed ({})", rc);
+                    1
+                } else {
+                    println!("lcd: SPI clock now {} Hz", rc);
+                    0
+                }
+            } else {
+                let rc = query(LCD_IOC_SPI_GET, 0);
+                if rc < 0 {
+                    println!("lcd: read clock failed ({})", rc);
+                    1
+                } else {
+                    println!("lcd: SPI clock {} Hz", rc);
+                    0
+                }
             }
         }
         "on" | "off" => {

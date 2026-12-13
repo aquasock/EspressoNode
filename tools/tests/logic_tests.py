@@ -4748,6 +4748,61 @@ class TestClockFormatting(unittest.TestCase):
         self.assertEqual(put_num(0, 60, 2), "60", "60 es valido en minutos y segundos")
 
 
+HID_LCTRL = 0x01
+HID_LSHIFT = 0x02
+HID_RCTRL = 0x10
+HID_RSHIFT = 0x20
+
+
+def hid_to_ascii(code, mods):
+    """Espeja hid_to_ascii() de att.rs, incluido el manejo de Ctrl (entrada 7)."""
+    shift = mods & (HID_LSHIFT | HID_RSHIFT) != 0
+    ctrl = mods & (HID_LCTRL | HID_RCTRL) != 0
+    if 0x04 <= code <= 0x1D:
+        base = ord('a') + (code - 0x04)
+        if ctrl:
+            return base - ord('a') + 1
+        return base - 32 if shift else base
+    return None
+
+
+class TestHidCtrl(unittest.TestCase):
+    """Ctrl como mascara: ctrl+c debe llegar como 0x03, no como 'c' (entrada 7)."""
+
+    def test_ctrl_c_es_interrupcion(self):
+        c = 0x06  # usage 0x06 = 'c'
+        self.assertEqual(hid_to_ascii(c, HID_LCTRL), 0x03,
+                         "sin esto el panel no puede interrumpir nada")
+
+    def test_ctrl_z_es_suspension(self):
+        z = 0x1D  # usage 0x1D = 'z'
+        self.assertEqual(hid_to_ascii(z, HID_LCTRL), 0x1A)
+
+    def test_ctrl_a_es_el_principio_del_bloque(self):
+        self.assertEqual(hid_to_ascii(0x04, HID_LCTRL), 0x01)
+
+    def test_el_ctrl_derecho_cuenta_igual(self):
+        self.assertEqual(hid_to_ascii(0x06, HID_RCTRL), 0x03)
+
+    def test_sin_ctrl_la_letra_sigue_siendo_letra(self):
+        self.assertEqual(hid_to_ascii(0x06, 0), ord('c'))
+        self.assertEqual(hid_to_ascii(0x06, HID_LSHIFT), ord('C'))
+
+    def test_ctrl_gana_a_shift(self):
+        """Un codigo de control no tiene caja: ctrl+shift+c sigue siendo 0x03."""
+        self.assertEqual(hid_to_ascii(0x06, HID_LCTRL | HID_LSHIFT), 0x03)
+
+    def test_todo_el_bloque_de_control_es_alcanzable(self):
+        for i in range(26):
+            self.assertEqual(hid_to_ascii(0x04 + i, HID_LCTRL), i + 1,
+                             f"ctrl+{chr(ord('a')+i)} debe dar 0x{i+1:02X}")
+
+    def test_el_eco_de_control_no_se_confunde_con_imprimibles(self):
+        """Los codigos resultantes estan por debajo de 0x20, como debe ser."""
+        for code in (0x06, 0x1D, 0x04):
+            self.assertLess(hid_to_ascii(code, HID_LCTRL), 0x20)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
