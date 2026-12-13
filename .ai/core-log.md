@@ -435,3 +435,33 @@ The masked write is the mechanism the operator asked for, so the next step is th
 - User Test: NOT RUN
 
 ---
+
+## 15 COMMIT Unreleased 2026-12-13T08:47:25-07:00
+
+#### Coming From:
+
+Unreleased d5336c1
+
+#### Purpose:
+
+Record the operator's acceptance of the masked GPIO write that entry 14 could not confirm by ear, and record how a multi-step sequence is chained through `rnsh`, which was established while answering the question that acceptance prompted.
+
+#### Outcome:
+
+Entry 14 is superseded in one respect only: it recorded `User Test: NOT RUN` because the agent had register state and no logic analyzer, and simultaneity is an audible property this bench could not measure. The operator has since driven the four relay contacts with this build and reported that they move together, so the masked write does what it was added for and the cycle that began with four clicks in sequence is closed. Nothing else in that entry is affected and no code was touched. The second result is a documented behaviour rather than a change, and it is recorded here because it is the shape the replacement relay script will take. A chained line reaches the board's shell intact: `rnsh` joins the argv elements of its `ExecuteCommand` with spaces (`parse_exec` in `kernel/src/drivers/rns/rnsh.rs`) and `command_task` hands the result to `run_userland_exec`, which is `sh -c` with that line, so `;`, `&&`, redirection and grouping are the shell's own and behave as they do on any console. What that requires of the caller is the thing worth writing down: the whole sequence must be quoted, because an unquoted `;` is consumed by the local shell before `rnsh` ever sees it, which runs only the first command remotely and then tries to run the rest on the host, failing with a message about the host rather than the board and giving no sign that the chain was truncated. Timing inside the line comes from `usleep`, which takes microseconds and rounds to milliseconds, while `sleep` parses a `usize` and is whole seconds only. Verified on the board: the three-step sequence `gpio write 7-10 0000`, `usleep 1000000`, `gpio write 7-10 1001`, `usleep 2000000` and `gpio write 7-10 1111` sent as one line executed in order with both delays honoured and ended with all four pins reading 1; `&&` chaining was separately confirmed with `echo A && gpio write 7-10 1001 && echo B`; and the unquoted form was shown to split locally and run `usleep` on the host. The chaining path was verified over SSH rather than over radio, because the agent's own `rnsh` client stalled in path discovery for about ninety seconds and was cancelled rather than left blocking; both transports reach the same shell, and the operator's own single-command `rnsh` run is what establishes the radio path itself, but the quoted chain has not been exercised over `rnsh` by this agent. A 16 MiB backup of the accepted state was taken at `backups/esp32s3-flash-2026-12-13T0845-gpiomask.bin`, sha256 `076c9b6f38857514ca0a05ee3510109c88c30689912f7249c43633dd04f57c71`, whose 2585536-byte app region hashes to `e4615a4735d7c728d3e4b536b5f2b53043ed476a1eb3d6fc7de838f16a65ae53` and therefore matches the image flashed in entry 14 exactly, and whose NVS sectors read `EWC1`, `ESHK`, `ERNS`, `ERAL` and `ERPK` with the sixth erased, which agrees with FLS-003. Pins were left configured as outputs and driven low. Build and Deployment are `N/A` because no build or flash occurred in this cycle. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: fifteen of a permitted hundred entries, a four-field header, six sections in canonical order, single-paragraph prose, a one-sentence Purpose, `None` for Files Modified since no engineering file changed, and allowed Status values with `N/A` where a stage did not apply.
+
+#### Next Steps:
+
+The relay capability is complete and accepted, so what remains is the operator's own script, which is the boundary they set by taking the kernel change only; the sequence it needs is three `gpio write` commands carrying whole four-bit states, spaced with `usleep` and quoted as one argument if it is sent through `rnsh`. Two limits are worth knowing before it is written rather than after: a `gpio` invocation still costs about 12 to 14 ms because process start dominates, so a gap below that between steps cannot be had from separate commands, and the board's shell rejects a long pasted line with `-c command too long` at a bound nothing has measured, which caps how much of a sequence fits in one line. The unexercised combination is the quoted chain delivered over `rnsh`, which the next use of the script will settle on its own. Everything else is unchanged: the userland shell recognizes `for ... done` only when the loop is the whole command line; no application can own the display, since `lcd0` has no cell-addressed draw call and `panelterm` repaints over anything drawn directly, and the operator's choice among takeover mode, window regions and a real framebuffer remains the gate for that work; a full repaint measures 129 ms against 21 ms of wire time with the remainder unisolated; `ps` reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; the README's status section carries figures older than any cycle in this log; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+None.
+
+#### Status:
+
+- Build: N/A
+- Deployment: N/A
+- User Test: PASS
+
+---
