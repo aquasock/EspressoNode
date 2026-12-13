@@ -89,3 +89,33 @@ The history defect is closed, so what remains in that file is the twelve-entry d
 - User Test: PASS
 
 ---
+
+## 4 COMMIT Unreleased 2026-12-12T20:09:47-07:00
+
+#### Coming From:
+
+Unreleased 33a2091
+
+#### Purpose:
+
+Fix the espfs corruption recorded as unexplained since the original entry 59, which turns out to be the watchdog resetting the board while compaction erases a half of flash.
+
+#### Outcome:
+
+The mechanism is now established and reproduced, and it was the one entry 59 could not find because it looked for data damage rather than for a reset. `compact()` erases an entire half of the log -- 999 sectors, 3.9 MB -- in a loop with no `watchdog::feed()`, while holding a `Mutex<FsState>` that calls `interrupts::disable()` for as long as the guard lives, so no task runs and no periodic feeder gets a turn either. The RTC watchdog is armed at 10 s, confirmed by asking the board rather than reading the source. `format()` erases the same amount and already carried this feed, and its own comment says why: without it the timer reset the board mid-format, the next boot found no superblock, and the node boot-looped. Compaction never got the same treatment, and there was exactly one `feed()` call in the whole module, inside `format`. Reproduced before fixing. Writing 600 KB of random data over the serial console printed `[espfs] compacting half 1 -> 0` and then the board reset with `reset_reason: RTC Watchdog Reset` and no panic text, which is the signature of a watchdog rather than a fault. The fix is three feeds: one per sector in the erase loop, one per file while writing the plan, and one per chunk while copying extents out of the old half. Verified in three parts. First, the same 600 KB write that had reset the board completed. Second, a bounded test on a clean filesystem wrote 2.4 MB, triggered a compaction, and saw zero resets. Third, and this is the one that matters, four files were digested, a further write forced a compaction, and the same four digests came back byte-identical, so compaction both survives and relocates live data correctly -- a count of files readable after the fact would not have shown that. Two things about this cycle belong in the record because both were mine. My first overloaded the filesystem: 14 files of 300 KB is 4.2 MB into a 3.9 MB half, which compaction cannot relocate, so every write triggered a compaction that could never succeed and the board sat thrashing for minutes. That was a bad test, not a kernel defect, and it obscured the result until the operator suggested restoring the backup instead of waiting it out. The board was restored from `backups/esp32s3-flash-2026-12-12T1802-waveshare-pty.bin`, verified by hash before writing, and the fixed kernel flashed over 0x20000 so the restored espfs was untouched; `/etc/authorized_keys` and `/root/.sh_history` were both confirmed present afterwards and SSH was confirmed working. Second, I compared a flash readback against `target/xtensa-esp32s3-none-elf/release/kernel` and got a mismatch, which is wrong because that file carries debuginfo at 18 MB while the flashed image is 2.5 MB; compared against the saved image instead it matched exactly, and that check is how the board is known to be running this build rather than assumed to be. The same mistake was made once in the backup cycle and once here, so it is worth writing down that the artifact to compare is the output of `espflash save-image`, not the cargo binary. A fresh 16 MiB backup was taken from the repaired state, `backups/esp32s3-flash-2026-12-12T2006-waveshare-espfs-fix.bin`, sha256 `0587bda5714501627185f58a29fccf0a81bb5e99c591b18106be0dd4b61858f1`, whose app region matches the built image and whose five NVS records all read back. Build PASS with the esp toolchain and the `~/esp-rust/esp-os` rustc 1.97.0-nightly (`8ea53bcd7`) linked against esp-13.2.0_20240530, no new warnings; the image is 2572720 bytes, 61.34 percent of the 4 MB slot. The suite is unchanged at 563 of 563 because the change is three calls in a driver path no host test exercises, and that gap is recorded rather than glossed: the evidence for this fix is the hardware reproduction and the digest comparison, not a unit test. The core-syntax audit re-read `.ai/core.md` and `.ai/core-syntax.md`, inspected the complete `.ai/` diff, confirmed `.ai/core.md` is unchanged, and validated this entry: six sections in canonical order, single-paragraph prose, a one-sentence Purpose, one path in Files Modified, allowed Status values, and the fourth entry of the new log.
+
+#### Next Steps:
+
+The espfs item leaves the unexplained list, which now holds the `IllegalInstruction` dump from the original entry 76 and an unreproduced watchdog reset after flashing, and that second one deserves a second look now that a watchdog reset has been shown to be reachable from a long flash operation -- the two may be the same shape. A host test for the compaction path would close the gap this cycle leaves: the fix is verified only on hardware, and a test that drives `compact()` through a small geometry on the host would catch a regression without needing 2.4 MB of writes and a board. Also worth reconsidering is that compaction is invoked from inside a mutex that disables interrupts, since feeding the watchdog works around the timeout but does not shorten the window during which nothing else on the machine can run; a full filesystem currently stalls everything for the better part of a minute. Everything else is unchanged: a full-screen program is the only thing the terminal has never attempted; `ps` lists tasks and so reports `blocked` for a stopped process whose state is correct in procfs; `ptytest` carries seven modes and a name one letter from a package tool; the pty pool is a fixed four; the panel banner still prints `ready` and `ble  wifi  ssh` as literal text nothing computes; `rgb.rs:267` waits on RMT without a bound; and the SSH reconnect note and the `PEER_KEY_LEN` assertion remain unverified.
+
+#### Files Modified:
+
+- kernel/src/fs/espfs/mod.rs
+
+#### Status:
+
+- Build: PASS
+- Deployment: PASS
+- User Test: PASS
+
+---

@@ -573,9 +573,26 @@ impl FsState {
         let dbase = self.geom.half_off[dst];
         let dend = dbase + self.geom.half_size;
 
+        // The watchdog has to be fed through this, and the omission was a real
+        // reset rather than a theoretical one. Compaction erases a whole half --
+        // 999 sectors, 3.9 MB -- and the RTC watchdog is armed at 10 s, so the
+        // erase alone outbids it several times over even at the fastest sector
+        // erase this part could plausibly do. Nothing else can feed either: the
+        // filesystem state is behind a `Mutex` that disables interrupts while it
+        // is held, so no task runs and no periodic feeder gets a turn.
+        //
+        // Reproduced on hardware by writing 600 KB of random data: the console
+        // printed `[espfs] compacting half 1 -> 0` and then the board reset with
+        // `RTC Watchdog Reset` and no panic. `format` already had this feed and
+        // says so in its own comment, having been fixed after the same symptom
+        // boot-looped a node; compaction erases the same amount and never got the
+        // same treatment.
         let mut o = dbase;
         while o < dend {
             flash::erase_sector(o)?;
+            // Per sector, not per megabyte: a feed is one register write, and the
+            // sector erase in front of it is three orders of magnitude dearer.
+            crate::drivers::watchdog::feed();
             o += SEC;
         }
 
@@ -586,6 +603,10 @@ impl FsState {
         let mut new_ext: BTreeMap<u32, Vec<Extent>> = BTreeMap::new();
 
         for (ino, parent, name, kind) in &plan {
+            // One feed per file: everything below this point writes as many records
+            // as the file needs, and the chunk loop feeds per chunk as well. This
+            // one covers the bookkeeping records a file emits before its data.
+            crate::drivers::watchdog::feed();
             let rec = if *kind == InodeKind::Symlink {
                 let target = match self.nodes.get(ino) {
                     Some(Node {
@@ -633,6 +654,10 @@ impl FsState {
                     let clen = core::cmp::min(COMPACT_CHUNK as u32, size - coff);
                     let mut tmp = zeroed(clen as usize);
 
+                    // Before the read, because reading a chunk out of the old half
+                    // and writing it into the new one is the expensive half of
+                    // compaction and is where a large file spends its time.
+                    crate::drivers::watchdog::feed();
                     self.read_file(*ino, coff as u64, &mut tmp)?;
                     if tmp.iter().all(|&b| b == 0) {
                         // Skip writing all-zero chunk to preserve sparse holes
